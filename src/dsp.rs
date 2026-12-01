@@ -119,7 +119,7 @@ pub struct CoderTables {
 
 impl CoderTables {
     pub fn new(fnyq: f64) -> Self {
-        let mel_low = (1.0 + 50.0 / 700.0).ln() * 1127.01048;
+        let mel_low = (1.0_f64 + 50.0 / 700.0).ln() * 1127.01048;
         let mel_high = (1.0 + fnyq / 700.0).ln() * 1127.01048;
         let mut lin_to_mel = vec![0.0f64; 1025];
         for i in 0..1025 {
@@ -411,7 +411,7 @@ fn analyze_and_pack_unit(
             for i in 0..1025 {
                 cs[i + 1] = cs[i] + pwr[i] as f64;
             }
-            for i in 0..1025 {
+            for i in 0usize..1025 {
                 let a = i.saturating_sub(hw);
                 let b = (i + hw + 1).min(1025);
                 sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;

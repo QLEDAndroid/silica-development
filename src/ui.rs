@@ -406,7 +406,7 @@ impl SilicaStudioApp {
                     ui.label("Temp Dir (opt):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.addon_temp_dir)
-                            .hint_text("Optional fast drive, e.g. D:\SilicaTemp")
+                            .hint_text(r"Optional fast drive, e.g. D:\SilicaTemp")
                             .desired_width(270.0),
                     );
                     if ui.button("Browse...").clicked() {
@@ -799,7 +799,7 @@ impl eframe::App for SilicaStudioApp {
             let half_h = wave_rect.height() * 0.44;
             painter.line_segment(
                 [Pos2::new(wave_rect.left(), mid_y), Pos2::new(wave_rect.right(), mid_y)],
-                Stroke::new(1.0, Color32::from_gray(55)),
+                Stroke::new(1.0_f32, Color32::from_gray(55)),
             );
             let px_w = wave_rect.width().max(1.0) as usize;
             let wave_col = Color32::from_rgb(95, 225, 205);
@@ -820,7 +820,7 @@ impl eframe::App for SilicaStudioApp {
                 let x = wave_rect.left() + px as f32;
                 painter.line_segment(
                     [Pos2::new(x, mid_y - mx * half_h), Pos2::new(x, mid_y - mn * half_h)],
-                    Stroke::new(1.0, wave_col),
+                    Stroke::new(1.0_f32, wave_col),
                 );
             }
 
@@ -844,7 +844,7 @@ impl eframe::App for SilicaStudioApp {
                     );
                 }
                 painter.rect_filled(r_seg, 3.0, fill);
-                painter.rect_stroke(r_seg, 3.0, Stroke::new(1.0, Color32::from_gray(30)));
+                painter.rect_stroke(r_seg, 3.0, Stroke::new(1.0_f32, Color32::from_gray(30)));
                 if r_seg.width() > 18.0 {
                     painter.text(
                         r_seg.center(),
@@ -866,7 +866,7 @@ impl eframe::App for SilicaStudioApp {
                 let col = if active { Color32::from_rgb(255, 220, 80) } else { Color32::from_rgba_unmultiplied(245, 245, 255, 165) };
                 painter.line_segment(
                     [Pos2::new(bx, rect.top()), Pos2::new(bx, rect.bottom())],
-                    Stroke::new(if active { 2.5 } else { 1.2 }, col),
+                    Stroke::new(if active { 2.5_f32 } else { 1.2_f32 }, col),
                 );
             }
 
@@ -913,7 +913,7 @@ impl eframe::App for SilicaStudioApp {
                 if px >= rect.left() && px <= rect.right() {
                     painter.line_segment(
                         [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                        Stroke::new(2.0, Color32::from_rgb(255, 95, 115)),
+                        Stroke::new(2.0_f32, Color32::from_rgb(255, 95, 115)),
                     );
                 }
             }

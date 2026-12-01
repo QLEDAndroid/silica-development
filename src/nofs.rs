@@ -364,7 +364,7 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_order_spec".into(), vec![64.0]),
         FeffRow::F64("voc_order_bap".into(), vec![5.0]),
         FeffRow::F64("voc_default_formant_scale".into(), vec![1.0]),
-        FeffRow::Str("default_group".into(), vec![default_group]),
+        FeffRow::Str("default_group".into(), vec![default_group.clone()]),
         FeffRow::Str("group_priority".into(), {
             if group_names.len() <= 1 {
                 Vec::new()
