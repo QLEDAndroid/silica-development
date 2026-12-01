@@ -92,7 +92,7 @@ impl SilicaStudioApp {
             build_progress: 0.0,
             is_building: false,
             console_logs: vec![
-                "Silica Creator ready — Open an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
+                "Silica Creator ready  EOpen an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
             ],
             status_banner: "Ready".to_string(),
             addons: discover_addons(),
@@ -761,7 +761,7 @@ impl eframe::App for SilicaStudioApp {
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
-                        .show(ctx, |ui| {
+                        .show(ui, |ui| {
                             for line in &self.console_logs {
                                 let color = if line.contains("FAILED") || line.contains("Error") || line.contains("[Addon:err]") {
                                     Color32::from_rgb(0xd9, 0x4a, 0x4a)
