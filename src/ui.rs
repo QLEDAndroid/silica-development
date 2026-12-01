@@ -169,8 +169,8 @@ impl SilicaStudioApp {
                     total,
                     warns
                 ));
-                self.project = Some(proj);
                 self.build_selected_groups = proj.groups_order.iter().cloned().collect();
+                self.project = Some(proj);
                 self.selected_group = first_g;
                 self.selected_sample_idx = None;
                 self.loaded_audio = None;
@@ -929,67 +929,72 @@ impl eframe::App for SilicaStudioApp {
                 .min_width(220.0)
                 .frame(egui::Frame::none().fill(Color32::from_rgb(0x19, 0x19, 0x19)).inner_margin(egui::Margin::same(6.0_f32)))
                 .show(ctx, |ui| {
-                    if let Some(proj) = &self.project {
-                        let groups = proj.groups_order.clone();
-                        let mut remove_cur_group = false;
-                        let mut make_default_group = false;
-                        let is_def = groups.first().map(|g| g == &self.selected_group).unwrap_or(false);
-                        ui.horizontal(|ui| {
-                            ui.label("Group:");
-                            egui::ComboBox::from_id_salt("svdb_group_combo")
-                                .selected_text(if is_def { format!("{} (default)", self.selected_group) } else { self.selected_group.clone() })
-                                .width(115.0)
-                                .show_ui(ui, |ui| {
-                                    for g in &groups {
-                                        if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
-                                            self.selected_sample_idx = None;
-                                        }
-                                    }
-                                });
-                            if ui.small_button("+").on_hover_text("Add pitch group").clicked() {
-                                self.show_add_group_window = true;
-                            }
-                            if ui.add_enabled(groups.len() > 1, egui::Button::new("-").small()).on_hover_text("Remove pitch group").clicked() {
-                                remove_cur_group = true;
-                            }
-                            if ui.add_enabled(!is_def, egui::Button::new("Default").small()).clicked() {
-                                make_default_group = true;
-                            }
-                        });
-                        if remove_cur_group {
-                            let rem = self.selected_group.clone();
-                            if let Some(p) = self.project.as_mut() {
-                                p.groups_order.retain(|g| g != &rem);
-                                p.samples_by_group.remove(&rem);
-                                self.build_selected_groups.remove(&rem);
-                                self.selected_group = p.groups_order.first().cloned().unwrap_or_default();
-                                self.selected_sample_idx = None;
-                                self.loaded_audio = None;
-                            }
-                            return;
-                        }
-                        if make_default_group {
-                            let cur = self.selected_group.clone();
-                            if let Some(p) = self.project.as_mut() {
-                                p.groups_order.retain(|g| g != &cur);
-                                p.groups_order.insert(0, cur);
-                            }
-                            return;
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("+ Import WAVs...").clicked() {
-                                if let Some(files) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_files() {
-                                    let grp = self.selected_group.clone();
-                                    if let Some(p) = self.project.as_mut() {
-                                        match import_wavs_into_group(p, &grp, &files) {
-                                            Ok(n) => self.log(format!("Imported {n} WAV file(s) into '{grp}'.")),
-                                            Err(e) => self.log(format!("Import error: {e}")),
-                                        }
+                    let mut remove_cur_group = false;
+                    let mut make_default_group = false;
+                    let mut wavs_to_import: Option<Vec<PathBuf>> = None;
+                    let groups: Vec<String> = self
+                        .project
+                        .as_ref()
+                        .map(|p| p.groups_order.clone())
+                        .unwrap_or_default();
+                    let is_def = groups.first().map(|g| g == &self.selected_group).unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        ui.label("Group:");
+                        egui::ComboBox::from_id_salt("svdb_group_combo")
+                            .selected_text(if is_def { format!("{} (default)", self.selected_group) } else { self.selected_group.clone() })
+                            .width(115.0)
+                            .show_ui(ui, |ui| {
+                                for g in &groups {
+                                    if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
+                                        self.selected_sample_idx = None;
                                     }
                                 }
-                                return;
+                            });
+                        if ui.small_button("+").on_hover_text("Add pitch group").clicked() {
+                            self.show_add_group_window = true;
+                        }
+                        if ui.add_enabled(groups.len() > 1, egui::Button::new("-").small()).on_hover_text("Remove pitch group").clicked() {
+                            remove_cur_group = true;
+                        }
+                        if ui.add_enabled(!is_def, egui::Button::new("Default").small()).clicked() {
+                            make_default_group = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("+ Import WAVs...").clicked() {
+                            wavs_to_import = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_files();
+                        }
+                    });
+                    if remove_cur_group {
+                        let rem = self.selected_group.clone();
+                        if let Some(p) = self.project.as_mut() {
+                            p.groups_order.retain(|g| g != &rem);
+                            p.samples_by_group.remove(&rem);
+                            self.build_selected_groups.remove(&rem);
+                            self.selected_group = p.groups_order.first().cloned().unwrap_or_default();
+                            self.selected_sample_idx = None;
+                            self.loaded_audio = None;
+                        }
+                        return;
+                    }
+                    if make_default_group {
+                        let cur = self.selected_group.clone();
+                        if let Some(p) = self.project.as_mut() {
+                            p.groups_order.retain(|g| g != &cur);
+                            p.groups_order.insert(0, cur);
+                        }
+                        return;
+                    }
+                    if let Some(files) = wavs_to_import {
+                        let grp = self.selected_group.clone();
+                        if let Some(p) = self.project.as_mut() {
+                            match import_wavs_into_group(p, &grp, &files) {
+                                Ok(n) => self.log(format!("Imported {n} WAV file(s) into '{grp}'.")),
+                                Err(e) => self.log(format!("Import error: {e}")),
                             }
-                        });
+                        }
+                    }
+                    if let Some(proj) = &self.project {
                         ui.add_space(4.0);
 
                         if let Some(smps) = proj.samples_by_group.get(&self.selected_group) {
@@ -1690,6 +1695,7 @@ impl eframe::App for SilicaStudioApp {
         // Add Pitch Group Modal
         if self.show_add_group_window {
             let mut open = self.show_add_group_window;
+            let mut close_now = false;
             egui::Window::new("Add Pitch Group")
                 .open(&mut open)
                 .resizable(false)
@@ -1714,16 +1720,17 @@ impl eframe::App for SilicaStudioApp {
                                     self.loaded_audio = None;
                                 }
                             }
-                            open = false;
+                            close_now = true;
                         }
                     }
                 });
-            self.show_add_group_window = open;
+            self.show_add_group_window = open && !close_now;
         }
 
         // Edit Phoneme Sequence Modal
         if self.show_seq_editor {
             let mut open = self.show_seq_editor;
+            let mut close_now = false;
             egui::Window::new("Edit Phoneme Sequence")
                 .open(&mut open)
                 .resizable(true)
@@ -1755,11 +1762,11 @@ impl eframe::App for SilicaStudioApp {
                                     smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
                                 }
                             }
-                            open = false;
+                            close_now = true;
                         }
                     }
                 });
-            self.show_seq_editor = open;
+            self.show_seq_editor = open && !close_now;
         }
 
         // Phoneme Coverage Report Modal
