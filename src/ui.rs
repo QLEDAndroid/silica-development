@@ -57,6 +57,14 @@ pub struct SilicaStudioApp {
     addon_store_llsm: bool,
     addon_running: bool,
     addon_rx: Option<Receiver<AddonEvent>>,
+
+    // SVDBCreator QoL state: Undo/Redo, collapsible drawers, right-click menu target
+    undo_stack: Vec<(Vec<String>, Vec<f64>)>,
+    redo_stack: Vec<(Vec<String>, Vec<f64>)>,
+    show_console: bool,
+    show_inspector: bool,
+    fit_requested: bool,
+    ctx_menu_time: f64,
 }
 
 impl SilicaStudioApp {
@@ -100,6 +108,12 @@ impl SilicaStudioApp {
             addon_store_llsm: false,
             addon_running: false,
             addon_rx: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            show_console: false,
+            show_inspector: true,
+            fit_requested: true,
+            ctx_menu_time: 0.0,
         }
     }
 
@@ -162,6 +176,9 @@ impl SilicaStudioApp {
         };
         self.selected_sample_idx = Some(idx);
         self.scroll_sec = 0.0;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.fit_requested = true;
         match load_audio_for_editor(&wp) {
             Ok(aud) => self.loaded_audio = Some(aud),
             Err(e) => {
@@ -202,6 +219,7 @@ impl SilicaStudioApp {
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
         self.is_building = true;
+        self.show_console = true;
         self.build_progress = 0.02;
         self.log("Starting native Rust multi-threaded R2 STD build...");
         std::thread::spawn(move || {
@@ -260,6 +278,53 @@ impl SilicaStudioApp {
         if addon_done {
             self.addon_running = false;
             self.addon_rx = None;
+        }
+    }
+
+    fn undo_annotation(&mut self) {
+        if let Some((prev_ph, prev_b)) = self.undo_stack.pop() {
+            if let (Some(proj), Some(s_idx)) = (self.project.as_mut(), self.selected_sample_idx) {
+                if let Some(smp) = proj.samples_by_group.get_mut(&self.selected_group).and_then(|v| v.get_mut(s_idx)) {
+                    self.redo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                    smp.phonemes = prev_ph;
+                    smp.boundaries = prev_b;
+                    smp.dirty = true;
+                    smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                }
+            }
+            self.status_banner = "Undo".to_string();
+        }
+    }
+
+    fn redo_annotation(&mut self) {
+        if let Some((next_ph, next_b)) = self.redo_stack.pop() {
+            if let (Some(proj), Some(s_idx)) = (self.project.as_mut(), self.selected_sample_idx) {
+                if let Some(smp) = proj.samples_by_group.get_mut(&self.selected_group).and_then(|v| v.get_mut(s_idx)) {
+                    self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                    smp.phonemes = next_ph;
+                    smp.boundaries = next_b;
+                    smp.dirty = true;
+                    smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                }
+            }
+            self.status_banner = "Redo".to_string();
+        }
+    }
+
+    fn step_sample(&mut self, delta: isize) {
+        let count = self
+            .project
+            .as_ref()
+            .and_then(|p| p.samples_by_group.get(&self.selected_group))
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let cur = self.selected_sample_idx.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, (count - 1) as isize) as usize;
+        if self.selected_sample_idx != Some(next) {
+            self.select_sample(next);
         }
     }
 
@@ -435,6 +500,7 @@ impl SilicaStudioApp {
                     let (tx, rx) = mpsc::channel();
                     self.addon_rx = Some(rx);
                     self.addon_running = true;
+                    self.show_console = true;
                     run_addon_async(
                         addon,
                         mode,
@@ -454,14 +520,21 @@ impl SilicaStudioApp {
 }
 
 fn phoneme_color(ph: &str) -> Color32 {
-    if is_silence(ph) || ph == "cl" {
-        Color32::from_rgb(62, 66, 74)
+    // Exact SVDBCreator 1.0.3.1 SpectrogramComponent::getPhoneColour palette
+    if is_silence(ph) || ph == "cl" || ph == "br" {
+        Color32::from_rgb(0x55, 0x55, 0x55) // sil / pau
     } else if is_vowel(ph) {
-        Color32::from_rgb(72, 156, 82)
-    } else if matches!(ph, "k" | "ky" | "t" | "ty" | "p" | "py" | "s" | "sh" | "h" | "hy" | "f" | "ch" | "ts") {
-        Color32::from_rgb(186, 118, 44)
+        Color32::from_rgb(0x4a, 0x90, 0xd9) // vowel (blue)
+    } else if matches!(ph, "p" | "py" | "t" | "ty" | "k" | "ky" | "b" | "by" | "d" | "dy" | "g" | "gy" | "ch" | "ts" | "q" | "dx") {
+        Color32::from_rgb(0xd9, 0x4a, 0x4a) // stop (red)
+    } else if matches!(ph, "s" | "sh" | "h" | "hy" | "hh" | "f" | "z" | "j" | "th" | "dh" | "v" | "zh") {
+        Color32::from_rgb(0x4a, 0xd9, 0x4a) // fricative (green)
+    } else if matches!(ph, "m" | "my" | "n" | "ny" | "ng" | "N") {
+        Color32::from_rgb(0xd9, 0xd9, 0x4a) // nasal (yellow)
+    } else if matches!(ph, "r" | "ry" | "l" | "w" | "y") {
+        Color32::from_rgb(0x9b, 0x59, 0xb6) // liquid / approximant (purple)
     } else {
-        Color32::from_rgb(64, 122, 178)
+        Color32::from_rgb(0xd9, 0x8c, 0x4a) // other (orange)
     }
 }
 
@@ -472,9 +545,24 @@ impl eframe::App for SilicaStudioApp {
             ctx.request_repaint();
         }
 
-        // Global shortcuts: Ctrl+S save, Space play/stop
+        // Global SVDBCreator shortcuts: Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Home, Ctrl+Up/Down, Space
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
             self.save_current_sample();
+        }
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z)) && !ctx.wants_keyboard_input() {
+            self.undo_annotation();
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z)) && !ctx.wants_keyboard_input() {
+            self.redo_annotation();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Home)) && !ctx.wants_keyboard_input() {
+            self.scroll_sec = 0.0;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::ArrowDown)) {
+            self.step_sample(1);
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::ArrowUp)) {
+            self.step_sample(-1);
         }
         if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
             if self.audio_player.is_playing() {
@@ -525,8 +613,24 @@ impl eframe::App for SilicaStudioApp {
                             ui.close_menu();
                         }
                     });
+                    ui.menu_button("Edit", |ui| {
+                        if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
+                            self.undo_annotation();
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Shift+Z)")).clicked() {
+                            self.redo_annotation();
+                            ui.close_menu();
+                        }
+                    });
                     ui.menu_button("View", |ui| {
                         ui.checkbox(&mut self.show_spectrogram, "Show Spectrogram Lane");
+                        ui.checkbox(&mut self.show_inspector, "Show Inspector / Settings");
+                        ui.checkbox(&mut self.show_console, "Show Build Console");
+                        if ui.button("Fit Audio to View").clicked() {
+                            self.fit_requested = true;
+                            ui.close_menu();
+                        }
                     });
                     ui.menu_button("Addons", |ui| {
                         if ui.button("Open External Addons...").clicked() {
@@ -600,43 +704,77 @@ impl eframe::App for SilicaStudioApp {
                     if self.is_building {
                         ui.add(egui::ProgressBar::new(self.build_progress).desired_width(140.0).show_percentage());
                     }
+                    if ui.add_enabled(self.loaded_audio.is_some(), egui::Button::new("Fit")).clicked() {
+                        self.fit_requested = true;
+                    }
+                    if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo")).clicked() {
+                        self.undo_annotation();
+                    }
+                    if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo")).clicked() {
+                        self.redo_annotation();
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let addon_lbl = format!("Addons ({})", self.addons.len());
                         if ui.selectable_label(self.show_addons_window, addon_lbl).clicked() {
                             self.show_addons_window = !self.show_addons_window;
                         }
+                        if ui.selectable_label(self.show_inspector, "Inspector").clicked() {
+                            self.show_inspector = !self.show_inspector;
+                        }
+                        if ui.selectable_label(self.show_console, "Console").clicked() {
+                            self.show_console = !self.show_console;
+                        }
                     });
                 });
             });
 
-        // 2. BOTTOM CONSOLE & STATUS BAR
-        egui::TopBottomPanel::bottom("bottom_console")
-            .resizable(true)
-            .default_height(115.0)
-            .min_height(60.0)
+        // 2. SVDBCreator-STYLE THIN STATUS BAR + COLLAPSIBLE BUILD CONSOLE
+        egui::TopBottomPanel::bottom("bottom_status_bar")
+            .exact_height(22.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Build & Diagnostic Console").strong().size(12.0));
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new(&self.status_banner).small().color(Color32::from_rgb(0x90, 0xEE, 0x91)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(&self.status_banner).small().color(Color32::LIGHT_GRAY));
+                        ui.label(
+                            RichText::new("Space: Play | Ctrl+Scroll: Zoom | Right-Click: Split/Edit | Ctrl+Up/Down: Takes | Ctrl+Z: Undo")
+                                .small()
+                                .color(Color32::from_gray(145)),
+                        );
                     });
                 });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.console_logs {
-                            let color = if line.contains("FAILED") || line.contains("Error") {
-                                Color32::from_rgb(240, 105, 105)
-                            } else if line.contains("SUCCEEDED") {
-                                Color32::from_rgb(95, 225, 155)
-                            } else {
-                                Color32::from_gray(205)
-                            };
-                            ui.label(RichText::new(line).monospace().size(11.5).color(color));
-                        }
-                    });
             });
+
+        if self.show_console {
+            egui::TopBottomPanel::bottom("bottom_console")
+                .resizable(true)
+                .default_height(130.0)
+                .min_height(70.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Build & Diagnostic Console").strong().size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Hide").clicked() {
+                                self.show_console = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ctx, |ui| {
+                            for line in &self.console_logs {
+                                let color = if line.contains("FAILED") || line.contains("Error") || line.contains("[Addon:err]") {
+                                    Color32::from_rgb(0xd9, 0x4a, 0x4a)
+                                } else if line.contains("SUCCEEDED") || line.contains("Finished cleanly") {
+                                    Color32::from_rgb(0x90, 0xEE, 0x91)
+                                } else {
+                                    Color32::from_gray(205)
+                                };
+                                ui.label(RichText::new(line).monospace().size(11.5).color(color));
+                            }
+                        });
+                });
+        }
 
         // 3. LEFT PANEL: SUB-LIBRARY & SAMPLE EXPLORER
         egui::SidePanel::left("left_explorer")
@@ -700,7 +838,8 @@ impl eframe::App for SilicaStudioApp {
                 }
             });
 
-        // 4. RIGHT PANEL: VOICEBANK PROPERTIES & PHONEME INSPECTOR
+        // 4. COLLAPSIBLE RIGHT PANEL: VOICEBANK PROPERTIES & PHONEME INSPECTOR
+        if self.show_inspector {
         egui::SidePanel::right("right_inspector")
             .resizable(true)
             .default_width(240.0)
@@ -756,6 +895,7 @@ impl eframe::App for SilicaStudioApp {
                     ui.label(RichText::new("Click any phoneme ribbon on the waveform to inspect, rename, or audition it.").weak());
                 }
             });
+        }
 
         // 5. CENTER WORKSPACE: WAVEFORM + SPECTROGRAM + DRAGGABLE PHONEME BOUNDARIES
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -794,7 +934,12 @@ impl eframe::App for SilicaStudioApp {
                 Sense::click_and_drag(),
             );
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 2.0_f32, Color32::from_rgb(20, 22, 24));
+            if self.fit_requested && aud.duration_sec > 0.01 && rect.width() > 40.0 {
+                self.zoom_px_per_sec = ((rect.width() - 12.0) / aud.duration_sec as f32).clamp(60.0, 2400.0);
+                self.scroll_sec = 0.0;
+                self.fit_requested = false;
+            }
+            painter.rect_filled(rect, 2.0_f32, Color32::from_rgb(0x11, 0x11, 0x11));
 
             // Ctrl+Scroll zoom, regular scroll pan
             if resp.hovered() {
@@ -993,6 +1138,13 @@ impl eframe::App for SilicaStudioApp {
                         }
                     }
                     self.dragging_boundary = best.map(|(bi, _)| bi);
+                    if self.dragging_boundary.is_some() {
+                        self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                        if self.undo_stack.len() > 64 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                    }
                 }
                 if let Some(bi) = self.dragging_boundary {
                     if resp.dragged() {
@@ -1018,6 +1170,86 @@ impl eframe::App for SilicaStudioApp {
                     }
                 }
             }
+
+            // SVDBCreator-style Right-Click Context Menu on Spectrogram/Waveform
+            if resp.secondary_clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    self.ctx_menu_time = x_to_sec(pos.x).clamp(0.0, aud.duration_sec);
+                }
+            }
+            let ctx_t = self.ctx_menu_time;
+            resp.context_menu(|ui| {
+                let region_idx = (0..smp.phonemes.len())
+                    .find(|&i| ctx_t >= smp.boundaries[i] && ctx_t <= smp.boundaries[i + 1]);
+                let nearest_b = (1..smp.boundaries.len().saturating_sub(1))
+                    .map(|bi| (bi, (smp.boundaries[bi] - ctx_t).abs()))
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .filter(|&(_, dt)| dt < 0.04)
+                    .map(|(bi, _)| bi);
+
+                if let Some(ri) = region_idx {
+                    ui.label(RichText::new(format!("Region: '{}' ({:.3}s)", smp.phonemes[ri], ctx_t)).strong());
+                    ui.separator();
+                    if ui.button("Audition Phoneme").clicked() {
+                        self.audio_player.play_slice(&aud.samples, aud.sample_rate, smp.boundaries[ri], smp.boundaries[ri + 1]);
+                        ui.close_menu();
+                    }
+                    if ui.button("Split Region Here").clicked() {
+                        let lo = smp.boundaries[ri] + 0.01;
+                        let hi = smp.boundaries[ri + 1] - 0.01;
+                        if ctx_t > lo && ctx_t < hi {
+                            self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                            self.redo_stack.clear();
+                            let ph_clone = smp.phonemes[ri].clone();
+                            smp.boundaries.insert(ri + 1, ctx_t);
+                            smp.phonemes.insert(ri + 1, ph_clone);
+                            smp.dirty = true;
+                            smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(smp.phonemes.len() > 1, egui::Button::new("Delete Region (merge right)")).clicked() {
+                        self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                        self.redo_stack.clear();
+                        if ri + 1 < smp.phonemes.len() {
+                            smp.phonemes.remove(ri);
+                            smp.boundaries.remove(ri + 1);
+                        } else if ri > 0 {
+                            smp.phonemes.remove(ri);
+                            smp.boundaries.remove(ri);
+                        }
+                        smp.dirty = true;
+                        smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Change Phone", |ui| {
+                        for ph_opt in ["sil", "pau", "cl", "br", "a", "i", "u", "e", "o", "N", "k", "s", "t", "n", "h", "m", "y", "r", "w"] {
+                            if ui.button(ph_opt).clicked() {
+                                self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                                self.redo_stack.clear();
+                                smp.phonemes[ri] = ph_opt.to_string();
+                                smp.dirty = true;
+                                smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+                if let Some(bi) = nearest_b {
+                    ui.separator();
+                    if ui.button("Delete Boundary (merge regions)").clicked() {
+                        self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                        self.redo_stack.clear();
+                        smp.boundaries.remove(bi);
+                        if bi < smp.phonemes.len() {
+                            smp.phonemes.remove(bi);
+                        }
+                        smp.dirty = true;
+                        smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                        ui.close_menu();
+                    }
+                }
+            });
 
             // Playhead cursor
             if let Some(ph_sec) = self.audio_player.playhead_sec() {
