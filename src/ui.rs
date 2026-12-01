@@ -65,6 +65,9 @@ pub struct SilicaStudioApp {
     show_inspector: bool,
     fit_requested: bool,
     ctx_menu_time: f64,
+    wizard_language: String,
+    selected_boundary: Option<usize>,
+    show_shortcuts_window: bool,
 }
 
 impl SilicaStudioApp {
@@ -92,7 +95,7 @@ impl SilicaStudioApp {
             build_progress: 0.0,
             is_building: false,
             console_logs: vec![
-                "Silica Creator ready  EOpen an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
+                "Silica Creator ready — Open a voicebank project folder to begin.".to_string(),
             ],
             status_banner: "Ready".to_string(),
             addons: discover_addons(),
@@ -111,9 +114,12 @@ impl SilicaStudioApp {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             show_console: false,
-            show_inspector: true,
+            show_inspector: false,
             fit_requested: true,
             ctx_menu_time: 0.0,
+            wizard_language: "Japanese / Romaji".to_string(),
+            selected_boundary: None,
+            show_shortcuts_window: false,
         }
     }
 
@@ -179,6 +185,7 @@ impl SilicaStudioApp {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.fit_requested = true;
+        self.selected_boundary = None;
         match load_audio_for_editor(&wp) {
             Ok(aud) => self.loaded_audio = Some(aud),
             Err(e) => {
@@ -221,7 +228,7 @@ impl SilicaStudioApp {
         self.is_building = true;
         self.show_console = true;
         self.build_progress = 0.02;
-        self.log("Starting native Rust multi-threaded R2 STD build...");
+        self.log("Building voicebank...");
         std::thread::spawn(move || {
             run_native_build(proj, cfg, tx);
         });
@@ -482,8 +489,8 @@ impl SilicaStudioApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.addon_export_sfpk, "Export Flat Manager .sfpk");
-                    ui.checkbox(&mut self.addon_store_llsm, "Store full 10-col LLSM (Mandarin RynthV)");
+                    ui.checkbox(&mut self.addon_export_sfpk, "Also export package (.sfpk)");
+                    ui.checkbox(&mut self.addon_store_llsm, "High-detail acoustic mode (recommended for Mandarin)");
                 });
 
                 ui.add_space(6.0);
@@ -564,6 +571,61 @@ impl eframe::App for SilicaStudioApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::ArrowUp)) {
             self.step_sample(-1);
         }
+        if ctx.input(|i| i.key_pressed(Key::F1)) {
+            self.show_shortcuts_window = !self.show_shortcuts_window;
+        }
+        // mLabeler-style phoneme stepping (Tab / Shift+Tab), audition (Enter), and 1ms/10ms boundary nudge (Left/Right)
+        if self.project.is_some() && !ctx.wants_keyboard_input() {
+            let tab_next = ctx.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift);
+            let tab_prev = ctx.input(|i| i.key_pressed(Key::Tab) && i.modifiers.shift);
+            let enter_play = ctx.input(|i| i.key_pressed(Key::Enter));
+            let nudge_left = ctx.input(|i| !i.modifiers.command && i.key_pressed(Key::ArrowLeft));
+            let nudge_right = ctx.input(|i| !i.modifiers.command && i.key_pressed(Key::ArrowRight));
+            let shift_held = ctx.input(|i| i.modifiers.shift);
+
+            if let (Some(proj), Some(s_idx)) = (self.project.as_mut(), self.selected_sample_idx) {
+                if let Some(smp) = proj.samples_by_group.get_mut(&self.selected_group).and_then(|v| v.get_mut(s_idx)) {
+                    let n_ph = smp.phonemes.len();
+                    if n_ph > 0 {
+                        if tab_next {
+                            let next = self.selected_phoneme.map(|i| (i + 1).min(n_ph - 1)).unwrap_or(0);
+                            self.selected_phoneme = Some(next);
+                            self.editing_phoneme_text = smp.phonemes[next].clone();
+                        } else if tab_prev {
+                            let prev = self.selected_phoneme.map(|i| i.saturating_sub(1)).unwrap_or(0);
+                            self.selected_phoneme = Some(prev);
+                            self.editing_phoneme_text = smp.phonemes[prev].clone();
+                        }
+                        if enter_play {
+                            if let (Some(p_idx), Some(aud)) = (self.selected_phoneme, &self.loaded_audio) {
+                                if p_idx < n_ph {
+                                    self.audio_player.play_slice(
+                                        &aud.samples,
+                                        aud.sample_rate,
+                                        smp.boundaries[p_idx],
+                                        smp.boundaries[p_idx + 1],
+                                    );
+                                }
+                            }
+                        }
+                        if (nudge_left || nudge_right) && self.selected_boundary.is_some() {
+                            let bi = self.selected_boundary.unwrap();
+                            if bi >= 1 && bi + 1 < smp.boundaries.len() {
+                                let step = if shift_held { 0.010_f64 } else { 0.001_f64 };
+                                let delta = if nudge_right { step } else { -step };
+                                let lo = smp.boundaries[bi - 1] + 0.005;
+                                let hi = smp.boundaries[bi + 1] - 0.005;
+                                self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                                self.redo_stack.clear();
+                                smp.boundaries[bi] = (smp.boundaries[bi] + delta).clamp(lo, hi);
+                                smp.dirty = true;
+                                smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
             if self.audio_player.is_playing() {
                 self.audio_player.stop();
@@ -579,7 +641,14 @@ impl eframe::App for SilicaStudioApp {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("Open Project (.s5db / WAV+LAB)...").clicked() {
+                        if ui.add_enabled(self.project.is_some(), egui::Button::new("Back to Wizard")).clicked() {
+                            self.audio_player.stop();
+                            self.project = None;
+                            self.loaded_audio = None;
+                            self.selected_sample_idx = None;
+                            ui.close_menu();
+                        }
+                        if ui.button("Open Project...").clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                 self.open_project_dir(dir);
                             }
@@ -590,7 +659,7 @@ impl eframe::App for SilicaStudioApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.add_enabled(self.project.is_some() && !self.is_building, egui::Button::new("Build R2 STD (.nofs / .sfpk)...")).clicked() {
+                        if ui.add_enabled(self.project.is_some() && !self.is_building, egui::Button::new("Build Voicebank...")).clicked() {
                             let def_name = format!("{}.nofs", self.voice_name.trim().replace(' ', "_"));
                             if let Some(out) = rfd::FileDialog::new()
                                 .set_file_name(&def_name)
@@ -645,6 +714,7 @@ impl eframe::App for SilicaStudioApp {
                 });
             });
 
+        if self.project.is_some() {
         egui::TopBottomPanel::top("top_toolbar")
             .exact_height(34.0)
             .show(ctx, |ui| {
@@ -683,7 +753,7 @@ impl eframe::App for SilicaStudioApp {
                     ui.checkbox(&mut self.show_spectrogram, "Spectrogram");
                     ui.separator();
                     let build_btn = egui::Button::new(
-                        RichText::new(if self.is_building { "Building..." } else { "Build R2 STD" })
+                        RichText::new(if self.is_building { "Building..." } else { "Build Voicebank" })
                             .strong()
                             .color(Color32::WHITE),
                     )
@@ -728,6 +798,8 @@ impl eframe::App for SilicaStudioApp {
                 });
             });
 
+        }
+
         // 2. SVDBCreator-STYLE THIN STATUS BAR + COLLAPSIBLE BUILD CONSOLE
         egui::TopBottomPanel::bottom("bottom_status_bar")
             .exact_height(22.0)
@@ -736,7 +808,7 @@ impl eframe::App for SilicaStudioApp {
                     ui.label(RichText::new(&self.status_banner).small().color(Color32::from_rgb(0x90, 0xEE, 0x91)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Space: Play | Ctrl+Scroll: Zoom | Right-Click: Split/Edit | Ctrl+Up/Down: Takes | Ctrl+Z: Undo")
+                            RichText::new("Space: Play | Enter: Audition | Ctrl+Scroll: Zoom | Shift+Drag: Ripple | F1: Shortcuts")
                                 .small()
                                 .color(Color32::from_gray(145)),
                         );
@@ -751,7 +823,7 @@ impl eframe::App for SilicaStudioApp {
                 .min_height(70.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Build & Diagnostic Console").strong().size(12.0));
+                        ui.label(RichText::new("Build Log").strong().size(12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Hide").clicked() {
                                 self.show_console = false;
@@ -776,70 +848,128 @@ impl eframe::App for SilicaStudioApp {
                 });
         }
 
-        // 3. LEFT PANEL: SUB-LIBRARY & SAMPLE EXPLORER
-        egui::SidePanel::left("left_explorer")
-            .resizable(true)
-            .default_width(250.0)
-            .min_width(190.0)
-            .show(ctx, |ui| {
-                ui.heading("Sub-Libraries & Takes");
-                if let Some(proj) = &self.project {
-                    let groups = proj.groups_order.clone();
-                    egui::ComboBox::from_label("Group")
-                        .selected_text(&self.selected_group)
-                        .show_ui(ui, |ui| {
-                            for g in &groups {
-                                if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
-                                    self.selected_sample_idx = None;
-                                }
-                            }
+        // 3. LEFT PANEL: SVDBCreator-STYLE FILE LIST (only shown when a project is open)
+        if self.project.is_some() {
+            egui::SidePanel::left("left_explorer")
+                .resizable(true)
+                .default_width(300.0)
+                .min_width(220.0)
+                .frame(egui::Frame::none().fill(Color32::from_rgb(0x19, 0x19, 0x19)).inner_margin(egui::Margin::same(6.0_f32)))
+                .show(ctx, |ui| {
+                    if let Some(proj) = &self.project {
+                        let groups = proj.groups_order.clone();
+                        ui.horizontal(|ui| {
+                            ui.label("Group:");
+                            egui::ComboBox::from_id_salt("svdb_group_combo")
+                                .selected_text(format!("{} (default)", self.selected_group))
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for g in &groups {
+                                        if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
+                                            self.selected_sample_idx = None;
+                                        }
+                                    }
+                                });
                         });
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.search_query).hint_text("Filter samples..."));
-                    });
-                    ui.checkbox(&mut self.only_warnings, "Only annotation warnings");
-                    ui.separator();
+                        ui.add_space(4.0);
 
-                    let mut clicked_idx: Option<usize> = None;
-                    if let Some(smps) = proj.samples_by_group.get(&self.selected_group) {
-                        let q = self.search_query.to_lowercase();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (idx, smp) in smps.iter().enumerate() {
-                                let is_warn = matches!(smp.health, HealthStatus::Warning(_));
-                                if self.only_warnings && !is_warn {
-                                    continue;
+                        if let Some(smps) = proj.samples_by_group.get(&self.selected_group) {
+                            let ok_cnt = smps.iter().filter(|s| !matches!(s.health, HealthStatus::Warning(_))).count();
+                            let total_cnt = smps.len().max(1);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{ok_cnt}/{} takes ready", smps.len()))
+                                        .small()
+                                        .color(Color32::from_gray(190)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let frac = ok_cnt as f32 / total_cnt as f32;
+                                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(64.0, 8.0), Sense::hover());
+                                    ui.painter().rect_filled(bar_r, 4.0_f32, Color32::from_rgb(0x30, 0x30, 0x30));
+                                    let fill_r = Rect::from_min_max(
+                                        bar_r.min,
+                                        Pos2::new(bar_r.left() + bar_r.width() * frac, bar_r.bottom()),
+                                    );
+                                    ui.painter().rect_filled(fill_r, 4.0_f32, Color32::from_rgb(0x4A, 0xD9, 0x4A));
+                                });
+                            });
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .hint_text("Search filename or phoneme...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(&mut self.only_warnings, "Only annotation warnings");
+                            ui.add_space(3.0);
+
+                            let mut clicked_idx: Option<usize> = None;
+                            let q = self.search_query.to_lowercase();
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for (idx, smp) in smps.iter().enumerate() {
+                                    let is_warn = matches!(smp.health, HealthStatus::Warning(_));
+                                    if self.only_warnings && !is_warn {
+                                        continue;
+                                    }
+                                    if !q.is_empty() && !smp.sample_id.to_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    let selected = self.selected_sample_idx == Some(idx);
+                                    let row_h = 22.0_f32;
+                                    let (row_r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), row_h),
+                                        Sense::click(),
+                                    );
+                                    let bg = if selected {
+                                        Color32::from_rgb(0x2A, 0x4A, 0x32)
+                                    } else if idx % 2 == 0 {
+                                        Color32::from_rgb(0x1C, 0x1C, 0x1C)
+                                    } else {
+                                        Color32::from_rgb(0x19, 0x19, 0x19)
+                                    };
+                                    ui.painter().rect_filled(row_r, 0.0_f32, bg);
+                                    if selected {
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(row_r.right() - 3.0_f32, row_r.top()),
+                                            row_r.max,
+                                        );
+                                        ui.painter().rect_filled(bar, 0.0_f32, Color32::from_rgb(0x90, 0xEE, 0x91));
+                                    }
+                                    let dot_col = if is_warn {
+                                        Color32::from_rgb(0xFF, 0x8A, 0x5C)
+                                    } else {
+                                        Color32::from_rgb(0x8F, 0xD4, 0xFF)
+                                    };
+                                    ui.painter().circle_filled(
+                                        Pos2::new(row_r.left() + 9.0_f32, row_r.center().y),
+                                        3.2_f32,
+                                        dot_col,
+                                    );
+                                    let dirty_mark = if smp.dirty { "*" } else { "" };
+                                    ui.painter().text(
+                                        Pos2::new(row_r.left() + 18.0_f32, row_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!("{}{}.wav", smp.sample_id, dirty_mark),
+                                        FontId::proportional(12.5_f32),
+                                        Color32::from_gray(232),
+                                    );
+                                    if let HealthStatus::Warning(ref w) = smp.health {
+                                        resp.clone().on_hover_text(w);
+                                    }
+                                    if resp.clicked() {
+                                        clicked_idx = Some(idx);
+                                    }
                                 }
-                                if !q.is_empty() && !smp.sample_id.to_lowercase().contains(&q) {
-                                    continue;
-                                }
-                                let selected = self.selected_sample_idx == Some(idx);
-                                let badge = if is_warn { "[!] " } else if smp.dirty { "* " } else { "" };
-                                let txt = format!("{badge}{}", smp.sample_id);
-                                let rt = if is_warn {
-                                    RichText::new(txt).color(Color32::from_rgb(245, 185, 75))
-                                } else {
-                                    RichText::new(txt)
-                                };
-                                let resp = ui.selectable_label(selected, rt);
-                                if let HealthStatus::Warning(ref w) = smp.health {
-                                    resp.clone().on_hover_text(w);
-                                }
-                                if resp.clicked() {
-                                    clicked_idx = Some(idx);
-                                }
+                            });
+                            if let Some(idx) = clicked_idx {
+                                self.select_sample(idx);
                             }
-                        });
+                        }
                     }
-                    if let Some(idx) = clicked_idx {
-                        self.select_sample(idx);
-                    }
-                } else {
-                    ui.label(RichText::new("No project loaded.\nClick 'Open Project...' to load an SVDBCreator (.s5db) or .wav + .lab folder.").weak());
-                }
-            });
+                });
+        }
 
         // 4. COLLAPSIBLE RIGHT PANEL: VOICEBANK PROPERTIES & PHONEME INSPECTOR
-        if self.show_inspector {
+        if self.project.is_some() && self.show_inspector {
         egui::SidePanel::right("right_inspector")
             .resizable(true)
             .default_width(240.0)
@@ -851,9 +981,9 @@ impl eframe::App for SilicaStudioApp {
                 ui.text_edit_singleline(&mut self.voice_name);
                 ui.label("Version");
                 ui.text_edit_singleline(&mut self.voice_version);
-                ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Target dBFS"));
-                ui.checkbox(&mut self.auto_sanitize, "Auto-sanitize annotations");
-                ui.checkbox(&mut self.export_sfpk, "Export Flat Manager .sfpk");
+                ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Loudness (dB)"));
+                ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
+                ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.separator();
 
                 ui.heading("Selected Phoneme");
@@ -898,10 +1028,88 @@ impl eframe::App for SilicaStudioApp {
         }
 
         // 5. CENTER WORKSPACE: WAVEFORM + SPECTROGRAM + DRAGGABLE PHONEME BOUNDARIES
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(0x24, 0x24, 0x24)))
+            .show(ctx, |ui| {
+            if self.project.is_none() {
+                // EXACT SVDBCreator Centered Startup Wizard
+                let avail = ui.available_size();
+                let card_w = 430.0_f32;
+                let card_h = 260.0_f32;
+                let top_pad = ((avail.y - card_h) * 0.42_f32).max(24.0_f32);
+                let left_pad = ((avail.x - card_w) * 0.5_f32).max(16.0_f32);
+
+                ui.add_space(top_pad);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(card_w);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Silica Creator")
+                                    .strong()
+                                    .size(24.0_f32)
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                        ui.add_space(20.0);
+
+                        egui::Grid::new("wizard_form_grid")
+                            .num_columns(2)
+                            .spacing([14.0_f32, 10.0_f32])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Database Name:").size(13.0_f32));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.voice_name)
+                                        .desired_width(280.0_f32),
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("Language:").size(13.0_f32));
+                                egui::ComboBox::from_id_salt("wizard_lang_combo")
+                                    .selected_text(&self.wizard_language)
+                                    .width(280.0_f32)
+                                    .show_ui(ui, |ui| {
+                                        for opt in ["Japanese / Romaji", "English / Arpabet", "Mandarin / X-SAMPA"] {
+                                            ui.selectable_value(&mut self.wizard_language, opt.to_string(), opt);
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new("Output Format:").size(13.0_f32));
+                                ui.label(
+                                    RichText::new("Standard Voicebank (.nofs / .sfpk)")
+                                        .size(12.5_f32)
+                                        .color(Color32::from_rgb(0x90, 0xEE, 0x91)),
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.add_space(18.0);
+                        let half_w = (card_w - 10.0_f32) * 0.5_f32;
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new("Open Project...")).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.open_project_dir(dir);
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new(format!("External Addons ({})...", self.addons.len()))).clicked() {
+                                self.show_addons_window = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new("View Build Log")).clicked() {
+                            self.show_console = true;
+                        }
+                    });
+                });
+                return;
+            }
+
             let Some(aud) = &self.loaded_audio else {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Select a take on the left to inspect its waveform, spectrogram, and phoneme boundaries.").size(14.0).weak());
+                    ui.label(RichText::new("Select a take on the left to inspect its waveform, spectrogram, and phoneme boundaries.").size(14.0_f32).weak());
                 });
                 return;
             };
@@ -941,16 +1149,29 @@ impl eframe::App for SilicaStudioApp {
             }
             painter.rect_filled(rect, 2.0_f32, Color32::from_rgb(0x11, 0x11, 0x11));
 
-            // Ctrl+Scroll zoom, regular scroll pan
+            // mLabeler-style Cursor-Centered Zoom (Ctrl+Scroll), Scroll Pan, and Middle-Mouse Drag Pan
             if resp.hovered() {
                 let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
                 let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                let pointer_x = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x).unwrap_or(rect.center().x);
                 if scroll_y.abs() > 0.1 {
                     if ctrl {
-                        self.zoom_px_per_sec = (self.zoom_px_per_sec * (1.0 + scroll_y * 0.002)).clamp(120.0, 2400.0);
+                        let old_zoom = self.zoom_px_per_sec;
+                        let anchor_sec = self.scroll_sec + ((pointer_x - rect.left()) / old_zoom) as f64;
+                        let new_zoom = (old_zoom * (1.0 + scroll_y * 0.0025)).clamp(60.0, 3200.0);
+                        self.zoom_px_per_sec = new_zoom;
+                        self.scroll_sec = (anchor_sec - ((pointer_x - rect.left()) / new_zoom) as f64)
+                            .clamp(0.0, (aud.duration_sec - 0.05).max(0.0));
                     } else {
                         self.scroll_sec = (self.scroll_sec - scroll_y as f64 / self.zoom_px_per_sec as f64)
-                            .clamp(0.0, (aud.duration_sec - 0.1).max(0.0));
+                            .clamp(0.0, (aud.duration_sec - 0.05).max(0.0));
+                    }
+                }
+                if ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+                    let dx = ui.input(|i| i.pointer.delta().x);
+                    if dx.abs() > 0.0 {
+                        self.scroll_sec = (self.scroll_sec - dx as f64 / self.zoom_px_per_sec as f64)
+                            .clamp(0.0, (aud.duration_sec - 0.05).max(0.0));
                     }
                 }
             }
@@ -1014,7 +1235,7 @@ impl eframe::App for SilicaStudioApp {
                 Stroke::new(1.0_f32, Color32::from_gray(48)),
             );
             let px_w = wave_rect.width().max(1.0) as usize;
-            let wave_col = Color32::from_rgb(106, 208, 134);
+            let wave_col = Color32::from_rgb(0x5E, 0x9C, 0x66);
             for px in 0..px_w {
                 let t0 = x_to_sec(wave_rect.left() + px as f32);
                 let t1 = x_to_sec(wave_rect.left() + (px + 1) as f32);
@@ -1100,8 +1321,14 @@ impl eframe::App for SilicaStudioApp {
                         fill.b().saturating_add(45),
                     );
                 }
-                painter.rect_filled(r_seg, 1.5_f32, fill);
-                painter.rect_stroke(r_seg, 1.5_f32, Stroke::new(1.0_f32, Color32::from_rgb(26, 28, 32)));
+                let bar_bg = if self.selected_phoneme == Some(i) {
+                    Color32::from_rgb(0x2A, 0x4A, 0x32)
+                } else {
+                    Color32::from_rgb(0x16, 0x16, 0x18)
+                };
+                painter.rect_filled(r_seg, 0.0_f32, bar_bg);
+                let accent = Rect::from_min_max(r_seg.min, Pos2::new(r_seg.right(), r_seg.top() + 2.5_f32));
+                painter.rect_filled(accent, 0.0_f32, fill);
                 if r_seg.width() > 16.0 {
                     painter.text(
                         r_seg.center(),
@@ -1119,8 +1346,8 @@ impl eframe::App for SilicaStudioApp {
                 if bx < rect.left() || bx > rect.right() {
                     continue;
                 }
-                let active = self.dragging_boundary == Some(bi);
-                let col = if active { Color32::from_rgb(255, 220, 80) } else { Color32::from_rgba_unmultiplied(245, 245, 255, 165) };
+                let active = self.dragging_boundary == Some(bi) || self.selected_boundary == Some(bi);
+                let col = if active { Color32::from_rgb(0xFF, 0xFF, 0x80) } else { Color32::from_rgb(0xD8, 0xC8, 0x48) };
                 painter.line_segment(
                     [Pos2::new(bx, rect.top()), Pos2::new(bx, rect.bottom())],
                     Stroke::new(if active { 2.5_f32 } else { 1.2_f32 }, col),
@@ -1138,7 +1365,8 @@ impl eframe::App for SilicaStudioApp {
                         }
                     }
                     self.dragging_boundary = best.map(|(bi, _)| bi);
-                    if self.dragging_boundary.is_some() {
+                    if let Some(bi) = self.dragging_boundary {
+                        self.selected_boundary = Some(bi);
                         self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
                         if self.undo_stack.len() > 64 {
                             self.undo_stack.remove(0);
@@ -1148,10 +1376,23 @@ impl eframe::App for SilicaStudioApp {
                 }
                 if let Some(bi) = self.dragging_boundary {
                     if resp.dragged() {
-                        let lo = smp.boundaries[bi - 1] + 0.005;
-                        let hi = smp.boundaries[bi + 1] - 0.005;
-                        let t = x_to_sec(pos.x).clamp(lo, hi);
-                        smp.boundaries[bi] = t;
+                        let ripple = ui.input(|i| i.modifiers.shift);
+                        if ripple {
+                            let old_t = smp.boundaries[bi];
+                            let lo = smp.boundaries[bi - 1] + 0.005;
+                            let last_interior = smp.boundaries.len().saturating_sub(2);
+                            let max_shift = (aud.duration_sec - 0.005) - smp.boundaries[last_interior];
+                            let min_shift = lo - old_t;
+                            let delta = (x_to_sec(pos.x) - old_t).clamp(min_shift, max_shift);
+                            for k in bi..=last_interior {
+                                smp.boundaries[k] += delta;
+                            }
+                        } else {
+                            let lo = smp.boundaries[bi - 1] + 0.005;
+                            let hi = smp.boundaries[bi + 1] - 0.005;
+                            let t = x_to_sec(pos.x).clamp(lo, hi);
+                            smp.boundaries[bi] = t;
+                        }
                         smp.dirty = true;
                         smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
                     }
@@ -1264,5 +1505,38 @@ impl eframe::App for SilicaStudioApp {
         });
  
         self.render_addons_window(ctx);
+        if self.show_shortcuts_window {
+            let mut open = self.show_shortcuts_window;
+            egui::Window::new("Keyboard & Mouse Controls")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(390.0)
+                .show(ctx, |ui| {
+                    egui::Grid::new("shortcuts_grid").num_columns(2).spacing([16.0_f32, 6.0_f32]).show(ui, |ui| {
+                        for (k, d) in [
+                            ("Space", "Play / Stop full take"),
+                            ("Enter", "Audition selected phoneme"),
+                            ("Tab / Shift+Tab", "Select next / previous phoneme"),
+                            ("Drag boundary", "Move single boundary"),
+                            ("Shift + Drag boundary", "Ripple move all following boundaries"),
+                            ("Left / Right Arrow", "Nudge selected boundary (+/- 1 ms)"),
+                            ("Shift + Left / Right", "Nudge selected boundary (+/- 10 ms)"),
+                            ("Ctrl + Mouse Wheel", "Zoom centered on cursor"),
+                            ("Mouse Wheel / Middle-Drag", "Pan timeline left / right"),
+                            ("Right-Click on canvas", "Split, merge, delete, or change phoneme"),
+                            ("Ctrl + Up / Down", "Previous / Next take in list"),
+                            ("Ctrl + Z / Ctrl + Shift + Z", "Undo / Redo"),
+                            ("Ctrl + S", "Save labels"),
+                            ("Home", "Jump to start of audio"),
+                            ("F1", "Toggle this shortcuts window"),
+                        ] {
+                            ui.label(RichText::new(k).strong().color(Color32::from_rgb(0x90, 0xEE, 0x91)));
+                            ui.label(d);
+                            ui.end_row();
+                        }
+                    });
+                });
+            self.show_shortcuts_window = open;
+        }
     }
 }
