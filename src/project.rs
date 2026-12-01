@@ -117,7 +117,7 @@ pub fn en_arpabet_ude_47() -> [&'static str; 47] {
 
 pub fn zh_xsampa_ude_57() -> [&'static str; 57] {
     [
-        "a", "A", "AU", "aI", "an", "aN", "e", "eI", "en", "eN", "@", "@`", "i", "i\", "ia",
+        "a", "A", "AU", "aI", "an", "aN", "e", "eI", "en", "eN", "@", "@`", "i", "i\\", "ia",
         "iA", "iAU", "ie", "iE", "in", "iN", "io", "iOU", "iU", "o", "OU", "u", "ua", "uA",
         "uaI", "uan", "uaN", "ue", "ueI", "u@n", "uo", "y", "yE", "yn", "p", "ph", "m", "f",
         "t", "th", "n", "l", "k", "kh", "x", "ts", "tsh", "s", "ts`", "tsh`", "s`", "sil",
@@ -137,7 +137,7 @@ pub fn is_vowel(ph: &str) -> bool {
         ph,
         "a" | "i" | "u" | "e" | "o" | "N"
             | "aa" | "ae" | "ah" | "ao" | "aw" | "ax" | "ay" | "eh" | "er" | "ey" | "ih" | "iy" | "ow" | "oy" | "uh" | "uw"
-            | "A" | "AU" | "aI" | "an" | "aN" | "eI" | "en" | "eN" | "@" | "@`" | "i\" | "ia" | "iA" | "iAU"
+            | "A" | "AU" | "aI" | "an" | "aN" | "eI" | "en" | "eN" | "@" | "@`" | "i\\" | "ia" | "iA" | "iAU"
             | "ie" | "iE" | "in" | "iN" | "io" | "iOU" | "iU" | "OU" | "ua" | "uA" | "uaI" | "uan" | "uaN"
             | "ue" | "ueI" | "u@n" | "uo" | "y" | "yE" | "yn"
     )
