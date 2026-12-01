@@ -84,7 +84,7 @@ impl SilicaStudioApp {
             build_progress: 0.0,
             is_building: false,
             console_logs: vec![
-                "Silica Studio (Rust) ready — Open an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
+                "Silica Creator ready — Open an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
             ],
             status_banner: "Ready".to_string(),
             addons: discover_addons(),
@@ -455,13 +455,13 @@ impl SilicaStudioApp {
 
 fn phoneme_color(ph: &str) -> Color32 {
     if is_silence(ph) || ph == "cl" {
-        Color32::from_rgb(72, 82, 98)
+        Color32::from_rgb(62, 66, 74)
     } else if is_vowel(ph) {
-        Color32::from_rgb(38, 152, 114)
+        Color32::from_rgb(72, 156, 82)
     } else if matches!(ph, "k" | "ky" | "t" | "ty" | "p" | "py" | "s" | "sh" | "h" | "hy" | "f" | "ch" | "ts") {
-        Color32::from_rgb(196, 132, 46)
+        Color32::from_rgb(186, 118, 44)
     } else {
-        Color32::from_rgb(54, 132, 198)
+        Color32::from_rgb(64, 122, 178)
     }
 }
 
@@ -485,16 +485,71 @@ impl eframe::App for SilicaStudioApp {
             }
         }
 
-        // 1. TOP TOOLBAR (SVDBCreator-style)
+        // 1. TOP MENU BAR + SVDBCreator-STYLE CONTROL STRIP
+        egui::TopBottomPanel::top("top_menubar")
+            .exact_height(24.0)
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open Project (.s5db / WAV+LAB)...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.open_project_dir(dir);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save Annotation (Ctrl+S)")).clicked() {
+                            self.save_current_sample();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(self.project.is_some() && !self.is_building, egui::Button::new("Build R2 STD (.nofs / .sfpk)...")).clicked() {
+                            let def_name = format!("{}.nofs", self.voice_name.trim().replace(' ', "_"));
+                            if let Some(out) = rfd::FileDialog::new()
+                                .set_file_name(&def_name)
+                                .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                                .save_file()
+                            {
+                                self.start_r2_build(out);
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Transport", |ui| {
+                        let lbl = if self.audio_player.is_playing() { "Stop (Space)" } else { "Play (Space)" };
+                        if ui.add_enabled(self.loaded_audio.is_some(), egui::Button::new(lbl)).clicked() {
+                            if self.audio_player.is_playing() {
+                                self.audio_player.stop();
+                            } else if let Some(aud) = &self.loaded_audio {
+                                self.audio_player.play_slice(&aud.samples, aud.sample_rate, 0.0, aud.duration_sec);
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        ui.checkbox(&mut self.show_spectrogram, "Show Spectrogram Lane");
+                    });
+                    ui.menu_button("Addons", |ui| {
+                        if ui.button("Open External Addons...").clicked() {
+                            self.show_addons_window = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Reload Addons").clicked() {
+                            self.addons = discover_addons();
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+
         egui::TopBottomPanel::top("top_toolbar")
-            .exact_height(42.0)
+            .exact_height(34.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        RichText::new("SILICA STUDIO")
+                        RichText::new("SILICA CREATOR")
                             .strong()
-                            .size(15.0)
-                            .color(Color32::from_rgb(90, 215, 195)),
+                            .size(13.5)
+                            .color(Color32::from_rgb(112, 206, 120)),
                     );
                     ui.separator();
                     if ui.button("Open Project...").clicked() {
@@ -503,13 +558,13 @@ impl eframe::App for SilicaStudioApp {
                         }
                     }
                     if ui
-                        .add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save (Ctrl+S)"))
+                        .add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save"))
                         .clicked()
                     {
                         self.save_current_sample();
                     }
                     ui.separator();
-                    let play_lbl = if self.audio_player.is_playing() { "Stop (Space)" } else { "Play (Space)" };
+                    let play_lbl = if self.audio_player.is_playing() { "Stop" } else { "Play" };
                     if ui
                         .add_enabled(self.loaded_audio.is_some(), egui::Button::new(play_lbl))
                         .clicked()
@@ -524,11 +579,11 @@ impl eframe::App for SilicaStudioApp {
                     ui.checkbox(&mut self.show_spectrogram, "Spectrogram");
                     ui.separator();
                     let build_btn = egui::Button::new(
-                        RichText::new(if self.is_building { "Building..." } else { "Build R2 STD (.nofs / .sfpk)" })
+                        RichText::new(if self.is_building { "Building..." } else { "Build R2 STD" })
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(Color32::from_rgb(36, 134, 118));
+                    .fill(Color32::from_rgb(66, 148, 76));
                     if ui.add_enabled(self.project.is_some() && !self.is_building, build_btn).clicked() {
                         let def_name = format!(
                             "{}.nofs",
@@ -545,11 +600,12 @@ impl eframe::App for SilicaStudioApp {
                     if self.is_building {
                         ui.add(egui::ProgressBar::new(self.build_progress).desired_width(140.0).show_percentage());
                     }
-                    ui.separator();
-                    let addon_lbl = format!("Addons ({})", self.addons.len());
-                    if ui.selectable_label(self.show_addons_window, addon_lbl).clicked() {
-                        self.show_addons_window = !self.show_addons_window;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let addon_lbl = format!("Addons ({})", self.addons.len());
+                        if ui.selectable_label(self.show_addons_window, addon_lbl).clicked() {
+                            self.show_addons_window = !self.show_addons_window;
+                        }
+                    });
                 });
             });
 
@@ -738,7 +794,7 @@ impl eframe::App for SilicaStudioApp {
                 Sense::click_and_drag(),
             );
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 22, 28));
+            painter.rect_filled(rect, 2.0_f32, Color32::from_rgb(20, 22, 24));
 
             // Ctrl+Scroll zoom, regular scroll pan
             if resp.hovered() {
@@ -754,11 +810,22 @@ impl eframe::App for SilicaStudioApp {
                 }
             }
 
-            let ribbon_h = 34.0;
-            let wave_rect = Rect::from_min_max(
-                Pos2::new(rect.left(), rect.top() + ribbon_h),
-                rect.max,
-            );
+            let ruler_h = 20.0_f32;
+            let ribbon_h = 26.0_f32;
+            let header_h = ruler_h + ribbon_h;
+            let ruler_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + ruler_h));
+            let body_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + header_h), rect.max);
+
+            let (wave_rect, spec_rect) = if self.show_spectrogram && aud.spec_cols > 1 && aud.spec_bins > 1 {
+                let split_y = body_rect.top() + body_rect.height() * 0.42_f32;
+                (
+                    Rect::from_min_max(body_rect.min, Pos2::new(body_rect.right(), split_y - 1.0_f32)),
+                    Some(Rect::from_min_max(Pos2::new(body_rect.left(), split_y + 1.0_f32), body_rect.max)),
+                )
+            } else {
+                (body_rect, None)
+            };
+
             let sec_to_x = |t: f64| -> f32 {
                 rect.left() + ((t - self.scroll_sec) as f32) * self.zoom_px_per_sec
             };
@@ -766,43 +833,43 @@ impl eframe::App for SilicaStudioApp {
                 self.scroll_sec + ((x - rect.left()) / self.zoom_px_per_sec) as f64
             };
 
-            // Draw STFT Spectrogram backdrop
-            if self.show_spectrogram && aud.spec_cols > 1 && aud.spec_bins > 1 {
-                let col_dt = aud.duration_sec / aud.spec_cols as f64;
-                let bin_h = wave_rect.height() / aud.spec_bins as f32;
-                for c in 0..aud.spec_cols {
-                    let x0 = sec_to_x(c as f64 * col_dt);
-                    let x1 = sec_to_x((c + 1) as f64 * col_dt);
-                    if x1 < wave_rect.left() || x0 > wave_rect.right() {
-                        continue;
-                    }
-                    for b in 0..aud.spec_bins {
-                        let v = aud.spec_data[c * aud.spec_bins + b];
-                        if v < 0.08 {
-                            continue;
-                        }
-                        let col = Color32::from_rgba_unmultiplied(
-                            (v * 185.0) as u8,
-                            (v * v * 115.0) as u8,
-                            (45.0 + v * 155.0) as u8,
-                            115,
-                        );
-                        let y1 = wave_rect.bottom() - b as f32 * bin_h;
-                        let y0 = y1 - bin_h;
-                        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 1.0), y1)), 0.0, col);
-                    }
+            // Time Ruler (SynthV-style)
+            painter.rect_filled(ruler_rect, 0.0_f32, Color32::from_rgb(30, 32, 36));
+            painter.line_segment(
+                [Pos2::new(ruler_rect.left(), ruler_rect.bottom()), Pos2::new(ruler_rect.right(), ruler_rect.bottom())],
+                Stroke::new(1.0_f32, Color32::from_rgb(56, 60, 66)),
+            );
+            let step_sec = if self.zoom_px_per_sec > 700.0 { 0.1 } else if self.zoom_px_per_sec > 260.0 { 0.25 } else { 0.5 };
+            let t_start = (self.scroll_sec / step_sec).floor() * step_sec;
+            let mut t_tick = t_start.max(0.0);
+            while sec_to_x(t_tick) <= rect.right() && t_tick <= aud.duration_sec + step_sec {
+                let tx = sec_to_x(t_tick);
+                if tx >= rect.left() {
+                    painter.line_segment(
+                        [Pos2::new(tx, ruler_rect.bottom() - 6.0_f32), Pos2::new(tx, ruler_rect.bottom())],
+                        Stroke::new(1.0_f32, Color32::from_gray(115)),
+                    );
+                    painter.text(
+                        Pos2::new(tx + 3.0_f32, ruler_rect.top() + 3.0_f32),
+                        egui::Align2::LEFT_TOP,
+                        format!("{t_tick:.2}s"),
+                        FontId::proportional(10.5_f32),
+                        Color32::from_gray(165),
+                    );
                 }
+                t_tick += step_sec;
             }
 
-            // Draw Waveform
+            // Dedicated Waveform Lane
+            painter.rect_filled(wave_rect, 0.0_f32, Color32::from_rgb(22, 24, 27));
             let mid_y = wave_rect.center().y;
-            let half_h = wave_rect.height() * 0.44;
+            let half_h = wave_rect.height() * 0.44_f32;
             painter.line_segment(
                 [Pos2::new(wave_rect.left(), mid_y), Pos2::new(wave_rect.right(), mid_y)],
-                Stroke::new(1.0_f32, Color32::from_gray(55)),
+                Stroke::new(1.0_f32, Color32::from_gray(48)),
             );
             let px_w = wave_rect.width().max(1.0) as usize;
-            let wave_col = Color32::from_rgb(95, 225, 205);
+            let wave_col = Color32::from_rgb(106, 208, 134);
             for px in 0..px_w {
                 let t0 = x_to_sec(wave_rect.left() + px as f32);
                 let t1 = x_to_sec(wave_rect.left() + (px + 1) as f32);
@@ -824,7 +891,52 @@ impl eframe::App for SilicaStudioApp {
                 );
             }
 
-            // Draw Phoneme Ribbons & Draggable Vertical Boundaries
+            // Dedicated Spectrogram Lane (cleanly below Waveform, SVDBCreator-style)
+            if let Some(srect) = spec_rect {
+                painter.line_segment(
+                    [Pos2::new(rect.left(), srect.top() - 1.0_f32), Pos2::new(rect.right(), srect.top() - 1.0_f32)],
+                    Stroke::new(1.0_f32, Color32::from_rgb(56, 60, 66)),
+                );
+                painter.rect_filled(srect, 0.0_f32, Color32::from_rgb(16, 18, 20));
+                let col_dt = aud.duration_sec / aud.spec_cols as f64;
+                let bin_h = srect.height() / aud.spec_bins as f32;
+                for c in 0..aud.spec_cols {
+                    let x0 = sec_to_x(c as f64 * col_dt);
+                    let x1 = sec_to_x((c + 1) as f64 * col_dt);
+                    if x1 < srect.left() || x0 > srect.right() {
+                        continue;
+                    }
+                    for b in 0..aud.spec_bins {
+                        let v = aud.spec_data[c * aud.spec_bins + b];
+                        if v < 0.06 {
+                            continue;
+                        }
+                        // Clean SVDBCreator-style dark-slate -> teal -> warm amber intensity ramp
+                        let col = if v < 0.55 {
+                            let t = v / 0.55;
+                            Color32::from_rgb(
+                                (20.0 + t * 24.0) as u8,
+                                (28.0 + t * 115.0) as u8,
+                                (42.0 + t * 88.0) as u8,
+                            )
+                        } else {
+                            let t = (v - 0.55) / 0.45;
+                            Color32::from_rgb(
+                                (44.0 + t * 195.0) as u8,
+                                (143.0 + t * 82.0) as u8,
+                                (130.0 - t * 65.0) as u8,
+                            )
+                        };
+                        let y1 = srect.bottom() - b as f32 * bin_h;
+                        let y0 = y1 - bin_h;
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 1.0), y1)), 0.0_f32, col);
+                    }
+                }
+            }
+
+            // Draw Phoneme Ribbons (sharp SynthV 1px-rounded blocks)
+            let rib_top = ruler_rect.bottom() + 2.0_f32;
+            let rib_bot = ruler_rect.bottom() + ribbon_h - 2.0_f32;
             for i in 0..smp.phonemes.len() {
                 let x0 = sec_to_x(smp.boundaries[i]);
                 let x1 = sec_to_x(smp.boundaries[i + 1]);
@@ -832,8 +944,8 @@ impl eframe::App for SilicaStudioApp {
                     continue;
                 }
                 let r_seg = Rect::from_min_max(
-                    Pos2::new(x0.max(rect.left()), rect.top() + 2.0),
-                    Pos2::new(x1.min(rect.right()), rect.top() + ribbon_h - 2.0),
+                    Pos2::new(x0.max(rect.left()), rib_top),
+                    Pos2::new(x1.min(rect.right()), rib_bot),
                 );
                 let mut fill = phoneme_color(&smp.phonemes[i]);
                 if self.selected_phoneme == Some(i) {
@@ -843,14 +955,14 @@ impl eframe::App for SilicaStudioApp {
                         fill.b().saturating_add(45),
                     );
                 }
-                painter.rect_filled(r_seg, 3.0, fill);
-                painter.rect_stroke(r_seg, 3.0, Stroke::new(1.0_f32, Color32::from_gray(30)));
-                if r_seg.width() > 18.0 {
+                painter.rect_filled(r_seg, 1.5_f32, fill);
+                painter.rect_stroke(r_seg, 1.5_f32, Stroke::new(1.0_f32, Color32::from_rgb(26, 28, 32)));
+                if r_seg.width() > 16.0 {
                     painter.text(
                         r_seg.center(),
                         egui::Align2::CENTER_CENTER,
                         &smp.phonemes[i],
-                        FontId::proportional(13.0),
+                        FontId::proportional(12.5_f32),
                         Color32::WHITE,
                     );
                 }
