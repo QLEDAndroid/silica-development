@@ -231,32 +231,27 @@ pub enum FeffRow {
     Str(String, Vec<String>),
     F64(String, Vec<f64>),
     I32(String, Vec<i32>),
+    StrEntries(String, Vec<String>),
 }
 
 pub fn encode_feff_config(rows: &[FeffRow]) -> Vec<u8> {
     let mut out = Vec::<u8>::new();
     out.extend_from_slice(&0x0000_FEFFu32.to_le_bytes());
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    let mut row_counts: HashMap<(u32, String), u32> = HashMap::new();
-    for row in rows {
+    for (row_idx, row) in rows.iter().enumerate() {
         let (tag, key) = match row {
-            FeffRow::Str(k, _) => (0u32, k.clone()),
-            FeffRow::F64(k, _) => (1u32, k.clone()),
-            FeffRow::I32(k, _) => (2u32, k.clone()),
-        };
-        let r_idx = {
-            let e = row_counts.entry((tag, key.clone())).or_insert(0);
-            let cur = *e;
-            *e += 1;
-            cur
+            FeffRow::Str(k, _) => (0u32, k.as_str()),
+            FeffRow::F64(k, _) => (1u32, k.as_str()),
+            FeffRow::I32(k, _) => (2u32, k.as_str()),
+            FeffRow::StrEntries(k, _) => (3u32, k.as_str()),
         };
         let k_enc = lcg_xor_bytes(key.as_bytes());
         out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&r_idx.to_le_bytes());
+        out.extend_from_slice(&(row_idx as u32).to_le_bytes());
         out.extend_from_slice(&(k_enc.len() as u16).to_le_bytes());
         out.extend_from_slice(&k_enc);
         match row {
-            FeffRow::Str(_, vals) => {
+            FeffRow::Str(_, vals) | FeffRow::StrEntries(_, vals) => {
                 out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                 for s in vals {
                     let sb = s.as_bytes();
@@ -283,22 +278,21 @@ pub fn encode_feff_config(rows: &[FeffRow]) -> Vec<u8> {
 
 pub fn to_canonical_pitch(label: &str) -> String {
     let tail = label.rsplit('_').next().unwrap_or(label).trim();
-    let bytes = tail.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() {
-        let note = bytes[0] as char;
-        if ('A'..='G').contains(&note) {
-            if bytes.len() == 2 && bytes[1].is_ascii_digit() {
-                return format!("{note}{}", bytes[1] as char);
-            }
-            if bytes.len() == 3 && bytes[2].is_ascii_digit() {
-                let acc = match bytes[1] as char {
-                    's' | '#' => "#",
-                    'b' => "b",
-                    _ => "",
-                };
-                if !acc.is_empty() {
-                    return format!("{note}{acc}{}", bytes[2] as char);
+    let chars: Vec<char> = tail.chars().collect();
+    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() {
+        let letter = chars[0].to_ascii_uppercase();
+        if "ABCDEFG".contains(letter) {
+            let rest: String = chars[1..].iter().collect();
+            if let Some(oct) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('s')).or_else(|| rest.strip_prefix('S')) {
+                if oct.chars().all(|c| c.is_ascii_digit()) && !oct.is_empty() {
+                    return format!("{letter}#{oct}");
                 }
+            } else if let Some(oct) = rest.strip_prefix('b') {
+                if oct.chars().all(|c| c.is_ascii_digit()) && !oct.is_empty() {
+                    return format!("{letter}b{oct}");
+                }
+            } else if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+                return format!("{letter}{rest}");
             }
         }
     }
@@ -316,7 +310,6 @@ pub fn build_root_config_x91(
     let mut group_mapdir_flat = Vec::new();
     let mut pt_flat = Vec::new();
     let mut pitch_map_rows = Vec::new();
-    let mut embd_rows = Vec::new();
 
     for (g_idx, (g_dir, p_str)) in group_names.iter().zip(pitch_names.iter()).enumerate() {
         group_mapdir_flat.push(g_dir.clone());
@@ -325,7 +318,6 @@ pub fn build_root_config_x91(
 
         let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
         pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), canon_p.clone()]));
-        // Also emit flat enharmonic spelling as a separate 2-element row when sharp
         if let Some(alt) = match canon_p.get(0..2) {
             Some("C#") => Some(format!("Db{}", &canon_p[2..])),
             Some("D#") => Some(format!("Eb{}", &canon_p[2..])),
@@ -336,12 +328,9 @@ pub fn build_root_config_x91(
         } {
             pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), alt]));
         }
+
         pt_flat.push(g_dir.clone());
         pt_flat.push(format!("pt_model_{g_idx}"));
-        embd_rows.push(FeffRow::Str(
-            "unitsynth_embd".to_string(),
-            vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
-        ));
     }
 
     let default_group = group_names
@@ -349,6 +338,26 @@ pub fn build_root_config_x91(
         .cloned()
         .unwrap_or_else(|| "C4".to_string());
 
+    let group_priority = if group_names.len() <= 1 {
+        Vec::new()
+    } else {
+        let c_idx = group_names
+            .iter()
+            .position(|g| g == &default_group)
+            .unwrap_or(group_names.len() / 2);
+        let mut pri = vec![group_names[c_idx].clone()];
+        for step in 1..group_names.len() {
+            if c_idx + step < group_names.len() {
+                pri.push(group_names[c_idx + step].clone());
+            }
+            if c_idx >= step {
+                pri.push(group_names[c_idx - step].clone());
+            }
+        }
+        pri
+    };
+
+    // Exact row ordering & types matching verified R2 STD use_enc_only=1 specification
     let mut rows: Vec<FeffRow> = vec![
         FeffRow::Str("language".into(), vec![language.into()]),
         FeffRow::Str("phoneset".into(), vec![phoneset.into()]),
@@ -374,50 +383,43 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_lipradius".into(), vec![1.5]),
         FeffRow::F64("voc_order_spec".into(), vec![64.0]),
         FeffRow::F64("voc_order_bap".into(), vec![5.0]),
+        FeffRow::F64("voc_adjust_rd_below".into(), vec![0.0]),
+        FeffRow::F64("voc_adjust_rd_above".into(), vec![0.0]),
         FeffRow::F64("voc_default_formant_scale".into(), vec![1.0]),
-        FeffRow::Str("default_group".into(), vec![default_group.clone()]),
-        FeffRow::Str("group_priority".into(), {
-            if group_names.len() <= 1 {
-                Vec::new()
-            } else {
-                let c_idx = group_names.iter().position(|g| g == &default_group).unwrap_or(group_names.len() / 2);
-                let mut pri = vec![group_names[c_idx].clone()];
-                for step in 1..group_names.len() {
-                    if c_idx + step < group_names.len() {
-                        pri.push(group_names[c_idx + step].clone());
-                    }
-                    if c_idx >= step {
-                        pri.push(group_names[c_idx - step].clone());
-                    }
-                }
-                pri
-            }
-        }),
+        FeffRow::Str("default_group".into(), vec![default_group]),
+        FeffRow::Str("group_priority".into(), group_priority),
         FeffRow::Str("group_mapdir".into(), group_mapdir_flat),
+    ];
+
+    if group_names.len() > 1 {
+        rows.extend(pitch_map_rows);
+    }
+
+    rows.extend(vec![
         FeffRow::Str("pt_group".into(), group_names.to_vec()),
         FeffRow::Str("pt_model".into(), pt_flat),
-        FeffRow::Str("unitsynth".into(), vec![String::new(), String::new()]),
-        FeffRow::F64("concat_reg_fade".into(), vec![0.25]),
-        FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
+        FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
+        FeffRow::F64("concat_reg_warp".into(), vec![1.0]),
+        FeffRow::F64("concat_reg_fade".into(), vec![0.5]),
+        FeffRow::I32("concat_force_ct".into(), vec![1]),
         FeffRow::Str(
             "ude_ensemble".into(),
             vec!["0".into(), "1".into(), "2".into(), "3".into(), "4".into()],
         ),
-    ];
-    rows.extend(pitch_map_rows);
-    rows.extend(embd_rows);
+        FeffRow::Str("ude_arch".into(), vec!["factorized".into()]),
+        FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
+        FeffRow::F64("res_db_ceil".into(), vec![24.0]),
+        FeffRow::F64("res_db_floor".into(), vec![-24.0]),
+        FeffRow::Str("unitsynth".into(), vec![String::new(), String::new()]),
+        FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 6000.0, 0.0, 8000.0, -3.0, 24000.0, -3.0]),
+        FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
+    ]);
+
     encode_feff_config(&rows)
 }
 
 pub fn build_group_catalogue(unit_names: &[String]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(unit_names.len() as u32).to_le_bytes());
-    for u in unit_names {
-        let enc = lcg_xor_bytes(u.as_bytes());
-        out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
-        out.extend_from_slice(&enc);
-    }
-    out
+    encode_feff_config(&[FeffRow::StrEntries("entries".into(), unit_names.to_vec())])
 }
 
 pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
