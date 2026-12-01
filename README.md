@@ -1,4 +1,4 @@
-# Silica Studio (v0.3.0)
+# Silica Creator (v0.3.0)
 
 Native Rust desktop application for building **100% donor-free Synthesizer V Studio R2 Standard (`.nofs` v10 + Flat Manager `.sfpk`)** voicebanks from SVDBCreator (`.s5db`) or `.wav` + `.lab` projects, with a waveform/spectrogram phoneme boundary editor and an isolated external addon host.
 
