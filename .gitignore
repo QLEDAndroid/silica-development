@@ -11,3 +11,6 @@ dist-linux/
 *.zip
 *.tar.gz
 .DS_Store
+
+Silica-Studio-Windows-x64/
+Silica-Studio-Linux-x64/
