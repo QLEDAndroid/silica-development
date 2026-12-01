@@ -1,0 +1,20 @@
+{
+  "id": "hello-addon-example",
+  "name": "Hello Addon (Example Template)",
+  "version": "1.0.0",
+  "description": "Minimal open-source starter template demonstrating the Silica Studio external addon CLI contract.",
+  "runner": "python",
+  "entry": "hello_addon.py",
+  "modes": [
+    {
+      "id": "inspect_folder",
+      "label": "Inspect Voice Folder (Demo)",
+      "subcommand": "inspect",
+      "input_flag": "--input-dir",
+      "input_kind": "dir",
+      "file_filter_name": "",
+      "file_filter_exts": [],
+      "extra_args": []
+    }
+  ]
+}
