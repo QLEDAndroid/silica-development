@@ -107,8 +107,40 @@ pub fn default_jp_voiced_map() -> HashMap<String, bool> {
     m
 }
 
+pub fn en_arpabet_ude_47() -> [&'static str; 47] {
+    [
+        "aa", "ae", "ah", "ao", "aw", "ax", "ay", "b", "br", "ch", "cl", "d", "dh", "dr", "dx",
+        "eh", "er", "ey", "f", "g", "hh", "ih", "iy", "jh", "k", "l", "m", "n", "ng", "ow", "oy",
+        "p", "pau", "q", "r", "s", "sh", "sil", "t", "th", "tr", "uh", "uw", "v", "w", "y", "z",
+    ]
+}
+
+pub fn zh_xsampa_ude_57() -> [&'static str; 57] {
+    [
+        "a", "A", "AU", "aI", "an", "aN", "e", "eI", "en", "eN", "@", "@`", "i", "i\", "ia",
+        "iA", "iAU", "ie", "iE", "in", "iN", "io", "iOU", "iU", "o", "OU", "u", "ua", "uA",
+        "uaI", "uan", "uaN", "ue", "ueI", "u@n", "uo", "y", "yE", "yn", "p", "ph", "m", "f",
+        "t", "th", "n", "l", "k", "kh", "x", "ts", "tsh", "s", "ts`", "tsh`", "s`", "sil",
+    ]
+}
+
+pub fn ude_phones_for_language(language: &str) -> Vec<&'static str> {
+    match language.to_lowercase().as_str() {
+        "english" => en_arpabet_ude_47().to_vec(),
+        "mandarin" => zh_xsampa_ude_57().to_vec(),
+        _ => jp_romaji_ude_41().to_vec(),
+    }
+}
+
 pub fn is_vowel(ph: &str) -> bool {
-    matches!(ph, "a" | "i" | "u" | "e" | "o" | "N")
+    matches!(
+        ph,
+        "a" | "i" | "u" | "e" | "o" | "N"
+            | "aa" | "ae" | "ah" | "ao" | "aw" | "ax" | "ay" | "eh" | "er" | "ey" | "ih" | "iy" | "ow" | "oy" | "uh" | "uw"
+            | "A" | "AU" | "aI" | "an" | "aN" | "eI" | "en" | "eN" | "@" | "@`" | "i\" | "ia" | "iA" | "iAU"
+            | "ie" | "iE" | "in" | "iN" | "io" | "iOU" | "iU" | "OU" | "ua" | "uA" | "uaI" | "uan" | "uaN"
+            | "ue" | "ueI" | "u@n" | "uo" | "y" | "yE" | "yn"
+    )
 }
 
 pub fn is_pure_vowel(ph: &str) -> bool {
@@ -465,4 +497,227 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
     out.groups_order = new_order;
     out.samples_by_group = new_map;
     (out, rep)
+}
+
+
+pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Result<VoiceProject, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create project folder: {e}"))?;
+    let (language, phoneset) = if language_label.to_lowercase().contains("english") {
+        ("english".to_string(), "arpabet".to_string())
+    } else if language_label.to_lowercase().contains("mandarin") {
+        ("mandarin".to_string(), "xsampa".to_string())
+    } else {
+        ("japanese".to_string(), "romaji".to_string())
+    };
+    let default_group = "C4".to_string();
+    std::fs::create_dir_all(dir.join(&default_group))
+        .map_err(|e| format!("Failed to create default pitch group folder: {e}"))?;
+
+    let meta = serde_json::json!({
+        "name": name,
+        "version": "100",
+        "language": language,
+        "phoneset": phoneset,
+        "default_group": default_group,
+    });
+    std::fs::write(
+        dir.join("project.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    )
+    .map_err(|e| format!("Failed to write project.json: {e}"))?;
+
+    let mut samples_by_group = BTreeMap::new();
+    samples_by_group.insert(default_group.clone(), Vec::new());
+
+    Ok(VoiceProject {
+        root_dir: dir.to_path_buf(),
+        name: name.to_string(),
+        version: "100".to_string(),
+        language,
+        phoneset,
+        voiced_map: default_jp_voiced_map(),
+        groups_order: vec![default_group],
+        samples_by_group,
+    })
+}
+
+pub fn draft_phonemes_from_stem(stem: &str) -> Vec<String> {
+    // Strip trailing _0 / _12 take index
+    let clean = stem.rsplit_once('_').and_then(|(head, tail)| {
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            Some(head)
+        } else {
+            None
+        }
+    }).unwrap_or(stem);
+
+    let raw_tokens: Vec<&str> = clean
+        .split(|c: char| c == '-' || c == '_' || c == ' ')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut phones: Vec<String> = Vec::new();
+    let cv_prefixes = ["ky", "gy", "sh", "ch", "ts", "ty", "dy", "ny", "hy", "by", "py", "my", "ry", "kw", "gw"];
+    for tok in raw_tokens {
+        let low = tok.to_lowercase();
+        if matches!(low.as_str(), "sil" | "pau" | "cl" | "br" | "a" | "i" | "u" | "e" | "o") {
+            phones.push(low);
+            continue;
+        }
+        if tok == "N" || low == "nn" {
+            phones.push("N".to_string());
+            continue;
+        }
+        // Try splitting Japanese CV syllable like "bi" -> ["b", "i"], "shi" -> ["sh", "i"]
+        let mut matched = false;
+        for pre in cv_prefixes {
+            if let Some(rest) = low.strip_prefix(pre) {
+                if matches!(rest, "a" | "i" | "u" | "e" | "o") {
+                    phones.push(pre.to_string());
+                    phones.push(rest.to_string());
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched && low.len() == 2 {
+            let mut chars = low.chars();
+            let c0 = chars.next().unwrap();
+            let c1 = chars.next().unwrap();
+            if "kstnhmyrwgzdbpfjv".contains(c0) && "aiueo".contains(c1) {
+                phones.push(c0.to_string());
+                phones.push(c1.to_string());
+                matched = true;
+            }
+        }
+        if !matched {
+            phones.push(low);
+        }
+    }
+
+    if phones.is_empty() {
+        return vec!["sil".into(), "a".into(), "sil".into()];
+    }
+    if phones.first().map(|s| s.as_str()) != Some("sil") {
+        phones.insert(0, "sil".into());
+    }
+    if phones.last().map(|s| s.as_str()) != Some("sil") {
+        phones.push("sil".into());
+    }
+    phones
+}
+
+pub fn draft_sample_from_filename(sample: &mut AnnotatedSample, duration_sec: f64) {
+    let dur = duration_sec.max(0.20);
+    let phones = draft_phonemes_from_stem(&sample.sample_id);
+    let n = phones.len();
+    let mut bounds = Vec::with_capacity(n + 1);
+    bounds.push(0.0);
+    if n <= 2 {
+        bounds.push(dur * 0.5);
+        bounds.push(dur);
+    } else {
+        let edge = (dur * 0.10).clamp(0.04, 0.18);
+        let inner_dur = (dur - 2.0 * edge).max(0.05);
+        let inner_cnt = (n - 2) as f64;
+        bounds.push(edge);
+        for i in 1..(n - 2) {
+            bounds.push(edge + inner_dur * (i as f64 / inner_cnt));
+        }
+        bounds.push(dur - edge);
+        bounds.push(dur);
+    }
+    sample.phonemes = phones;
+    sample.boundaries = bounds;
+    sample.dirty = true;
+    sample.health = evaluate_sample_health(&sample.phonemes, &sample.boundaries);
+}
+
+pub fn wav_duration_sec(path: &Path) -> f64 {
+    if let Ok(reader) = hound::WavReader::open(path) {
+        let spec = reader.spec();
+        let ch = spec.channels.max(1) as f64;
+        let sr = spec.sample_rate.max(1) as f64;
+        (reader.len() as f64 / ch) / sr
+    } else {
+        1.5
+    }
+}
+
+pub fn import_wavs_into_group(
+    proj: &mut VoiceProject,
+    group: &str,
+    wavs: &[PathBuf],
+) -> Result<usize, String> {
+    let g_dir = proj.root_dir.join(group);
+    std::fs::create_dir_all(&g_dir).map_err(|e| format!("Failed to create group folder: {e}"))?;
+    let list = proj.samples_by_group.entry(group.to_string()).or_default();
+    let mut added = 0usize;
+    for src in wavs {
+        let Some(fname) = src.file_name() else { continue };
+        let dst = g_dir.join(fname);
+        if src != &dst {
+            std::fs::copy(src, &dst).map_err(|e| format!("Failed to copy {}: {e}", src.display()))?;
+        }
+        let stem = dst
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "take".into());
+        if list.iter().any(|s| s.sample_id == stem) {
+            continue;
+        }
+        let ann_path = dst.with_extension("lab");
+        let dur = wav_duration_sec(&dst);
+        let mut smp = AnnotatedSample {
+            sample_id: stem,
+            group: group.to_string(),
+            wav_path: dst,
+            ann_path,
+            is_lab: true,
+            phonemes: Vec::new(),
+            boundaries: Vec::new(),
+            dirty: true,
+            health: HealthStatus::Ok,
+        };
+        draft_sample_from_filename(&mut smp, dur);
+        let _ = save_sample_annotation(&mut smp);
+        list.push(smp);
+        added += 1;
+    }
+    list.sort_by(|a, b| a.sample_id.cmp(&b.sample_id));
+    Ok(added)
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverageReport {
+    pub covered: usize,
+    pub total: usize,
+    pub missing: Vec<String>,
+}
+
+pub fn compute_coverage(proj: &VoiceProject, group: &str) -> CoverageReport {
+    let inv = ude_phones_for_language(&proj.language);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(smps) = proj.samples_by_group.get(group) {
+        for s in smps {
+            for p in &s.phonemes {
+                seen.insert(p.clone());
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    let mut covered = 0usize;
+    let mut total = 0usize;
+    for p in inv {
+        if matches!(p, "sil" | "pau" | "cl" | "br") {
+            continue;
+        }
+        total += 1;
+        if seen.contains(p) {
+            covered += 1;
+        } else {
+            missing.push(p.to_string());
+        }
+    }
+    CoverageReport { covered, total, missing }
 }

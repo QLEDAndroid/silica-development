@@ -324,7 +324,18 @@ pub fn build_root_config_x91(
         group_mapdir_flat.push(String::new());
 
         let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
-        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), canon_p]));
+        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), canon_p.clone()]));
+        // Also emit flat enharmonic spelling as a separate 2-element row when sharp
+        if let Some(alt) = match canon_p.get(0..2) {
+            Some("C#") => Some(format!("Db{}", &canon_p[2..])),
+            Some("D#") => Some(format!("Eb{}", &canon_p[2..])),
+            Some("F#") => Some(format!("Gb{}", &canon_p[2..])),
+            Some("G#") => Some(format!("Ab{}", &canon_p[2..])),
+            Some("A#") => Some(format!("Bb{}", &canon_p[2..])),
+            _ => None,
+        } {
+            pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), alt]));
+        }
         pt_flat.push(g_dir.clone());
         pt_flat.push(format!("pt_model_{g_idx}"));
         embd_rows.push(FeffRow::Str(

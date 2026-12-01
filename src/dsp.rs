@@ -3,7 +3,7 @@ use crate::nofs::{
     build_scratch_ude, NofsWriter,
 };
 use crate::project::{
-    is_silence, is_vowel, jp_romaji_ude_41, sanitize_project_for_build, AnnotatedSample,
+    is_silence, is_vowel, ude_phones_for_language, sanitize_project_for_build, AnnotatedSample,
     VoiceProject,
 };
 use crate::sfpk::pack_sfpk;
@@ -611,6 +611,7 @@ pub struct BuildConfig {
     pub target_dbfs: f64,
     pub auto_sanitize: bool,
     pub export_sfpk: bool,
+    pub selected_groups: Vec<String>,
 }
 
 pub enum BuildEvent {
@@ -642,11 +643,25 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     }
 
     let tables = CoderTables::new(F_NYQ as f64);
-    let total_groups = work_proj.groups_order.len().max(1);
+    let active_groups: Vec<String> = if cfg.selected_groups.is_empty() {
+        work_proj.groups_order.clone()
+    } else {
+        work_proj
+            .groups_order
+            .iter()
+            .filter(|g| cfg.selected_groups.contains(g))
+            .cloned()
+            .collect()
+    };
+    if active_groups.is_empty() {
+        let _ = tx.send(BuildEvent::Finished(Err("No pitch groups selected for build.".into())));
+        return;
+    }
+    let total_groups = active_groups.len().max(1);
     let mut built_groups: Vec<(String, f32, Vec<PackedUnit>)> = Vec::new();
     let mut ph_durs: HashMap<String, Vec<f64>> = HashMap::new();
 
-    for (gi, gname) in work_proj.groups_order.iter().enumerate() {
+    for (gi, gname) in active_groups.iter().enumerate() {
         let Some(smps) = work_proj.samples_by_group.get(gname) else { continue };
         for s in smps {
             for (i, ph) in s.phonemes.iter().enumerate() {
@@ -738,13 +753,13 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     writer.add_plaintext(b"\x91", x91, false);
     writer.add_plaintext(b".name", cfg.voice_name.as_bytes().to_vec(), false);
     writer.add_plaintext(b".version", cfg.voice_version.as_bytes().to_vec(), false);
-    writer.add_plaintext(b".vendor", b"Silica Studio (Rust->R2)".to_vec(), false);
+    writer.add_plaintext(b".vendor", b"Silica Creator".to_vec(), false);
     writer.add_plaintext(b".language", work_proj.language.as_bytes().to_vec(), false);
     writer.add_plaintext(b".phoneset", work_proj.phoneset.as_bytes().to_vec(), false);
     writer.add_plaintext(b".groups", group_names.join(",").into_bytes(), false);
     writer.add_plaintext(b"\x7f\x7f\x7f\x7f", vec![0xFFu8; 256], false);
 
-    let inv = jp_romaji_ude_41();
+    let inv = ude_phones_for_language(&work_proj.language);
     let mut cons_durs: Vec<f64> = ph_durs
         .iter()
         .filter(|(k, _)| !is_vowel(k) && !is_silence(k))
@@ -824,7 +839,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         let stem = cfg.output_nofs.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "voice".into());
         let sfpk_path = cfg.output_nofs.with_file_name(format!("{stem}_v{}.sfpk", cfg.voice_version));
         match pack_sfpk(&nofs_bytes, &sfpk_path, &cfg.voice_name, &cfg.voice_version) {
-            Ok(sz) => summary.push_str(&format!("\nExported Flat Manager package: {} ({:.2} MB)", sfpk_path.display(), sz as f64 / 1_048_576.0)),
+            Ok(sz) => summary.push_str(&format!("\nExported package: {} ({:.2} MB)", sfpk_path.display(), sz as f64 / 1_048_576.0)),
             Err(e) => log(format!("Warning: .sfpk export failed: {e}")),
         }
     }

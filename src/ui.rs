@@ -2,8 +2,9 @@ use crate::addons::{discover_addons, run_addon_async, AddonEvent, DiscoveredAddo
 use crate::audio::AudioPlayer;
 use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio};
 use crate::project::{
-    evaluate_sample_health, is_silence, is_vowel, load_project, save_sample_annotation,
-    HealthStatus, VoiceProject,
+    compute_coverage, create_new_project, draft_sample_from_filename, evaluate_sample_health,
+    import_wavs_into_group, is_silence, is_vowel, load_project, save_sample_annotation,
+    wav_duration_sec, CoverageReport, HealthStatus, VoiceProject,
 };
 use eframe::egui::{
     self, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -68,6 +69,14 @@ pub struct SilicaStudioApp {
     wizard_language: String,
     selected_boundary: Option<usize>,
     show_shortcuts_window: bool,
+    // v0.6.0 SVDBCreator full parity modals & group selection
+    show_add_group_window: bool,
+    new_group_name: String,
+    show_seq_editor: bool,
+    seq_editor_text: String,
+    show_coverage_window: bool,
+    coverage_report: Option<CoverageReport>,
+    build_selected_groups: std::collections::BTreeSet<String>,
 }
 
 impl SilicaStudioApp {
@@ -120,6 +129,13 @@ impl SilicaStudioApp {
             wizard_language: "Japanese / Romaji".to_string(),
             selected_boundary: None,
             show_shortcuts_window: false,
+            show_add_group_window: false,
+            new_group_name: "D4".to_string(),
+            show_seq_editor: false,
+            seq_editor_text: String::new(),
+            show_coverage_window: false,
+            coverage_report: None,
+            build_selected_groups: std::collections::BTreeSet::new(),
         }
     }
 
@@ -154,6 +170,7 @@ impl SilicaStudioApp {
                     warns
                 ));
                 self.project = Some(proj);
+                self.build_selected_groups = proj.groups_order.iter().cloned().collect();
                 self.selected_group = first_g;
                 self.selected_sample_idx = None;
                 self.loaded_audio = None;
@@ -222,6 +239,7 @@ impl SilicaStudioApp {
             target_dbfs: self.target_dbfs,
             auto_sanitize: self.auto_sanitize,
             export_sfpk: self.export_sfpk,
+            selected_groups: self.build_selected_groups.iter().cloned().collect(),
         };
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
@@ -654,6 +672,18 @@ impl eframe::App for SilicaStudioApp {
                             }
                             ui.close_menu();
                         }
+                        if ui.add_enabled(self.project.is_some(), egui::Button::new("Import WAVs into Group...")).clicked() {
+                            if let Some(files) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_files() {
+                                let grp = self.selected_group.clone();
+                                if let Some(proj) = self.project.as_mut() {
+                                    match import_wavs_into_group(proj, &grp, &files) {
+                                        Ok(n) => self.log(format!("Imported {n} WAV file(s) into group '{grp}'.")),
+                                        Err(e) => self.log(format!("Import error: {e}")),
+                                    }
+                                }
+                            }
+                            ui.close_menu();
+                        }
                         if ui.add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save Annotation (Ctrl+S)")).clicked() {
                             self.save_current_sample();
                             ui.close_menu();
@@ -689,6 +719,35 @@ impl eframe::App for SilicaStudioApp {
                         }
                         if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Shift+Z)")).clicked() {
                             self.redo_annotation();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Draft Labels from Filename (Current)")).clicked() {
+                            if let (Some(proj), Some(s_idx)) = (self.project.as_mut(), self.selected_sample_idx) {
+                                if let Some(smp) = proj.samples_by_group.get_mut(&self.selected_group).and_then(|v| v.get_mut(s_idx)) {
+                                    self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                                    self.redo_stack.clear();
+                                    let dur = self.loaded_audio.as_ref().map(|a| a.duration_sec).unwrap_or_else(|| wav_duration_sec(&smp.wav_path));
+                                    draft_sample_from_filename(smp, dur);
+                                }
+                            }
+                            self.status_banner = "Drafted labels from filename".to_string();
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(self.project.is_some(), egui::Button::new("Draft Labels from Filenames (All in Group)")).clicked() {
+                            let grp = self.selected_group.clone();
+                            let mut cnt = 0usize;
+                            if let Some(proj) = self.project.as_mut() {
+                                if let Some(smps) = proj.samples_by_group.get_mut(&grp) {
+                                    for smp in smps.iter_mut() {
+                                        let dur = wav_duration_sec(&smp.wav_path);
+                                        draft_sample_from_filename(smp, dur);
+                                        let _ = save_sample_annotation(smp);
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            self.log(format!("Drafted labels from filenames for {cnt} take(s) in '{grp}'."));
                             ui.close_menu();
                         }
                     });
@@ -777,6 +836,20 @@ impl eframe::App for SilicaStudioApp {
                     if ui.add_enabled(self.loaded_audio.is_some(), egui::Button::new("Fit")).clicked() {
                         self.fit_requested = true;
                     }
+                    if ui.add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Edit Sequence")).clicked() {
+                        if let (Some(proj), Some(s_idx)) = (&self.project, self.selected_sample_idx) {
+                            if let Some(smp) = proj.samples_by_group.get(&self.selected_group).and_then(|v| v.get(s_idx)) {
+                                self.seq_editor_text = smp.phonemes.join(" ");
+                                self.show_seq_editor = true;
+                            }
+                        }
+                    }
+                    if ui.add_enabled(self.project.is_some(), egui::Button::new("Coverage")).clicked() {
+                        if let Some(proj) = &self.project {
+                            self.coverage_report = Some(compute_coverage(proj, &self.selected_group));
+                            self.show_coverage_window = true;
+                        }
+                    }
                     if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo")).clicked() {
                         self.undo_annotation();
                     }
@@ -858,11 +931,14 @@ impl eframe::App for SilicaStudioApp {
                 .show(ctx, |ui| {
                     if let Some(proj) = &self.project {
                         let groups = proj.groups_order.clone();
+                        let mut remove_cur_group = false;
+                        let mut make_default_group = false;
+                        let is_def = groups.first().map(|g| g == &self.selected_group).unwrap_or(false);
                         ui.horizontal(|ui| {
                             ui.label("Group:");
                             egui::ComboBox::from_id_salt("svdb_group_combo")
-                                .selected_text(format!("{} (default)", self.selected_group))
-                                .width(175.0)
+                                .selected_text(if is_def { format!("{} (default)", self.selected_group) } else { self.selected_group.clone() })
+                                .width(115.0)
                                 .show_ui(ui, |ui| {
                                     for g in &groups {
                                         if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
@@ -870,6 +946,49 @@ impl eframe::App for SilicaStudioApp {
                                         }
                                     }
                                 });
+                            if ui.small_button("+").on_hover_text("Add pitch group").clicked() {
+                                self.show_add_group_window = true;
+                            }
+                            if ui.add_enabled(groups.len() > 1, egui::Button::new("-").small()).on_hover_text("Remove pitch group").clicked() {
+                                remove_cur_group = true;
+                            }
+                            if ui.add_enabled(!is_def, egui::Button::new("Default").small()).clicked() {
+                                make_default_group = true;
+                            }
+                        });
+                        if remove_cur_group {
+                            let rem = self.selected_group.clone();
+                            if let Some(p) = self.project.as_mut() {
+                                p.groups_order.retain(|g| g != &rem);
+                                p.samples_by_group.remove(&rem);
+                                self.build_selected_groups.remove(&rem);
+                                self.selected_group = p.groups_order.first().cloned().unwrap_or_default();
+                                self.selected_sample_idx = None;
+                                self.loaded_audio = None;
+                            }
+                            return;
+                        }
+                        if make_default_group {
+                            let cur = self.selected_group.clone();
+                            if let Some(p) = self.project.as_mut() {
+                                p.groups_order.retain(|g| g != &cur);
+                                p.groups_order.insert(0, cur);
+                            }
+                            return;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("+ Import WAVs...").clicked() {
+                                if let Some(files) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_files() {
+                                    let grp = self.selected_group.clone();
+                                    if let Some(p) = self.project.as_mut() {
+                                        match import_wavs_into_group(p, &grp, &files) {
+                                            Ok(n) => self.log(format!("Imported {n} WAV file(s) into '{grp}'.")),
+                                            Err(e) => self.log(format!("Import error: {e}")),
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                         });
                         ui.add_space(4.0);
 
@@ -984,6 +1103,22 @@ impl eframe::App for SilicaStudioApp {
                 ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Loudness (dB)"));
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
+                if let Some(proj) = &self.project {
+                    if proj.groups_order.len() > 1 {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Pitch Groups to Build:").strong().size(12.0));
+                        for g in &proj.groups_order {
+                            let mut checked = self.build_selected_groups.contains(g);
+                            if ui.checkbox(&mut checked, g).changed() {
+                                if checked {
+                                    self.build_selected_groups.insert(g.clone());
+                                } else {
+                                    self.build_selected_groups.remove(g);
+                                }
+                            }
+                        }
+                    }
+                }
                 ui.separator();
 
                 ui.heading("Selected Phoneme");
@@ -1088,19 +1223,32 @@ impl eframe::App for SilicaStudioApp {
                         ui.add_space(18.0);
                         let half_w = (card_w - 10.0_f32) * 0.5_f32;
                         ui.horizontal(|ui| {
-                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new("Open Project...")).clicked() {
+                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new("Create New Project...")).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    let vname = if self.voice_name.trim().is_empty() { "my_voice" } else { self.voice_name.trim() };
+                                    match create_new_project(&dir, vname, &self.wizard_language) {
+                                        Ok(proj) => {
+                                            self.selected_group = proj.groups_order.first().cloned().unwrap_or_default();
+                                            self.build_selected_groups = proj.groups_order.iter().cloned().collect();
+                                            self.selected_sample_idx = None;
+                                            self.loaded_audio = None;
+                                            self.project = Some(proj);
+                                            self.log(format!("Created new project '{}' in {}", vname, dir.display()));
+                                        }
+                                        Err(e) => self.log(format!("Failed to create project: {e}")),
+                                    }
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new("Open Existing...")).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.open_project_dir(dir);
                                 }
                             }
-                            ui.add_space(4.0);
-                            if ui.add_sized([half_w, 34.0_f32], egui::Button::new(format!("External Addons ({})...", self.addons.len()))).clicked() {
-                                self.show_addons_window = true;
-                            }
                         });
                         ui.add_space(8.0);
-                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new("View Build Log")).clicked() {
-                            self.show_console = true;
+                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new(format!("External Addons ({})...", self.addons.len()))).clicked() {
+                            self.show_addons_window = true;
                         }
                     });
                 });
@@ -1537,6 +1685,119 @@ impl eframe::App for SilicaStudioApp {
                     });
                 });
             self.show_shortcuts_window = open;
+        }
+
+        // Add Pitch Group Modal
+        if self.show_add_group_window {
+            let mut open = self.show_add_group_window;
+            egui::Window::new("Add Pitch Group")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(260.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Group Name:");
+                        ui.add(egui::TextEdit::singleline(&mut self.new_group_name).desired_width(120.0));
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Create Group").clicked() {
+                        let g = self.new_group_name.trim().to_string();
+                        if !g.is_empty() {
+                            if let Some(p) = self.project.as_mut() {
+                                if !p.groups_order.contains(&g) {
+                                    let _ = std::fs::create_dir_all(p.root_dir.join(&g));
+                                    p.groups_order.push(g.clone());
+                                    p.samples_by_group.insert(g.clone(), Vec::new());
+                                    self.build_selected_groups.insert(g.clone());
+                                    self.selected_group = g;
+                                    self.selected_sample_idx = None;
+                                    self.loaded_audio = None;
+                                }
+                            }
+                            open = false;
+                        }
+                    }
+                });
+            self.show_add_group_window = open;
+        }
+
+        // Edit Phoneme Sequence Modal
+        if self.show_seq_editor {
+            let mut open = self.show_seq_editor;
+            egui::Window::new("Edit Phoneme Sequence")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label("Space-separated phonemes (boundaries will redistribute evenly if count changes):");
+                    ui.add(egui::TextEdit::singleline(&mut self.seq_editor_text).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    if ui.button("Apply Sequence").clicked() {
+                        let new_phs: Vec<String> = self
+                            .seq_editor_text
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect();
+                        if !new_phs.is_empty() {
+                            if let (Some(proj), Some(s_idx)) = (self.project.as_mut(), self.selected_sample_idx) {
+                                if let Some(smp) = proj.samples_by_group.get_mut(&self.selected_group).and_then(|v| v.get_mut(s_idx)) {
+                                    self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                                    self.redo_stack.clear();
+                                    let total_dur = *smp.boundaries.last().unwrap_or(&1.0);
+                                    if new_phs.len() != smp.phonemes.len() {
+                                        let n = new_phs.len();
+                                        smp.boundaries = (0..=n)
+                                            .map(|i| total_dur * (i as f64 / n as f64))
+                                            .collect();
+                                    }
+                                    smp.phonemes = new_phs;
+                                    smp.dirty = true;
+                                    smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                                }
+                            }
+                            open = false;
+                        }
+                    }
+                });
+            self.show_seq_editor = open;
+        }
+
+        // Phoneme Coverage Report Modal
+        if self.show_coverage_window {
+            let mut open = self.show_coverage_window;
+            egui::Window::new("Phoneme Coverage Report")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    if let Some(rep) = &self.coverage_report {
+                        let pct = if rep.total > 0 { rep.covered as f32 / rep.total as f32 } else { 0.0 };
+                        ui.label(
+                            RichText::new(format!(
+                                "Group '{}' coverage: {}/{} phonemes ({:.1}%)",
+                                self.selected_group,
+                                rep.covered,
+                                rep.total,
+                                pct * 100.0
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(0x90, 0xEE, 0x91)),
+                        );
+                        ui.add(egui::ProgressBar::new(pct).show_percentage());
+                        ui.add_space(6.0);
+                        if rep.missing.is_empty() {
+                            ui.label("All core phonemes are covered!");
+                        } else {
+                            ui.label(format!("Missing ({}):", rep.missing.len()));
+                            ui.label(
+                                RichText::new(rep.missing.join("  "))
+                                    .monospace()
+                                    .color(Color32::from_rgb(0xFF, 0x8A, 0x5C)),
+                            );
+                        }
+                    }
+                });
+            self.show_coverage_window = open;
         }
     }
 }
