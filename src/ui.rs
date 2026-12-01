@@ -1,0 +1,924 @@
+use crate::addons::{discover_addons, run_addon_async, AddonEvent, DiscoveredAddon};
+use crate::audio::AudioPlayer;
+use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio};
+use crate::project::{
+    evaluate_sample_health, is_silence, is_vowel, load_project, save_sample_annotation,
+    HealthStatus, VoiceProject,
+};
+use eframe::egui::{
+    self, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+
+pub struct SilicaStudioApp {
+    project: Option<VoiceProject>,
+    selected_group: String,
+    selected_sample_idx: Option<usize>,
+    search_query: String,
+    only_warnings: bool,
+
+    loaded_audio: Option<LoadedAudio>,
+    audio_player: AudioPlayer,
+
+    // Timeline / Waveform Editor state (SVDBCreator-style)
+    zoom_px_per_sec: f32,
+    scroll_sec: f64,
+    dragging_boundary: Option<usize>,
+    selected_phoneme: Option<usize>,
+    editing_phoneme_text: String,
+    show_spectrogram: bool,
+
+    // Right-panel build settings
+    voice_name: String,
+    voice_version: String,
+    target_dbfs: f64,
+    auto_sanitize: bool,
+    export_sfpk: bool,
+
+    // Background multi-threaded Rust build state
+    build_rx: Option<Receiver<BuildEvent>>,
+    build_progress: f32,
+    is_building: bool,
+    console_logs: Vec<String>,
+    status_banner: String,
+
+    // External Addon host state (strictly decoupled from core)
+    addons: Vec<DiscoveredAddon>,
+    show_addons_window: bool,
+    selected_addon_idx: usize,
+    selected_addon_mode_idx: usize,
+    addon_input_path: String,
+    addon_output_path: String,
+    addon_voice_name: String,
+    addon_language: String,
+    addon_temp_dir: String,
+    addon_export_sfpk: bool,
+    addon_store_llsm: bool,
+    addon_running: bool,
+    addon_rx: Option<Receiver<AddonEvent>>,
+}
+
+impl SilicaStudioApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            project: None,
+            selected_group: String::new(),
+            selected_sample_idx: None,
+            search_query: String::new(),
+            only_warnings: false,
+            loaded_audio: None,
+            audio_player: AudioPlayer::new(),
+            zoom_px_per_sec: 420.0,
+            scroll_sec: 0.0,
+            dragging_boundary: None,
+            selected_phoneme: None,
+            editing_phoneme_text: String::new(),
+            show_spectrogram: true,
+            voice_name: "Silica Voice STD".to_string(),
+            voice_version: "100".to_string(),
+            target_dbfs: -22.0,
+            auto_sanitize: true,
+            export_sfpk: true,
+            build_rx: None,
+            build_progress: 0.0,
+            is_building: false,
+            console_logs: vec![
+                "Silica Studio (Rust) ready — Open an SVDBCreator project (.s5db folder) or .wav + .lab directory.".to_string(),
+            ],
+            status_banner: "Ready".to_string(),
+            addons: discover_addons(),
+            show_addons_window: false,
+            selected_addon_idx: 0,
+            selected_addon_mode_idx: 0,
+            addon_input_path: String::new(),
+            addon_output_path: String::new(),
+            addon_voice_name: "Silica Addon Voice STD".to_string(),
+            addon_language: "auto".to_string(),
+            addon_temp_dir: String::new(),
+            addon_export_sfpk: true,
+            addon_store_llsm: false,
+            addon_running: false,
+            addon_rx: None,
+        }
+    }
+
+    fn log(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.status_banner = s.clone();
+        self.console_logs.push(s);
+        if self.console_logs.len() > 400 {
+            self.console_logs.drain(0..100);
+        }
+    }
+
+    fn open_project_dir(&mut self, dir: PathBuf) {
+        self.audio_player.stop();
+        match load_project(&dir) {
+            Ok(proj) => {
+                let first_g = proj.groups_order.first().cloned().unwrap_or_default();
+                self.voice_name = format!("{} STD", proj.name);
+                self.voice_version = proj.version.clone();
+                let total: usize = proj.samples_by_group.values().map(|v| v.len()).sum();
+                let warns: usize = proj
+                    .samples_by_group
+                    .values()
+                    .flatten()
+                    .filter(|s| matches!(s.health, HealthStatus::Warning(_)))
+                    .count();
+                self.log(format!(
+                    "Loaded '{}' ({} groups, {} samples, {} annotation warnings).",
+                    proj.name,
+                    proj.groups_order.len(),
+                    total,
+                    warns
+                ));
+                self.project = Some(proj);
+                self.selected_group = first_g;
+                self.selected_sample_idx = None;
+                self.loaded_audio = None;
+                self.select_sample(0);
+            }
+            Err(e) => {
+                self.log(format!("Error loading project: {e}"));
+            }
+        }
+    }
+
+    fn select_sample(&mut self, idx: usize) {
+        self.audio_player.stop();
+        self.dragging_boundary = None;
+        self.selected_phoneme = None;
+        let wav_path = self
+            .project
+            .as_ref()
+            .and_then(|p| p.samples_by_group.get(&self.selected_group))
+            .and_then(|v| v.get(idx))
+            .map(|s| s.wav_path.clone());
+        let Some(wp) = wav_path else {
+            self.selected_sample_idx = None;
+            self.loaded_audio = None;
+            return;
+        };
+        self.selected_sample_idx = Some(idx);
+        self.scroll_sec = 0.0;
+        match load_audio_for_editor(&wp) {
+            Ok(aud) => self.loaded_audio = Some(aud),
+            Err(e) => {
+                self.loaded_audio = None;
+                self.log(format!("Failed to decode WAV {}: {e}", wp.display()));
+            }
+        }
+    }
+
+    fn save_current_sample(&mut self) {
+        let Some(idx) = self.selected_sample_idx else { return };
+        let res = self
+            .project
+            .as_mut()
+            .and_then(|p| p.samples_by_group.get_mut(&self.selected_group))
+            .and_then(|v| v.get_mut(idx))
+            .map(save_sample_annotation);
+        match res {
+            Some(Ok(())) => self.log("Saved phoneme boundaries to disk."),
+            Some(Err(e)) => self.log(format!("Save failed: {e}")),
+            None => {}
+        }
+    }
+
+    fn start_r2_build(&mut self, out_nofs: PathBuf) {
+        let Some(proj) = self.project.clone() else {
+            self.log("Open a project before building.");
+            return;
+        };
+        let cfg = BuildConfig {
+            output_nofs: out_nofs,
+            voice_name: self.voice_name.trim().to_string(),
+            voice_version: self.voice_version.trim().to_string(),
+            target_dbfs: self.target_dbfs,
+            auto_sanitize: self.auto_sanitize,
+            export_sfpk: self.export_sfpk,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.build_rx = Some(rx);
+        self.is_building = true;
+        self.build_progress = 0.02;
+        self.log("Starting native Rust multi-threaded R2 STD build...");
+        std::thread::spawn(move || {
+            run_native_build(proj, cfg, tx);
+        });
+    }
+
+    fn poll_build_events(&mut self) {
+        let mut finished = false;
+        let mut events = Vec::new();
+        if let Some(rx) = &self.build_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                BuildEvent::Log(m) => self.log(m),
+                BuildEvent::Progress(p) => self.build_progress = p.clamp(0.0, 1.0),
+                BuildEvent::Finished(Ok(msg)) => {
+                    self.log(format!("BUILD SUCCEEDED: {msg}"));
+                    finished = true;
+                }
+                BuildEvent::Finished(Err(err)) => {
+                    self.log(format!("BUILD FAILED: {err}"));
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.is_building = false;
+            self.build_rx = None;
+        }
+
+        // Poll external addon stdout/stderr & completion
+        let mut addon_done = false;
+        let mut addon_events = Vec::new();
+        if let Some(rx) = &self.addon_rx {
+            while let Ok(ev) = rx.try_recv() {
+                addon_events.push(ev);
+            }
+        }
+        for ev in addon_events {
+            match ev {
+                AddonEvent::Log(line) => self.log(line),
+                AddonEvent::Finished(Ok(msg)) => {
+                    self.log(msg);
+                    addon_done = true;
+                }
+                AddonEvent::Finished(Err(err)) => {
+                    self.log(err);
+                    addon_done = true;
+                }
+            }
+        }
+        if addon_done {
+            self.addon_running = false;
+            self.addon_rx = None;
+        }
+    }
+
+    fn render_addons_window(&mut self, ctx: &egui::Context) {
+        if !self.show_addons_window {
+            return;
+        }
+        let mut open = self.show_addons_window;
+        egui::Window::new("External Addons")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("External addons are loaded dynamically from ./addons/<name>/addon.json")
+                            .small()
+                            .color(Color32::LIGHT_GRAY),
+                    );
+                    if ui.button("Reload").clicked() {
+                        self.addons = discover_addons();
+                        self.selected_addon_idx = 0;
+                        self.selected_addon_mode_idx = 0;
+                    }
+                });
+                ui.separator();
+
+                if self.addons.is_empty() {
+                    ui.label("No external addons found.");
+                    ui.label(
+                        RichText::new("Place an addon folder containing addon.json inside the 'addons/' directory next to silica-studio.exe and click Reload.")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                    return;
+                }
+
+                if self.selected_addon_idx >= self.addons.len() {
+                    self.selected_addon_idx = 0;
+                }
+                let addon = self.addons[self.selected_addon_idx].clone();
+                if self.selected_addon_mode_idx >= addon.manifest.modes.len() {
+                    self.selected_addon_mode_idx = 0;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Addon:");
+                    egui::ComboBox::from_id_salt("addon_picker")
+                        .selected_text(format!("{} v{}", addon.manifest.name, addon.manifest.version))
+                        .show_ui(ui, |ui| {
+                            for (i, a) in self.addons.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        self.selected_addon_idx == i,
+                                        format!("{} v{}", a.manifest.name, a.manifest.version),
+                                    )
+                                    .clicked()
+                                {
+                                    self.selected_addon_idx = i;
+                                    self.selected_addon_mode_idx = 0;
+                                }
+                            }
+                        });
+                });
+                ui.label(RichText::new(&addon.manifest.description).small().color(Color32::LIGHT_GRAY));
+                ui.add_space(6.0);
+
+                if addon.manifest.modes.is_empty() {
+                    ui.label("This addon defines no runnable modes.");
+                    return;
+                }
+                let mode = addon.manifest.modes[self.selected_addon_mode_idx].clone();
+
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    egui::ComboBox::from_id_salt("addon_mode_picker")
+                        .selected_text(&mode.label)
+                        .show_ui(ui, |ui| {
+                            for (i, m) in addon.manifest.modes.iter().enumerate() {
+                                ui.selectable_value(&mut self.selected_addon_mode_idx, i, &m.label);
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Input:");
+                    ui.add(egui::TextEdit::singleline(&mut self.addon_input_path).desired_width(310.0));
+                    if ui.button("Browse...").clicked() {
+                        let picked = if mode.input_kind == "dir" {
+                            rfd::FileDialog::new().pick_folder()
+                        } else {
+                            let mut dlg = rfd::FileDialog::new();
+                            if !mode.file_filter_exts.is_empty() {
+                                let ext_refs: Vec<&str> =
+                                    mode.file_filter_exts.iter().map(|s| s.as_str()).collect();
+                                let fname = if mode.file_filter_name.is_empty() {
+                                    "Supported Files"
+                                } else {
+                                    mode.file_filter_name.as_str()
+                                };
+                                dlg = dlg.add_filter(fname, &ext_refs);
+                            }
+                            dlg.pick_file()
+                        };
+                        if let Some(p) = picked {
+                            self.addon_input_path = p.display().to_string();
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Voice Name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.addon_voice_name).desired_width(220.0));
+                    ui.label("Language:");
+                    egui::ComboBox::from_id_salt("addon_lang_picker")
+                        .selected_text(&self.addon_language)
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for lang in ["auto", "japanese", "english", "mandarin"] {
+                                ui.selectable_value(&mut self.addon_language, lang.to_string(), lang);
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Output .nofs:");
+                    ui.add(egui::TextEdit::singleline(&mut self.addon_output_path).desired_width(310.0));
+                    if ui.button("Save As...").clicked() {
+                        let def_name = format!(
+                            "{}.nofs",
+                            self.addon_voice_name.trim().replace(' ', "_")
+                        );
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(&def_name)
+                            .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                            .save_file()
+                        {
+                            self.addon_output_path = p.display().to_string();
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Temp Dir (opt):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.addon_temp_dir)
+                            .hint_text("Optional fast drive, e.g. D:\SilicaTemp")
+                            .desired_width(270.0),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.addon_temp_dir = p.display().to_string();
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.addon_export_sfpk, "Export Flat Manager .sfpk");
+                    ui.checkbox(&mut self.addon_store_llsm, "Store full 10-col LLSM (Mandarin RynthV)");
+                });
+
+                ui.add_space(6.0);
+                let can_run = !self.addon_running
+                    && !self.addon_input_path.trim().is_empty()
+                    && !self.addon_output_path.trim().is_empty();
+                let run_btn = egui::Button::new(
+                    RichText::new(if self.addon_running { "Running Addon..." } else { "Run Addon" })
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(56, 114, 186));
+                if ui.add_enabled(can_run, run_btn).clicked() {
+                    let (tx, rx) = mpsc::channel();
+                    self.addon_rx = Some(rx);
+                    self.addon_running = true;
+                    run_addon_async(
+                        addon,
+                        mode,
+                        PathBuf::from(self.addon_input_path.trim()),
+                        PathBuf::from(self.addon_output_path.trim()),
+                        self.addon_voice_name.clone(),
+                        self.addon_language.clone(),
+                        self.addon_temp_dir.clone(),
+                        self.addon_export_sfpk,
+                        self.addon_store_llsm,
+                        tx,
+                    );
+                }
+            });
+        self.show_addons_window = open;
+    }
+}
+
+fn phoneme_color(ph: &str) -> Color32 {
+    if is_silence(ph) || ph == "cl" {
+        Color32::from_rgb(72, 82, 98)
+    } else if is_vowel(ph) {
+        Color32::from_rgb(38, 152, 114)
+    } else if matches!(ph, "k" | "ky" | "t" | "ty" | "p" | "py" | "s" | "sh" | "h" | "hy" | "f" | "ch" | "ts") {
+        Color32::from_rgb(196, 132, 46)
+    } else {
+        Color32::from_rgb(54, 132, 198)
+    }
+}
+
+impl eframe::App for SilicaStudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_build_events();
+        if self.is_building || self.addon_running || self.audio_player.is_playing() {
+            ctx.request_repaint();
+        }
+
+        // Global shortcuts: Ctrl+S save, Space play/stop
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
+            self.save_current_sample();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
+            if self.audio_player.is_playing() {
+                self.audio_player.stop();
+            } else if let Some(aud) = &self.loaded_audio {
+                self.audio_player
+                    .play_slice(&aud.samples, aud.sample_rate, 0.0, aud.duration_sec);
+            }
+        }
+
+        // 1. TOP TOOLBAR (SVDBCreator-style)
+        egui::TopBottomPanel::top("top_toolbar")
+            .exact_height(42.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("SILICA STUDIO")
+                            .strong()
+                            .size(15.0)
+                            .color(Color32::from_rgb(90, 215, 195)),
+                    );
+                    ui.separator();
+                    if ui.button("Open Project...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.open_project_dir(dir);
+                        }
+                    }
+                    if ui
+                        .add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save (Ctrl+S)"))
+                        .clicked()
+                    {
+                        self.save_current_sample();
+                    }
+                    ui.separator();
+                    let play_lbl = if self.audio_player.is_playing() { "Stop (Space)" } else { "Play (Space)" };
+                    if ui
+                        .add_enabled(self.loaded_audio.is_some(), egui::Button::new(play_lbl))
+                        .clicked()
+                    {
+                        if self.audio_player.is_playing() {
+                            self.audio_player.stop();
+                        } else if let Some(aud) = &self.loaded_audio {
+                            self.audio_player
+                                .play_slice(&aud.samples, aud.sample_rate, 0.0, aud.duration_sec);
+                        }
+                    }
+                    ui.checkbox(&mut self.show_spectrogram, "Spectrogram");
+                    ui.separator();
+                    let build_btn = egui::Button::new(
+                        RichText::new(if self.is_building { "Building..." } else { "Build R2 STD (.nofs / .sfpk)" })
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(36, 134, 118));
+                    if ui.add_enabled(self.project.is_some() && !self.is_building, build_btn).clicked() {
+                        let def_name = format!(
+                            "{}.nofs",
+                            self.voice_name.trim().replace(' ', "_")
+                        );
+                        if let Some(out) = rfd::FileDialog::new()
+                            .set_file_name(&def_name)
+                            .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                            .save_file()
+                        {
+                            self.start_r2_build(out);
+                        }
+                    }
+                    if self.is_building {
+                        ui.add(egui::ProgressBar::new(self.build_progress).desired_width(140.0).show_percentage());
+                    }
+                    ui.separator();
+                    let addon_lbl = format!("Addons ({})", self.addons.len());
+                    if ui.selectable_label(self.show_addons_window, addon_lbl).clicked() {
+                        self.show_addons_window = !self.show_addons_window;
+                    }
+                });
+            });
+
+        // 2. BOTTOM CONSOLE & STATUS BAR
+        egui::TopBottomPanel::bottom("bottom_console")
+            .resizable(true)
+            .default_height(115.0)
+            .min_height(60.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Build & Diagnostic Console").strong().size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(&self.status_banner).small().color(Color32::LIGHT_GRAY));
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.console_logs {
+                            let color = if line.contains("FAILED") || line.contains("Error") {
+                                Color32::from_rgb(240, 105, 105)
+                            } else if line.contains("SUCCEEDED") {
+                                Color32::from_rgb(95, 225, 155)
+                            } else {
+                                Color32::from_gray(205)
+                            };
+                            ui.label(RichText::new(line).monospace().size(11.5).color(color));
+                        }
+                    });
+            });
+
+        // 3. LEFT PANEL: SUB-LIBRARY & SAMPLE EXPLORER
+        egui::SidePanel::left("left_explorer")
+            .resizable(true)
+            .default_width(250.0)
+            .min_width(190.0)
+            .show(ctx, |ui| {
+                ui.heading("Sub-Libraries & Takes");
+                if let Some(proj) = &self.project {
+                    let groups = proj.groups_order.clone();
+                    egui::ComboBox::from_label("Group")
+                        .selected_text(&self.selected_group)
+                        .show_ui(ui, |ui| {
+                            for g in &groups {
+                                if ui.selectable_value(&mut self.selected_group, g.clone(), g).changed() {
+                                    self.selected_sample_idx = None;
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.search_query).hint_text("Filter samples..."));
+                    });
+                    ui.checkbox(&mut self.only_warnings, "Only annotation warnings");
+                    ui.separator();
+
+                    let mut clicked_idx: Option<usize> = None;
+                    if let Some(smps) = proj.samples_by_group.get(&self.selected_group) {
+                        let q = self.search_query.to_lowercase();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for (idx, smp) in smps.iter().enumerate() {
+                                let is_warn = matches!(smp.health, HealthStatus::Warning(_));
+                                if self.only_warnings && !is_warn {
+                                    continue;
+                                }
+                                if !q.is_empty() && !smp.sample_id.to_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                let selected = self.selected_sample_idx == Some(idx);
+                                let badge = if is_warn { "[!] " } else if smp.dirty { "* " } else { "" };
+                                let txt = format!("{badge}{}", smp.sample_id);
+                                let rt = if is_warn {
+                                    RichText::new(txt).color(Color32::from_rgb(245, 185, 75))
+                                } else {
+                                    RichText::new(txt)
+                                };
+                                let resp = ui.selectable_label(selected, rt);
+                                if let HealthStatus::Warning(ref w) = smp.health {
+                                    resp.clone().on_hover_text(w);
+                                }
+                                if resp.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(idx) = clicked_idx {
+                        self.select_sample(idx);
+                    }
+                } else {
+                    ui.label(RichText::new("No project loaded.\nClick 'Open Project...' to load an SVDBCreator (.s5db) or .wav + .lab folder.").weak());
+                }
+            });
+
+        // 4. RIGHT PANEL: VOICEBANK PROPERTIES & PHONEME INSPECTOR
+        egui::SidePanel::right("right_inspector")
+            .resizable(true)
+            .default_width(240.0)
+            .min_width(200.0)
+            .show(ctx, |ui| {
+                ui.heading("Voicebank Settings");
+                ui.separator();
+                ui.label("Display Name");
+                ui.text_edit_singleline(&mut self.voice_name);
+                ui.label("Version");
+                ui.text_edit_singleline(&mut self.voice_version);
+                ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Target dBFS"));
+                ui.checkbox(&mut self.auto_sanitize, "Auto-sanitize annotations");
+                ui.checkbox(&mut self.export_sfpk, "Export Flat Manager .sfpk");
+                ui.separator();
+
+                ui.heading("Selected Phoneme");
+                if let (Some(proj), Some(s_idx), Some(p_idx)) = (
+                    self.project.as_mut(),
+                    self.selected_sample_idx,
+                    self.selected_phoneme,
+                ) {
+                    if let Some(smp) = proj
+                        .samples_by_group
+                        .get_mut(&self.selected_group)
+                        .and_then(|v| v.get_mut(s_idx))
+                    {
+                        if p_idx < smp.phonemes.len() {
+                            let dt_ms = (smp.boundaries[p_idx + 1] - smp.boundaries[p_idx]) * 1000.0;
+                            ui.label(format!("Span: {:.1} ms", dt_ms));
+                            ui.horizontal(|ui| {
+                                ui.label("Label:");
+                                let resp = ui.text_edit_singleline(&mut self.editing_phoneme_text);
+                                if resp.changed() && !self.editing_phoneme_text.trim().is_empty() {
+                                    smp.phonemes[p_idx] = self.editing_phoneme_text.trim().to_string();
+                                    smp.dirty = true;
+                                    smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                                }
+                            });
+                            if ui.button("Audition Phoneme").clicked() {
+                                if let Some(aud) = &self.loaded_audio {
+                                    self.audio_player.play_slice(
+                                        &aud.samples,
+                                        aud.sample_rate,
+                                        smp.boundaries[p_idx],
+                                        smp.boundaries[p_idx + 1],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ui.label(RichText::new("Click any phoneme ribbon on the waveform to inspect, rename, or audition it.").weak());
+                }
+            });
+
+        // 5. CENTER WORKSPACE: WAVEFORM + SPECTROGRAM + DRAGGABLE PHONEME BOUNDARIES
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(aud) = &self.loaded_audio else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("Select a take on the left to inspect its waveform, spectrogram, and phoneme boundaries.").size(14.0).weak());
+                });
+                return;
+            };
+            let Some(s_idx) = self.selected_sample_idx else { return };
+            let Some(proj) = self.project.as_mut() else { return };
+            let Some(smp) = proj
+                .samples_by_group
+                .get_mut(&self.selected_group)
+                .and_then(|v| v.get_mut(s_idx))
+            else {
+                return;
+            };
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&smp.sample_id).strong());
+                ui.separator();
+                ui.label(format!("{:.2}s | {} phonemes", aud.duration_sec, smp.phonemes.len()));
+                if let HealthStatus::Warning(ref w) = smp.health {
+                    ui.separator();
+                    ui.label(RichText::new(format!("Warning: {w}")).color(Color32::from_rgb(245, 185, 75)));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Slider::new(&mut self.zoom_px_per_sec, 120.0..=2400.0).text("Zoom"));
+                });
+            });
+
+            let avail = ui.available_size();
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(avail.x.max(200.0), avail.y.max(220.0)),
+                Sense::click_and_drag(),
+            );
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 22, 28));
+
+            // Ctrl+Scroll zoom, regular scroll pan
+            if resp.hovered() {
+                let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+                let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                if scroll_y.abs() > 0.1 {
+                    if ctrl {
+                        self.zoom_px_per_sec = (self.zoom_px_per_sec * (1.0 + scroll_y * 0.002)).clamp(120.0, 2400.0);
+                    } else {
+                        self.scroll_sec = (self.scroll_sec - scroll_y as f64 / self.zoom_px_per_sec as f64)
+                            .clamp(0.0, (aud.duration_sec - 0.1).max(0.0));
+                    }
+                }
+            }
+
+            let ribbon_h = 34.0;
+            let wave_rect = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + ribbon_h),
+                rect.max,
+            );
+            let sec_to_x = |t: f64| -> f32 {
+                rect.left() + ((t - self.scroll_sec) as f32) * self.zoom_px_per_sec
+            };
+            let x_to_sec = |x: f32| -> f64 {
+                self.scroll_sec + ((x - rect.left()) / self.zoom_px_per_sec) as f64
+            };
+
+            // Draw STFT Spectrogram backdrop
+            if self.show_spectrogram && aud.spec_cols > 1 && aud.spec_bins > 1 {
+                let col_dt = aud.duration_sec / aud.spec_cols as f64;
+                let bin_h = wave_rect.height() / aud.spec_bins as f32;
+                for c in 0..aud.spec_cols {
+                    let x0 = sec_to_x(c as f64 * col_dt);
+                    let x1 = sec_to_x((c + 1) as f64 * col_dt);
+                    if x1 < wave_rect.left() || x0 > wave_rect.right() {
+                        continue;
+                    }
+                    for b in 0..aud.spec_bins {
+                        let v = aud.spec_data[c * aud.spec_bins + b];
+                        if v < 0.08 {
+                            continue;
+                        }
+                        let col = Color32::from_rgba_unmultiplied(
+                            (v * 185.0) as u8,
+                            (v * v * 115.0) as u8,
+                            (45.0 + v * 155.0) as u8,
+                            115,
+                        );
+                        let y1 = wave_rect.bottom() - b as f32 * bin_h;
+                        let y0 = y1 - bin_h;
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 1.0), y1)), 0.0, col);
+                    }
+                }
+            }
+
+            // Draw Waveform
+            let mid_y = wave_rect.center().y;
+            let half_h = wave_rect.height() * 0.44;
+            painter.line_segment(
+                [Pos2::new(wave_rect.left(), mid_y), Pos2::new(wave_rect.right(), mid_y)],
+                Stroke::new(1.0, Color32::from_gray(55)),
+            );
+            let px_w = wave_rect.width().max(1.0) as usize;
+            let wave_col = Color32::from_rgb(95, 225, 205);
+            for px in 0..px_w {
+                let t0 = x_to_sec(wave_rect.left() + px as f32);
+                let t1 = x_to_sec(wave_rect.left() + (px + 1) as f32);
+                if t1 < 0.0 || t0 > aud.duration_sec {
+                    continue;
+                }
+                let s0 = ((t0.max(0.0) * aud.sample_rate as f64) as usize).min(aud.samples.len().saturating_sub(1));
+                let s1 = ((t1.min(aud.duration_sec) * aud.sample_rate as f64) as usize).max(s0 + 1).min(aud.samples.len());
+                let mut mn = 0.0f32;
+                let mut mx = 0.0f32;
+                for &s in &aud.samples[s0..s1] {
+                    mn = mn.min(s);
+                    mx = mx.max(s);
+                }
+                let x = wave_rect.left() + px as f32;
+                painter.line_segment(
+                    [Pos2::new(x, mid_y - mx * half_h), Pos2::new(x, mid_y - mn * half_h)],
+                    Stroke::new(1.0, wave_col),
+                );
+            }
+
+            // Draw Phoneme Ribbons & Draggable Vertical Boundaries
+            for i in 0..smp.phonemes.len() {
+                let x0 = sec_to_x(smp.boundaries[i]);
+                let x1 = sec_to_x(smp.boundaries[i + 1]);
+                if x1 < rect.left() || x0 > rect.right() {
+                    continue;
+                }
+                let r_seg = Rect::from_min_max(
+                    Pos2::new(x0.max(rect.left()), rect.top() + 2.0),
+                    Pos2::new(x1.min(rect.right()), rect.top() + ribbon_h - 2.0),
+                );
+                let mut fill = phoneme_color(&smp.phonemes[i]);
+                if self.selected_phoneme == Some(i) {
+                    fill = Color32::from_rgb(
+                        fill.r().saturating_add(45),
+                        fill.g().saturating_add(45),
+                        fill.b().saturating_add(45),
+                    );
+                }
+                painter.rect_filled(r_seg, 3.0, fill);
+                painter.rect_stroke(r_seg, 3.0, Stroke::new(1.0, Color32::from_gray(30)));
+                if r_seg.width() > 18.0 {
+                    painter.text(
+                        r_seg.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &smp.phonemes[i],
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                }
+            }
+
+            // Vertical boundary lines + drag hit-testing
+            for bi in 1..smp.boundaries.len().saturating_sub(1) {
+                let bx = sec_to_x(smp.boundaries[bi]);
+                if bx < rect.left() || bx > rect.right() {
+                    continue;
+                }
+                let active = self.dragging_boundary == Some(bi);
+                let col = if active { Color32::from_rgb(255, 220, 80) } else { Color32::from_rgba_unmultiplied(245, 245, 255, 165) };
+                painter.line_segment(
+                    [Pos2::new(bx, rect.top()), Pos2::new(bx, rect.bottom())],
+                    Stroke::new(if active { 2.5 } else { 1.2 }, col),
+                );
+            }
+
+            // Handle mouse drag on interior boundaries or click on phoneme ribbon
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if resp.drag_started() {
+                    let mut best: Option<(usize, f32)> = None;
+                    for bi in 1..smp.boundaries.len().saturating_sub(1) {
+                        let d = (sec_to_x(smp.boundaries[bi]) - pos.x).abs();
+                        if d < 9.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                            best = Some((bi, d));
+                        }
+                    }
+                    self.dragging_boundary = best.map(|(bi, _)| bi);
+                }
+                if let Some(bi) = self.dragging_boundary {
+                    if resp.dragged() {
+                        let lo = smp.boundaries[bi - 1] + 0.005;
+                        let hi = smp.boundaries[bi + 1] - 0.005;
+                        let t = x_to_sec(pos.x).clamp(lo, hi);
+                        smp.boundaries[bi] = t;
+                        smp.dirty = true;
+                        smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.dragging_boundary = None;
+                }
+                if resp.clicked() {
+                    let t = x_to_sec(pos.x);
+                    for i in 0..smp.phonemes.len() {
+                        if t >= smp.boundaries[i] && t <= smp.boundaries[i + 1] {
+                            self.selected_phoneme = Some(i);
+                            self.editing_phoneme_text = smp.phonemes[i].clone();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Playhead cursor
+            if let Some(ph_sec) = self.audio_player.playhead_sec() {
+                let px = sec_to_x(ph_sec);
+                if px >= rect.left() && px <= rect.right() {
+                    painter.line_segment(
+                        [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                        Stroke::new(2.0, Color32::from_rgb(255, 95, 115)),
+                    );
+                }
+            }
+        });
+ 
+        self.render_addons_window(ctx);
+    }
+}

@@ -1,0 +1,468 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneDef {
+    pub name: String,
+    pub category: String,
+    pub voiced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneTable {
+    pub language: String,
+    pub phoneset: String,
+    pub phones: Vec<PhoneDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubLibraryDef {
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S5dbManifest {
+    pub name: String,
+    pub language: String,
+    pub phoneset: String,
+    #[serde(default)]
+    pub phone_table: Option<PhoneTable>,
+    #[serde(default)]
+    pub sub_libraries: Vec<SubLibraryDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampleJson {
+    pub filename: String,
+    pub phonemes: Vec<String>,
+    pub boundaries: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthStatus {
+    Ok,
+    Warning(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotatedSample {
+    pub sample_id: String,
+    pub group: String,
+    pub wav_path: PathBuf,
+    pub ann_path: PathBuf,
+    pub is_lab: bool,
+    pub phonemes: Vec<String>,
+    pub boundaries: Vec<f64>,
+    pub dirty: bool,
+    pub health: HealthStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProject {
+    pub root_dir: PathBuf,
+    pub name: String,
+    pub version: String,
+    pub language: String,
+    pub phoneset: String,
+    pub voiced_map: HashMap<String, bool>,
+    pub groups_order: Vec<String>,
+    pub samples_by_group: BTreeMap<String, Vec<AnnotatedSample>>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SanitizeReport {
+    pub typos_fixed: usize,
+    pub phones_canonicalized: usize,
+    pub skipped_unaligned: usize,
+    pub skipped_bad_cons: usize,
+    pub skipped_oov: usize,
+}
+
+pub fn jp_romaji_ude_41() -> [&'static str; 41] {
+    [
+        "a", "i", "u", "e", "o", "N", "b", "by", "ch", "cl", "d", "dy", "f", "g", "gw", "gy",
+        "h", "hy", "j", "k", "kw", "ky", "m", "my", "n", "ny", "p", "py", "r", "ry", "s", "sh",
+        "sil", "t", "ts", "ty", "v", "w", "y", "z", "pau",
+    ]
+}
+
+pub fn default_jp_voiced_map() -> HashMap<String, bool> {
+    let mut m = HashMap::new();
+    for p in [
+        "a", "i", "u", "e", "o", "N", "b", "by", "d", "dy", "g", "gw", "gy", "j", "m", "my", "n",
+        "ny", "r", "ry", "v", "w", "y", "z",
+    ] {
+        m.insert(p.to_string(), true);
+    }
+    for p in [
+        "ch", "cl", "f", "h", "hy", "k", "kw", "ky", "p", "py", "s", "sh", "t", "ts", "ty", "sil",
+        "pau",
+    ] {
+        m.insert(p.to_string(), false);
+    }
+    m
+}
+
+pub fn is_vowel(ph: &str) -> bool {
+    matches!(ph, "a" | "i" | "u" | "e" | "o" | "N")
+}
+
+pub fn is_pure_vowel(ph: &str) -> bool {
+    matches!(ph, "a" | "i" | "u" | "e" | "o")
+}
+
+pub fn is_silence(ph: &str) -> bool {
+    matches!(ph, "sil" | "pau" | "sp" | "R" | "-")
+}
+
+pub fn evaluate_sample_health(phonemes: &[String], boundaries: &[f64]) -> HealthStatus {
+    if boundaries.len() != phonemes.len() + 1 || phonemes.is_empty() {
+        return HealthStatus::Warning("Invalid boundary count".to_string());
+    }
+    let mut ns_durs = Vec::new();
+    let mut cons_durs = Vec::new();
+    let mut has_vowel = false;
+    for (i, ph) in phonemes.iter().enumerate() {
+        let dt = boundaries[i + 1] - boundaries[i];
+        if dt <= 0.001 {
+            return HealthStatus::Warning(format!("Zero/negative span on '{ph}'"));
+        }
+        if !is_silence(ph) {
+            ns_durs.push(dt);
+            if is_vowel(ph) {
+                has_vowel = true;
+            } else {
+                cons_durs.push(dt);
+                let nxt = phonemes.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
+                if ph == "n" && !is_pure_vowel(nxt) {
+                    return HealthStatus::Warning("Typo: 'n' before non-vowel (should be 'N')".to_string());
+                }
+                if is_pure_vowel(nxt) && dt > 0.300 {
+                    return HealthStatus::Warning(format!("Long onset '{ph}' ({:.0} ms)", dt * 1000.0));
+                }
+            }
+        }
+    }
+    if ns_durs.len() >= 4 {
+        let min_d = ns_durs.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max_d = ns_durs.iter().cloned().fold(0.0_f64, f64::max);
+        let max_c = cons_durs.iter().cloned().fold(0.0_f64, f64::max);
+        if (max_d - min_d) < 0.005 && max_c > 0.220 {
+            return HealthStatus::Warning("Unaligned equal-grid placeholder".to_string());
+        }
+    }
+    if !has_vowel && cons_durs.iter().any(|&d| d > 0.400) {
+        return HealthStatus::Warning("Sustained consonant-only noise take".to_string());
+    }
+    HealthStatus::Ok
+}
+
+fn parse_lab_file(path: &Path) -> Result<(Vec<String>, Vec<f64>), String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut phs = Vec::new();
+    let mut bnds = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Ok(t0) = parts[0].parse::<f64>() else { continue };
+        let Ok(t1) = parts[1].parse::<f64>() else { continue };
+        let scale = if t1 > 1000.0 { 1e-7 } else { 1.0 };
+        if bnds.is_empty() {
+            bnds.push(t0 * scale);
+        }
+        bnds.push(t1 * scale);
+        phs.push(parts[2].to_string());
+    }
+    if phs.is_empty() || bnds.len() != phs.len() + 1 {
+        return Err(format!("Empty or malformed .lab file: {}", path.display()));
+    }
+    Ok((phs, bnds))
+}
+
+pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
+    if !dir.is_dir() {
+        return Err(format!("Project folder not found: {}", dir.display()));
+    }
+
+    let mut name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Silica_Voice".to_string());
+    let mut language = "japanese".to_string();
+    let mut phoneset = "romaji".to_string();
+    let mut voiced_map = default_jp_voiced_map();
+
+    // Check for .s5db manifest
+    let mut s5db_path: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("s5db")).unwrap_or(false) {
+                s5db_path = Some(p);
+                break;
+            }
+        }
+    }
+
+    if let Some(mp) = s5db_path {
+        let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read .s5db: {e}"))?;
+        if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
+            name = man.name;
+            language = man.language;
+            phoneset = man.phoneset;
+            if let Some(pt) = man.phone_table {
+                for pd in pt.phones {
+                    voiced_map.insert(pd.name, pd.voiced);
+                }
+            }
+        }
+    }
+
+    let wav_root = if dir.join("wav").is_dir() {
+        dir.join("wav")
+    } else {
+        dir.to_path_buf()
+    };
+
+    let mut samples_by_group: BTreeMap<String, Vec<AnnotatedSample>> = BTreeMap::new();
+    let mut subdirs: Vec<PathBuf> = fs::read_dir(&wav_root)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
+    let scan_dirs: Vec<(String, PathBuf)> = if subdirs.is_empty() {
+        vec![("Main".to_string(), wav_root.clone())]
+    } else {
+        subdirs
+            .into_iter()
+            .map(|p| {
+                let g = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Main".to_string());
+                (g, p)
+            })
+            .collect()
+    };
+
+    for (gname, gdir) in scan_dirs {
+        let mut wavs: Vec<PathBuf> = fs::read_dir(&gdir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        wavs.sort();
+
+        for wp in wavs {
+            let jp = wp.with_extension("json");
+            let lp = wp.with_extension("lab");
+            let (ann_path, is_lab, phs, bnds) = if jp.is_file() {
+                let raw = match fs::read_to_string(&jp) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let Ok(sj) = serde_json::from_str::<SampleJson>(&raw) else { continue };
+                (jp, false, sj.phonemes, sj.boundaries)
+            } else if lp.is_file() {
+                let Ok((phs, bnds)) = parse_lab_file(&lp) else { continue };
+                (lp, true, phs, bnds)
+            } else {
+                continue;
+            };
+            let health = evaluate_sample_health(&phs, &bnds);
+            let sample_id = wp
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "sample".to_string());
+            samples_by_group.entry(gname.clone()).or_default().push(AnnotatedSample {
+                sample_id,
+                group: gname.clone(),
+                wav_path: wp,
+                ann_path,
+                is_lab,
+                phonemes: phs,
+                boundaries: bnds,
+                dirty: false,
+                health,
+            });
+        }
+    }
+
+    let groups_order: Vec<String> = samples_by_group.keys().cloned().collect();
+    if groups_order.is_empty() {
+        return Err("No annotated .wav + .json/.lab samples found in folder.".to_string());
+    }
+
+    Ok(VoiceProject {
+        root_dir: dir.to_path_buf(),
+        name,
+        version: "100".to_string(),
+        language,
+        phoneset,
+        voiced_map,
+        groups_order,
+        samples_by_group,
+    })
+}
+
+pub fn save_sample_annotation(sample: &mut AnnotatedSample) -> Result<(), String> {
+    if sample.is_lab {
+        let mut lines = Vec::with_capacity(sample.phonemes.len());
+        for (i, ph) in sample.phonemes.iter().enumerate() {
+            let t0 = (sample.boundaries[i] * 1e7).round() as i64;
+            let t1 = (sample.boundaries[i + 1] * 1e7).round() as i64;
+            lines.push(format!("{t0} {t1} {ph}"));
+        }
+        fs::write(&sample.ann_path, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    } else {
+        let sj = SampleJson {
+            filename: sample
+                .wav_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            phonemes: sample.phonemes.clone(),
+            boundaries: sample.boundaries.clone(),
+        };
+        let txt = serde_json::to_string_pretty(&sj).map_err(|e| e.to_string())?;
+        fs::write(&sample.ann_path, txt).map_err(|e| e.to_string())?;
+    }
+    sample.dirty = false;
+    sample.health = evaluate_sample_health(&sample.phonemes, &sample.boundaries);
+    Ok(())
+}
+
+pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, SanitizeReport) {
+    let is_jp = project.language == "japanese" && project.phoneset == "romaji";
+    let valid_41: HashSet<&str> = jp_romaji_ude_41().into_iter().filter(|&p| p != "pau").collect();
+    let mut rep = SanitizeReport::default();
+    let mut new_map: BTreeMap<String, Vec<AnnotatedSample>> = BTreeMap::new();
+    let mut new_order = Vec::new();
+
+    for g in &project.groups_order {
+        let Some(smps) = project.samples_by_group.get(g) else { continue };
+        let mut kept = Vec::new();
+        for smp in smps {
+            let mut phs = smp.phonemes.clone();
+            let mut bnds = smp.boundaries.clone();
+            if bnds.len() != phs.len() + 1 || phs.is_empty() {
+                continue;
+            }
+            if is_jp {
+                let mut oov = false;
+                for ph in &mut phs {
+                    let mapped = match ph.as_str() {
+                        "pau" | "sp" | "R" | "-" | "br" | "br1" | "br2" | "br3" | "br4" | "br5" => Some("sil"),
+                        "fy" => Some("f"),
+                        "vy" => Some("v"),
+                        "dz" => Some("z"),
+                        "dj" | "zy" => Some("j"),
+                        "sy" => Some("sh"),
+                        "cy" => Some("ch"),
+                        "tu" => Some("ts"),
+                        _ => None,
+                    };
+                    if let Some(m) = mapped {
+                        *ph = m.to_string();
+                        rep.phones_canonicalized += 1;
+                    } else if ph.starts_with("br") && ph[2..].chars().all(|c| c.is_ascii_digit()) {
+                        *ph = "sil".to_string();
+                        rep.phones_canonicalized += 1;
+                    } else if !valid_41.contains(ph.as_str()) {
+                        oov = true;
+                        break;
+                    }
+                }
+                if oov {
+                    rep.skipped_oov += 1;
+                    continue;
+                }
+                for i in 0..phs.len() {
+                    if phs[i] == "n" {
+                        let nxt = phs.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
+                        if !is_pure_vowel(nxt) {
+                            phs[i] = "N".to_string();
+                            rep.typos_fixed += 1;
+                        }
+                    }
+                }
+                // Merge adjacent sil
+                let mut m_phs = vec![phs[0].clone()];
+                let mut m_bnds = vec![bnds[0]];
+                for i in 1..phs.len() {
+                    if phs[i] == "sil" && m_phs.last().map(|s| s.as_str()) == Some("sil") {
+                        continue;
+                    }
+                    m_phs.push(phs[i].clone());
+                    m_bnds.push(bnds[i]);
+                }
+                m_bnds.push(*bnds.last().unwrap());
+                phs = m_phs;
+                bnds = m_bnds;
+
+                let ns_idx: Vec<usize> = phs.iter().enumerate().filter(|(_, p)| p.as_str() != "sil").map(|(i, _)| i).collect();
+                if ns_idx.is_empty() {
+                    continue;
+                }
+                let ns_durs: Vec<f64> = ns_idx.iter().map(|&i| bnds[i + 1] - bnds[i]).collect();
+                let cons_durs: Vec<f64> = ns_idx
+                    .iter()
+                    .filter(|&&i| !is_vowel(&phs[i]))
+                    .map(|&i| bnds[i + 1] - bnds[i])
+                    .collect();
+                if ns_durs.len() >= 4 {
+                    let mn = ns_durs.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let mx = ns_durs.iter().cloned().fold(0.0_f64, f64::max);
+                    let mc = cons_durs.iter().cloned().fold(0.0_f64, f64::max);
+                    if (mx - mn) < 0.005 && mc > 0.220 {
+                        rep.skipped_unaligned += 1;
+                        continue;
+                    }
+                }
+                let has_v = ns_idx.iter().any(|&i| is_vowel(&phs[i]));
+                let bad_c = ns_idx.iter().any(|&i| {
+                    if is_vowel(&phs[i]) {
+                        return false;
+                    }
+                    let dt = bnds[i + 1] - bnds[i];
+                    let nxt = phs.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
+                    (is_pure_vowel(nxt) && dt > 0.300) || (!has_v && dt > 0.400)
+                });
+                if bad_c {
+                    rep.skipped_bad_cons += 1;
+                    continue;
+                }
+            }
+            let mut s2 = smp.clone();
+            s2.phonemes = phs;
+            s2.boundaries = bnds;
+            s2.health = HealthStatus::Ok;
+            kept.push(s2);
+        }
+        if !kept.is_empty() {
+            new_order.push(g.clone());
+            new_map.insert(g.clone(), kept);
+        }
+    }
+
+    let mut out = project.clone();
+    out.groups_order = new_order;
+    out.samples_by_group = new_map;
+    (out, rep)
+}

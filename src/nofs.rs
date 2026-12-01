@@ -1,0 +1,539 @@
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+pub const NOFS_MAGIC: u32 = 0x0000_F580;
+pub const NOFS_VERSION: u32 = 10;
+pub const NOFS_PAGE_SIZE: usize = 4096;
+pub const NOFS_HEADER_MAX_ENTRIES: usize = 339;
+pub const NOFS_TABLE_MAX_ITEMS: usize = 509;
+
+pub const NOFS_TYPE_PLAINTEXT: u16 = 0x0001;
+pub const NOFS_TYPE_TABLE_ITEM: u16 = 0x0010;
+pub const NOFS_TYPE_TABLE_HEADER: u16 = 0x0100;
+pub const NOFS_TYPE_TABLE_PAGE: u16 = 0x0200;
+pub const NOFS_TYPE_FILE_HEADER_HEAD: u16 = 0x1000;
+pub const NOFS_TYPE_FILE_HEADER_NODE: u16 = 0x2000;
+
+pub fn nofs_encode_path_bytes(raw: &[u8]) -> Vec<u8> {
+    raw.iter()
+        .map(|&b| match b {
+            b'/' => 0x82,
+            b'.' => 0x81,
+            other => other,
+        })
+        .collect()
+}
+
+pub fn nofs_hash_name(name_bytes: &[u8]) -> u32 {
+    if name_bytes.is_empty() {
+        return 0x811C_9DC5;
+    }
+    let run_fnv = |seed: u32| -> (u32, u32, u32) {
+        let mut h = seed;
+        let mut prev_h = h;
+        let mut last_sx = 0u32;
+        for &b in name_bytes {
+            prev_h = h;
+            last_sx = (b as i8 as i32) as u32;
+            h = (h ^ last_sx).wrapping_mul(0x0100_0193);
+        }
+        (h, prev_h, last_sx)
+    };
+    let (h, prev_h, last_sx) = run_fnv(0x811C_9DC5);
+    if prev_h == last_sx {
+        run_fnv(0x250C_8F7F).0
+    } else {
+        h
+    }
+}
+
+pub fn lcg_xor_bytes(data: &[u8]) -> Vec<u8> {
+    let mut state: u8 = 0xE0;
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        out.push(b ^ state);
+        state = state.wrapping_mul(109).wrapping_add(57);
+    }
+    out
+}
+
+enum NofsPayload {
+    PlainText(Vec<u8>),
+    Table {
+        col_desc: Vec<u8>,
+        items: Vec<Vec<u8>>,
+    },
+}
+
+struct NofsEntry {
+    raw_name: Vec<u8>,
+    token: u32,
+    payload: NofsPayload,
+}
+
+pub struct NofsWriter {
+    entries: Vec<NofsEntry>,
+}
+
+impl NofsWriter {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn add_plaintext(&mut self, name: &[u8], data: Vec<u8>, encode_sep: bool) {
+        let raw_name = if encode_sep {
+            nofs_encode_path_bytes(name)
+        } else {
+            name.to_vec()
+        };
+        let token = nofs_hash_name(&raw_name);
+        self.entries.push(NofsEntry {
+            raw_name,
+            token,
+            payload: NofsPayload::PlainText(data),
+        });
+    }
+
+    pub fn add_table(&mut self, name: &[u8], col_desc: Vec<u8>, items: Vec<Vec<u8>>, encode_sep: bool) {
+        let raw_name = if encode_sep {
+            nofs_encode_path_bytes(name)
+        } else {
+            name.to_vec()
+        };
+        let token = nofs_hash_name(&raw_name);
+        self.entries.push(NofsEntry {
+            raw_name,
+            token,
+            payload: NofsPayload::Table { col_desc, items },
+        });
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let num_entries = self.entries.len();
+        let num_header_pages = ((num_entries + NOFS_HEADER_MAX_ENTRIES - 1) / NOFS_HEADER_MAX_ENTRIES).max(1);
+        let body_start: u64 = 16 + (NOFS_PAGE_SIZE * num_header_pages) as u64;
+
+        let mut body = Vec::<u8>::new();
+        let mut entry_offsets = Vec::<u64>::with_capacity(num_entries);
+
+        for ent in &self.entries {
+            let cur_abs = body_start + body.len() as u64;
+            entry_offsets.push(cur_abs);
+            let name_len = ent.raw_name.len() as u16;
+
+            match &ent.payload {
+                NofsPayload::PlainText(data) => {
+                    let data_len = data.len() as u32;
+                    let entry_size = (16 + ent.raw_name.len() + data.len()) as u32;
+                    body.extend_from_slice(&entry_size.to_le_bytes());
+                    body.extend_from_slice(&NOFS_TYPE_PLAINTEXT.to_le_bytes());
+                    body.extend_from_slice(&name_len.to_le_bytes());
+                    body.extend_from_slice(&ent.raw_name);
+                    body.extend_from_slice(&data_len.to_le_bytes());
+                    body.extend_from_slice(data);
+                    body.extend_from_slice(&entry_size.to_le_bytes());
+                }
+                NofsPayload::Table { col_desc, items } => {
+                    let data_size_field = (8 + col_desc.len()) as u32;
+                    let inner_len = 2 + ent.raw_name.len() + 4 + data_size_field as usize;
+                    let th_block_size = (10 + inner_len) as u32;
+                    let table_first_page_off = cur_abs + th_block_size as u64;
+
+                    body.extend_from_slice(&th_block_size.to_le_bytes());
+                    body.extend_from_slice(&NOFS_TYPE_TABLE_HEADER.to_le_bytes());
+                    body.extend_from_slice(&name_len.to_le_bytes());
+                    body.extend_from_slice(&ent.raw_name);
+                    body.extend_from_slice(&data_size_field.to_le_bytes());
+                    body.extend_from_slice(&table_first_page_off.to_le_bytes());
+                    body.extend_from_slice(col_desc);
+                    body.extend_from_slice(&th_block_size.to_le_bytes());
+
+                    let num_items = items.len();
+                    let num_table_pages = ((num_items + NOFS_TABLE_MAX_ITEMS - 1) / NOFS_TABLE_MAX_ITEMS).max(1);
+                    let items_start_off = table_first_page_off + (NOFS_PAGE_SIZE * num_table_pages) as u64;
+
+                    let mut item_offsets = Vec::<u64>::with_capacity(num_items);
+                    let mut items_blob = Vec::<u8>::new();
+                    for item in items {
+                        item_offsets.push(items_start_off + items_blob.len() as u64);
+                        let item_blk = (10 + item.len()) as u32;
+                        items_blob.extend_from_slice(&item_blk.to_le_bytes());
+                        items_blob.extend_from_slice(&NOFS_TYPE_TABLE_ITEM.to_le_bytes());
+                        items_blob.extend_from_slice(item);
+                        items_blob.extend_from_slice(&item_blk.to_le_bytes());
+                    }
+
+                    for p_idx in 0..num_table_pages {
+                        let mut page = vec![0u8; NOFS_PAGE_SIZE];
+                        page[0..4].copy_from_slice(&(NOFS_PAGE_SIZE as u32).to_le_bytes());
+                        page[4..6].copy_from_slice(&NOFS_TYPE_TABLE_PAGE.to_le_bytes());
+                        let s0 = p_idx * NOFS_TABLE_MAX_ITEMS;
+                        let s1 = ((p_idx + 1) * NOFS_TABLE_MAX_ITEMS).min(num_items);
+                        for (j, &ioff) in item_offsets[s0..s1].iter().enumerate() {
+                            let off = 6 + j * 8;
+                            page[off..off + 8].copy_from_slice(&ioff.to_le_bytes());
+                        }
+                        let next_off: u64 = if p_idx + 1 < num_table_pages {
+                            table_first_page_off + ((p_idx + 1) * NOFS_PAGE_SIZE) as u64
+                        } else {
+                            0
+                        };
+                        page[0xFF4..0xFFC].copy_from_slice(&next_off.to_le_bytes());
+                        page[0xFFC..0x1000].copy_from_slice(&(NOFS_PAGE_SIZE as u32).to_le_bytes());
+                        body.extend_from_slice(&page);
+                    }
+                    body.extend_from_slice(&items_blob);
+                }
+            }
+        }
+
+        let mut header_pages = Vec::<u8>::with_capacity(num_header_pages * NOFS_PAGE_SIZE);
+        for p_idx in 0..num_header_pages {
+            let mut page = vec![0u8; NOFS_PAGE_SIZE];
+            let p_type = if p_idx == 0 {
+                NOFS_TYPE_FILE_HEADER_HEAD
+            } else {
+                NOFS_TYPE_FILE_HEADER_NODE
+            };
+            page[0..4].copy_from_slice(&(NOFS_PAGE_SIZE as u32).to_le_bytes());
+            page[4..6].copy_from_slice(&p_type.to_le_bytes());
+            let s0 = p_idx * NOFS_HEADER_MAX_ENTRIES;
+            let s1 = ((p_idx + 1) * NOFS_HEADER_MAX_ENTRIES).min(num_entries);
+            for (j, e_i) in (s0..s1).enumerate() {
+                let off = 6 + j * 12;
+                page[off..off + 4].copy_from_slice(&self.entries[e_i].token.to_le_bytes());
+                page[off + 4..off + 12].copy_from_slice(&entry_offsets[e_i].to_le_bytes());
+            }
+            let next_hdr: u64 = if p_idx + 1 < num_header_pages {
+                16 + ((p_idx + 1) * NOFS_PAGE_SIZE) as u64
+            } else {
+                0
+            };
+            page[0xFF4..0xFFC].copy_from_slice(&next_hdr.to_le_bytes());
+            page[0xFFC..0x1000].copy_from_slice(&(NOFS_PAGE_SIZE as u32).to_le_bytes());
+            header_pages.extend_from_slice(&page);
+        }
+
+        let total_size = (16 + header_pages.len() + body.len()) as u64;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&NOFS_MAGIC.to_le_bytes());
+        out.extend_from_slice(&NOFS_VERSION.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&header_pages);
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+pub enum FeffRow {
+    Str(String, Vec<String>),
+    F64(String, Vec<f64>),
+    I32(String, Vec<i32>),
+}
+
+pub fn encode_feff_config(rows: &[FeffRow]) -> Vec<u8> {
+    let mut out = Vec::<u8>::new();
+    out.extend_from_slice(&0x0000_FEFFu32.to_le_bytes());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    let mut row_counts: HashMap<(u32, String), u32> = HashMap::new();
+    for row in rows {
+        let (tag, key) = match row {
+            FeffRow::Str(k, _) => (0u32, k.clone()),
+            FeffRow::F64(k, _) => (1u32, k.clone()),
+            FeffRow::I32(k, _) => (2u32, k.clone()),
+        };
+        let r_idx = {
+            let e = row_counts.entry((tag, key.clone())).or_insert(0);
+            let cur = *e;
+            *e += 1;
+            cur
+        };
+        let k_enc = lcg_xor_bytes(key.as_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&r_idx.to_le_bytes());
+        out.extend_from_slice(&(k_enc.len() as u16).to_le_bytes());
+        out.extend_from_slice(&k_enc);
+        match row {
+            FeffRow::Str(_, vals) => {
+                out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for s in vals {
+                    let sb = s.as_bytes();
+                    out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+                    out.extend_from_slice(sb);
+                }
+            }
+            FeffRow::F64(_, vals) => {
+                out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for &v in vals {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            FeffRow::I32(_, vals) => {
+                out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for &v in vals {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn to_canonical_pitch(label: &str) -> String {
+    let tail = label.rsplit('_').next().unwrap_or(label).trim();
+    let bytes = tail.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() {
+        let note = bytes[0] as char;
+        if ('A'..='G').contains(&note) {
+            if bytes.len() == 2 && bytes[1].is_ascii_digit() {
+                return format!("{note}{}", bytes[1] as char);
+            }
+            if bytes.len() == 3 && bytes[2].is_ascii_digit() {
+                let acc = match bytes[1] as char {
+                    's' | '#' => "#",
+                    'b' => "b",
+                    _ => "",
+                };
+                if !acc.is_empty() {
+                    return format!("{note}{acc}{}", bytes[2] as char);
+                }
+            }
+        }
+    }
+    "C4".to_string()
+}
+
+pub fn build_root_config_x91(
+    language: &str,
+    phoneset: &str,
+    group_names: &[String],
+    pitch_names: &[String],
+    hop_samples: usize,
+    sample_rate: usize,
+) -> Vec<u8> {
+    let mut group_mapdir_flat = Vec::new();
+    let mut pt_flat = Vec::new();
+    let mut pitch_map_rows = Vec::new();
+    let mut embd_rows = Vec::new();
+
+    for (g_idx, (g_dir, p_str)) in group_names.iter().zip(pitch_names.iter()).enumerate() {
+        group_mapdir_flat.push(g_dir.clone());
+        group_mapdir_flat.push(g_dir.clone());
+        group_mapdir_flat.push(String::new());
+
+        let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
+        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), canon_p]));
+        pt_flat.push(g_dir.clone());
+        pt_flat.push(format!("pt_model_{g_idx}"));
+        embd_rows.push(FeffRow::Str(
+            "unitsynth_embd".to_string(),
+            vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
+        ));
+    }
+
+    let default_group = group_names
+        .get(group_names.len() / 2)
+        .cloned()
+        .unwrap_or_else(|| "C4".to_string());
+
+    let mut rows: Vec<FeffRow> = vec![
+        FeffRow::Str("language".into(), vec![language.into()]),
+        FeffRow::Str("phoneset".into(), vec![phoneset.into()]),
+        FeffRow::I32("use_enc_only".into(), vec![1]),
+        FeffRow::Str("ac_ext".into(), vec!["lcod".into()]),
+        FeffRow::F64("ac_order".into(), vec![72.0]),
+        FeffRow::F64("ac_thop".into(), vec![hop_samples as f64, sample_rate as f64]),
+        FeffRow::I32("ac_enc".into(), vec![1]),
+        FeffRow::I32("ac_thumb".into(), vec![1]),
+        FeffRow::Str("ac_dtw_window".into(), vec!["itakura".into()]),
+        FeffRow::F64("ac_dtw_radius".into(), vec![0.2]),
+        FeffRow::F64("ac_floor".into(), vec![-6.0]),
+        FeffRow::Str("voc_ext".into(), vec!["llsm".into()]),
+        FeffRow::F64("voc_thop".into(), vec![hop_samples as f64, sample_rate as f64]),
+        FeffRow::F64("voc_thop_output".into(), vec![0.005]),
+        FeffRow::F64("voc_maxnhar".into(), vec![120.0]),
+        FeffRow::F64("voc_maxnhar_e".into(), vec![5.0]),
+        FeffRow::F64("voc_npsd".into(), vec![256.0]),
+        FeffRow::F64("voc_fnyq".into(), vec![sample_rate as f64 * 0.5]),
+        FeffRow::F64("voc_nchannel".into(), vec![4.0]),
+        FeffRow::F64("voc_chanfreq".into(), vec![3000.0, 6000.0, 10000.0]),
+        FeffRow::F64("voc_nspec".into(), vec![1025.0]),
+        FeffRow::F64("voc_lipradius".into(), vec![1.5]),
+        FeffRow::F64("voc_order_spec".into(), vec![64.0]),
+        FeffRow::F64("voc_order_bap".into(), vec![5.0]),
+        FeffRow::F64("voc_default_formant_scale".into(), vec![1.0]),
+        FeffRow::Str("default_group".into(), vec![default_group]),
+        FeffRow::Str("group_priority".into(), {
+            if group_names.len() <= 1 {
+                Vec::new()
+            } else {
+                let c_idx = group_names.iter().position(|g| g == &default_group).unwrap_or(group_names.len() / 2);
+                let mut pri = vec![group_names[c_idx].clone()];
+                for step in 1..group_names.len() {
+                    if c_idx + step < group_names.len() {
+                        pri.push(group_names[c_idx + step].clone());
+                    }
+                    if c_idx >= step {
+                        pri.push(group_names[c_idx - step].clone());
+                    }
+                }
+                pri
+            }
+        }),
+        FeffRow::Str("group_mapdir".into(), group_mapdir_flat),
+        FeffRow::Str("pt_group".into(), group_names.to_vec()),
+        FeffRow::Str("pt_model".into(), pt_flat),
+        FeffRow::Str("unitsynth".into(), vec![String::new(), String::new()]),
+        FeffRow::F64("concat_reg_fade".into(), vec![0.25]),
+        FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
+        FeffRow::Str(
+            "ude_ensemble".into(),
+            vec!["0".into(), "1".into(), "2".into(), "3".into(), "4".into()],
+        ),
+    ];
+    rows.extend(pitch_map_rows);
+    rows.extend(embd_rows);
+    encode_feff_config(&rows)
+}
+
+pub fn build_group_catalogue(unit_names: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(unit_names.len() as u32).to_le_bytes());
+    for u in unit_names {
+        let enc = lcg_xor_bytes(u.as_bytes());
+        out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
+        out.extend_from_slice(&enc);
+    }
+    out
+}
+
+pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
+    let f0_ref = native_f0_hz.clamp(60.0, 1200.0);
+    let vt_down = vec![4.5f32; 1025];
+    let mut vt_up = Vec::with_capacity(1025);
+    for i in 0..1025 {
+        let hz = (i as f64 / 1024.0) * nyquist_hz as f64;
+        let tilt = if hz <= 1200.0 {
+            0.0
+        } else if hz <= 4000.0 {
+            let t = (hz - 1200.0) / 2800.0;
+            -1.5 * (0.5 - 0.5 * (PI * t).cos())
+        } else {
+            -1.5
+        };
+        vt_up.push((-7.0 + tilt) as f32);
+    }
+    let nm_zero = vec![0.0f32; 256];
+
+    let mut floats: Vec<f32> = Vec::with_capacity(24000);
+    floats.push(2.0);
+    floats.push(1.0);
+    // Base zero component
+    floats.extend_from_slice(&[1025.0, 256.0, 0.0, 0.0, 0.0]);
+    floats.resize(floats.len() + 1025 + 256, 0.0);
+
+    let mut push_comp = |lower: f32, upper: f32, rd_delta: f32, vt: &[f32]| {
+        floats.extend_from_slice(&[8.0, 64.0]);
+        floats.extend(std::iter::repeat(0.125f32).take(8));
+        floats.extend(std::iter::repeat(0.0f32).take(512));
+        floats.extend(std::iter::repeat(100.0f32).take(512));
+        floats.extend_from_slice(&[1025.0, 256.0, lower, upper]);
+        floats.extend(std::iter::repeat(rd_delta).take(8));
+        for _ in 0..8 {
+            floats.extend_from_slice(vt);
+        }
+        for _ in 0..8 {
+            floats.extend_from_slice(&nm_zero);
+        }
+    };
+    push_comp(f0_ref, f0_ref * 0.5, -0.08, &vt_down);
+    push_comp(f0_ref, f0_ref * 2.0, 0.18, &vt_up);
+
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    for f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}
+
+pub fn build_res_generator_stream() -> Vec<u8> {
+    // Neutral zero-output residual generator matching RynthV/SynthV Studio Flat
+    let mut floats: Vec<f32> = Vec::new();
+    let mut push_lin = |out_d: usize, in_d: usize| {
+        floats.push(out_d as f32);
+        floats.push(in_d as f32);
+        floats.extend(std::iter::repeat(0.0f32).take(out_d * in_d + out_d));
+    };
+    push_lin(64, 65);
+    push_lin(64, 64);
+    push_lin(256, 64);
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    for f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}
+
+pub fn build_scratch_ude(
+    phoneme_inv: &[&str],
+    ph_durs: &HashMap<String, Vec<f64>>,
+    base_dur: f64,
+    member_idx: usize,
+) -> Vec<u8> {
+    let p_cnt = phoneme_inv.len();
+    let mut emb32 = vec![0.0f32; p_cnt * 32];
+    let emb16 = vec![0.0f32; p_cnt * 16];
+    let mut w2 = vec![0.0f32; 64 * 48];
+    let b2 = vec![0.0f32; 64];
+    let mut w3 = vec![0.0f32; 32 * 64];
+    let b3 = vec![0.0f32; 32];
+    let w4 = vec![0.0f32; 64 * 48];
+    let b4 = vec![0.0f32; 64];
+    let w5 = vec![0.0f32; 32 * 64];
+    let b5 = vec![0.0f32; 32];
+    let mut w6 = vec![0.0f32; 96];
+    let b6 = vec![(base_dur * (1.0 + 0.0075 * (member_idx as f64 - 2.0))) as f32];
+
+    for (pi, &pnm) in phoneme_inv.iter().enumerate() {
+        if let Some(ds) = ph_durs.get(pnm) {
+            if !ds.is_empty() {
+                let mut sorted = ds.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let med = sorted[sorted.len() / 2];
+                let delta = (med - base_dur).clamp(-0.035, 0.065) as f32;
+                emb32[pi * 32] = delta;
+            }
+        }
+    }
+    w2[0] = 1.0;
+    w3[0] = 1.0;
+    w6[0] = 1.0;
+
+    let mut floats: Vec<f32> = Vec::new();
+    floats.push(p_cnt as f32);
+    floats.push(32.0);
+    floats.extend_from_slice(&emb32);
+    floats.push(p_cnt as f32);
+    floats.push(16.0);
+    floats.extend_from_slice(&emb16);
+
+    let mut push_lin = |out_d: usize, in_d: usize, w: &[f32], b: &[f32]| {
+        floats.push(out_d as f32);
+        floats.push(in_d as f32);
+        floats.extend_from_slice(w);
+        floats.extend_from_slice(b);
+    };
+    push_lin(64, 48, &w2, &b2);
+    push_lin(32, 64, &w3, &b3);
+    push_lin(64, 48, &w4, &b4);
+    push_lin(32, 64, &w5, &b5);
+    push_lin(1, 96, &w6, &b6);
+
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    for f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}

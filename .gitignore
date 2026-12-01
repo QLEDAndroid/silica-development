@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+**/*.rs.bk
+*.nofs
+*.sfpk
+__pycache__/
+*.pyc
+dist/
+dist-addon/
+dist-linux/
+*.zip
+*.tar.gz
+.DS_Store

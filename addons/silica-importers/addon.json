@@ -1,0 +1,32 @@
+{
+  "id": "silica-importers",
+  "name": "Silica External Importers",
+  "version": "0.3.0",
+  "description": "Optional external addon for importing UTAU (oto.ini) and native VOCALOID (.ddi + .ddb) voicebanks into SynthV R2 STD (.nofs / .sfpk). Strictly decoupled from Silica Studio core.",
+  "runner": "python",
+  "entry": "silica_exp_importers.py",
+  "modes": [
+    {
+      "id": "vocaloid_ddi",
+      "label": "VOCALOID Native (.ddi + .ddb)",
+      "subcommand": "vocaloid",
+      "input_flag": "--ddi",
+      "input_kind": "file",
+      "file_filter_name": "VOCALOID Database Index (.ddi)",
+      "file_filter_exts": [
+        "ddi"
+      ],
+      "extra_args": []
+    },
+    {
+      "id": "utau_oto",
+      "label": "UTAU Voicebank Folder (oto.ini)",
+      "subcommand": "utau",
+      "input_flag": "--input-dir",
+      "input_kind": "dir",
+      "file_filter_name": "",
+      "file_filter_exts": [],
+      "extra_args": []
+    }
+  ]
+}
