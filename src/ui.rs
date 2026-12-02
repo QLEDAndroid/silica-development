@@ -1422,7 +1422,7 @@ impl eframe::App for SilicaStudioApp {
                     ui.label(RichText::new(format!("Warning: {w}")).color(Color32::from_rgb(245, 185, 75)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Slider::new(&mut self.zoom_px_per_sec, 120.0..=2400.0).text("Zoom"));
+                    ui.add(egui::Slider::new(&mut self.zoom_px_per_sec, 10.0..=3200.0).text("Zoom"));
                 });
             });
 
@@ -1433,8 +1433,25 @@ impl eframe::App for SilicaStudioApp {
             );
             let painter = ui.painter_at(rect);
             if self.fit_requested && aud.duration_sec > 0.01 && rect.width() > 40.0 {
-                self.zoom_px_per_sec = ((rect.width() - 12.0) / aud.duration_sec as f32).clamp(60.0, 2400.0);
-                self.scroll_sec = 0.0;
+                // Find active non-silence span so takes with long leading silence (e.g. 12s) auto-center on speech
+                let mut act_start = 0.0_f64;
+                let mut act_end = aud.duration_sec;
+                if let (Some(first_ns), Some(last_ns)) = (
+                    smp.phonemes.iter().position(|p| !is_silence(p)),
+                    smp.phonemes.iter().rposition(|p| !is_silence(p)),
+                ) {
+                    if last_ns + 1 < smp.boundaries.len() {
+                        let s0 = (smp.boundaries[first_ns] - 0.35).max(0.0);
+                        let s1 = (smp.boundaries[last_ns + 1] + 0.35).min(aud.duration_sec);
+                        if s1 > s0 + 0.1 {
+                            act_start = s0;
+                            act_end = s1;
+                        }
+                    }
+                }
+                let span = (act_end - act_start).max(0.1);
+                self.zoom_px_per_sec = ((rect.width() - 16.0) / span as f32).clamp(10.0, 3200.0);
+                self.scroll_sec = act_start;
                 self.fit_requested = false;
             }
             painter.rect_filled(rect, 2.0_f32, Color32::from_rgb(0x11, 0x11, 0x11));
@@ -1448,7 +1465,7 @@ impl eframe::App for SilicaStudioApp {
                     if ctrl {
                         let old_zoom = self.zoom_px_per_sec;
                         let anchor_sec = self.scroll_sec + ((pointer_x - rect.left()) / old_zoom) as f64;
-                        let new_zoom = (old_zoom * (1.0 + scroll_y * 0.0025)).clamp(60.0, 3200.0);
+                        let new_zoom = (old_zoom * (1.0 + scroll_y * 0.0025)).clamp(10.0, 3200.0);
                         self.zoom_px_per_sec = new_zoom;
                         self.scroll_sec = (anchor_sec - ((pointer_x - rect.left()) / new_zoom) as f64)
                             .clamp(0.0, (aud.duration_sec - 0.05).max(0.0));
