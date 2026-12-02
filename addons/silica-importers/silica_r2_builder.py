@@ -723,13 +723,44 @@ def analyze_wav_to_features(
                 spec64[h_unv] += (np.float32(-0.95) + _h_tilt)[None, :]
                 frame_gain_np[h_unv] -= np.float32(0.95)
 
-    # Soft unvoiced fricative ceiling (-4.40 Np knee -> prevents random explosive 's'/'sh'/'f'/'hh' blasts
-    # especially on English consonant clusters like s->t, k->s, f->s while keeping normal fricatives crisp)
+    # Per-class consonant balancing & de-essing:
+    # 1) Keep plosive bursts (p/t/k/ch/tr) crisp (+0.45 Np) so English stops never mumble ("Santa", "tell", "next")
+    # 2) De-ess harsh fricatives (f/th/s/sh) so "if", "for", "fall" sound silky instead of harsh/hissy
     _unv_all = ~v_mask & ~silence_mask
     if np.any(_unv_all):
+        _plosive_mask = np.zeros(n_frames, dtype=bool)
+        _soft_fric_mask = np.zeros(n_frames, dtype=bool)
+        _sibilant_mask = np.zeros(n_frames, dtype=bool)
+        for _si, _ph in enumerate(phonemes):
+            _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+            _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+            if _ph in ("p", "t", "k", "ch", "tr", "ts"):
+                _plosive_mask[_fa:_fb] = True
+            elif _ph in ("f", "th"):
+                _soft_fric_mask[_fa:_fb] = True
+            elif _ph in ("s", "sh"):
+                _sibilant_mask[_fa:_fb] = True
+
+        _p_unv = _plosive_mask & _unv_all
+        if np.any(_p_unv):
+            spec64[_p_unv] += np.float32(0.45)
+            frame_gain_np[_p_unv] += np.float32(0.45)
+
+        _f_unv = _soft_fric_mask & _unv_all
+        if np.any(_f_unv):
+            _f_deess = np.linspace(0.0, -0.85, 64, dtype=np.float32)
+            spec64[_f_unv] += (np.float32(-0.65) + _f_deess)[None, :]
+            frame_gain_np[_f_unv] -= np.float32(0.65)
+
+        _s_unv = _sibilant_mask & _unv_all
+        if np.any(_s_unv):
+            _s_deess = np.linspace(0.0, -0.55, 64, dtype=np.float32)
+            spec64[_s_unv] += (np.float32(-0.25) + _s_deess)[None, :]
+            frame_gain_np[_s_unv] -= np.float32(0.25)
+
         _u_mean = np.mean(spec64[_unv_all], axis=1)
-        _u_knee = np.float32(-3.60)
-        _u_head = np.float32(0.50)
+        _u_knee = np.float32(-4.25)
+        _u_head = np.float32(0.40)
         _u_over = _u_mean > _u_knee
         if np.any(_u_over):
             _u_lim = _u_knee + _u_head * np.tanh((_u_mean - _u_knee) / _u_head)
