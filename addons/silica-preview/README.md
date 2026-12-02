@@ -10,7 +10,7 @@ When placed in `addons/silica-preview/` next to `Silica-Creator.exe`, it automat
 
 ## Hybrid Backend Configuration (`config.json`)
 - **Local R2 Engine Mode:** Set `"r2_engine_path"` in `config.json` to your local R2 CLI renderer binary (e.g., `rynthv-synth.exe`) for authentic `.nofs` synthesis.
-- **Built-in Fallback Mode:** Leave `"r2_engine_path"` blank to use the zero-dependency lightweight previewer (pitch-shifts real project WAV vowel segments when a project folder is supplied, or renders clean formant-weighted preview audio).
+- **Built-in Fallback Mode:** Leave `"r2_engine_path"` blank to use the zero-dependency lightweight previewer (pitch-shifts real project WAV vowel segments when a project folder is supplied, or renders clean formant-weighted preview audio). Fallback articulation renders crisp stops (`p/t/k/ch/tr`), filtered fricatives (`f/th/s/sh/hh`), voiced obstruent bursts, and `br` breath noise; `+` continuation notes reuse the previous vowel without restarting an onset. Output is normalized to `-16.0 dBFS` RMS with a `0.70` peak ceiling (`-3.1 dBFS`).
 
 ## Direct CLI Usage
 

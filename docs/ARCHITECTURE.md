@@ -33,3 +33,9 @@ silica-development/
 - **Voice-Color Prefix Isolation:** Pitch groups with prefixes (e.g., `SG_C4`) retain their prefix after F0 auto-detection and only cross-backfill within the same voice-color prefix, preventing timbre flipping between Main and Voice Color layers.
 - **Automatic Silence Trimming:** Leading/trailing silence beyond `0.25s` is trimmed (retaining `0.18s` padding) with matching phoneme boundary shifts, cutting `.nofs` size and build time up to ~4x on long-padded takes.
 - **Loudness Targeting:** Default harmonic target is `-16.0 dBFS` for balanced studio output.
+
+## SVP Preview & QA
+
+- **Hybrid backend:** Uses the configured local R2 engine when available; otherwise the built-in Python fallback renders formant-weighted preview audio.
+- **Fallback articulation:** Explicit ARPABET phonemes drive crisp stops, filtered fricatives, voiced bursts, and `br` breaths; `+` continuation notes reuse the prior vowel without a new onset.
+- **Loudness and QA:** Preview output targets `-16.0 dBFS` RMS with a `0.70` peak ceiling (`-3.1 dBFS`); `analyze` reports RMS, peak, clipped samples, active speech, and frame-to-frame ZCR timbre jumps.

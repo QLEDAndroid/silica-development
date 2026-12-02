@@ -236,6 +236,155 @@ def lyric_to_vowel(lyric):
     return "a"
 
 
+_ARPABET_VOWEL = {
+    "aa": "a", "ae": "a", "ah": "a", "ao": "o", "aw": "o", "ay": "a",
+    "eh": "e", "er": "e", "ey": "e", "ih": "i", "iy": "i",
+    "ow": "o", "oy": "o", "uh": "u", "uw": "u",
+}
+_STOP_CONSONANTS = {"p", "t", "k", "ch", "tr"}
+_FRICATIVE_CONSONANTS = {"f", "th", "s", "sh", "hh"}
+_VOICED_OBSTRUENTS = {"b", "d", "g", "v", "z", "dh", "jh"}
+_BREATH_TOKENS = {"br"}
+
+
+def _clean_phoneme(tok):
+    t = str(tok).strip().lower()
+    while t[:1] in (".", "-"):
+        t = t[1:]
+    while t and t[-1].isdigit():
+        t = t[:-1]
+    return t
+
+
+def _is_vowel_token(t):
+    return t in _ARPABET_VOWEL or t in ("a", "i", "u", "e", "o")
+
+
+def _phoneme_to_vowel(t):
+    if t in _ARPABET_VOWEL:
+        return _ARPABET_VOWEL[t]
+    if t in ("a", "i", "u", "e", "o"):
+        return t
+    return lyric_to_vowel(t)
+
+
+def _split_note_tokens(n):
+    raw = str(n.get("phonemes") or "").strip()
+    tokens = [_clean_phoneme(t) for t in raw.split()] if raw else []
+    tokens = [t for t in tokens if t and t != "sil"]
+    if tokens:
+        return tokens
+    lyrics = str(n.get("lyric") or "").strip().lower()
+    if lyrics.strip(".-") == "br":
+        return ["br"]
+    vowel_idx = next((i for i, ch in enumerate(lyrics) if ch in "aiueo"), -1)
+    if vowel_idx >= 0:
+        onset = "".join(ch for ch in lyrics[:vowel_idx] if ch.isalpha())
+        return ([onset] if onset else []) + [lyrics[vowel_idx]]
+    return []
+
+
+def _lcg_noise(seed, n):
+    out = [0.0] * n
+    state = (int(seed) * 2654435761 + 1013904223) & 0xFFFFFFFF
+    for i in range(n):
+        state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+        out[i] = (state / 2147483648.0) - 1.0
+    return out
+
+
+def _shaped_noise(seed, n, sr, lo_hz, hi_hz, amp, attack=0.008, release=0.012, stop=False):
+    if n <= 0:
+        return []
+    raw = _lcg_noise(seed, n)
+    hp_a = math.exp(-2.0 * math.pi * lo_hz / sr)
+    lp_a = 1.0 - math.exp(-2.0 * math.pi * hi_hz / sr)
+    y = [0.0] * n
+    hp_prev = 0.0
+    hp_x_prev = 0.0
+    lp_prev = 0.0
+    for i, x in enumerate(raw):
+        hp = hp_a * (hp_prev + x - hp_x_prev)
+        hp_prev, hp_x_prev = hp, x
+        lp_prev += lp_a * (hp - lp_prev)
+        y[i] = lp_prev
+    if stop:
+        decay = math.exp(-1.0 / max(0.001, 0.004 * sr))
+        env = [amp * (decay ** i) for i in range(n)]
+    else:
+        atk = max(1, min(n, int(attack * sr)))
+        rel = max(1, min(n, int(release * sr)))
+        env = []
+        for i in range(n):
+            if i < atk:
+                e = i / float(atk)
+            elif i > n - rel:
+                e = max(0.0, (n - i) / float(rel))
+            else:
+                e = 1.0
+            env.append(amp * e * e)
+    return [v * e for v, e in zip(y, env)]
+
+
+def _add_segment(buf, i0, seg, total_samples):
+    for k, v in enumerate(seg):
+        idx = i0 + k
+        if 0 <= idx < total_samples:
+            buf[idx] += v
+
+
+def _render_consonant(buf, i0, dur_samples, sr, token, seed, total_samples, coda=False):
+    if dur_samples <= 1:
+        return
+    if token in _STOP_CONSONANTS:
+        closure = 0 if coda else max(1, int(dur_samples * 0.55))
+        burst_len = max(3, min(dur_samples - closure, int(0.012 * sr)))
+        if token == "p":
+            lo_hz, hi_hz = 500.0, 4200.0
+        elif token in ("t", "tr"):
+            lo_hz, hi_hz = 1800.0, 8000.0
+        else:
+            lo_hz, hi_hz = 1200.0, 6500.0
+        seg = _shaped_noise(seed, burst_len, sr, lo_hz, hi_hz, 0.32, stop=True)
+        _add_segment(buf, i0 + closure, seg, total_samples)
+    elif token in _FRICATIVE_CONSONANTS:
+        if token == "hh":
+            lo_hz, hi_hz, amp = 400.0, 3200.0, 0.10
+        elif token in ("f", "th"):
+            lo_hz, hi_hz, amp = 800.0, 5000.0, 0.13
+        else:
+            lo_hz, hi_hz, amp = 2200.0, 6800.0, 0.13
+        if coda:
+            amp *= 0.75
+        seg = _shaped_noise(seed, dur_samples, sr, lo_hz, hi_hz, amp, attack=0.010, release=0.015)
+        _add_segment(buf, i0, seg, total_samples)
+    elif token in _VOICED_OBSTRUENTS:
+        seg = _shaped_noise(seed, max(3, int(0.014 * sr)), sr, 250.0, 3000.0, 0.07, stop=True)
+        _add_segment(buf, i0, seg, total_samples)
+
+
+def _render_breath(buf, i0, dur_samples, sr, seed, total_samples):
+    seg = _shaped_noise(seed, dur_samples, sr, 350.0, 5200.0, 0.16, attack=0.045, release=0.070)
+    _add_segment(buf, i0, seg, total_samples)
+
+
+def _normalize_preview(buf, target_rms_dbfs=-16.0, peak_ceiling=0.70):
+    if not buf:
+        return
+    peak = max((abs(x) for x in buf), default=0.0)
+    if peak < 1e-6:
+        return
+    rms = math.sqrt(sum(x * x for x in buf) / len(buf))
+    gain = 1.0
+    if rms > 1e-9:
+        gain = min(6.0, (10.0 ** (target_rms_dbfs / 20.0)) / rms)
+    if peak * gain > peak_ceiling:
+        gain *= peak_ceiling / (peak * gain)
+    for i in range(len(buf)):
+        v = buf[i] * gain
+        buf[i] = max(-peak_ceiling, min(peak_ceiling, v))
+
+
 def render_builtin_preview(notes, out_wav, project_dir=None):
     if not notes:
         write_wav_mono_16(out_wav, [0.0] * SR, SR)
@@ -247,22 +396,71 @@ def render_builtin_preview(notes, out_wav, project_dir=None):
     buf = [0.0] * total_samples
 
     vowel_bank = load_project_vowel_bank(project_dir)
+    prev_vowel = None
 
-    for n in notes:
+    for ni, n in enumerate(notes):
         i0 = max(0, int((n["start_sec"] - t_offset) * SR))
         nlen = max(int(0.02 * SR), int(n["dur_sec"] * SR))
         f0 = midi_to_hz(n["pitch"])
-        v = lyric_to_vowel(n["lyric"])
-        fade = min(int(0.015 * SR), nlen // 4)
+        tokens = _split_note_tokens(n)
+        if str(n.get("lyric") or "").strip() == "+" and prev_vowel:
+            tokens = [prev_vowel]
+        vowel_idx = next((i for i, t in enumerate(tokens) if _is_vowel_token(t)), None)
+        seed = (ni + 1) * 7919 + n["pitch"] * 13
 
+        if vowel_idx is None and any(t in _BREATH_TOKENS for t in tokens):
+            _render_breath(buf, i0, nlen, SR, seed, total_samples)
+            continue
+
+        v = _phoneme_to_vowel(tokens[vowel_idx]) if vowel_idx is not None else lyric_to_vowel(n["lyric"])
+        prev_vowel = v
+
+        onset_tok = ""
+        if vowel_idx is not None:
+            for t in reversed(tokens[:vowel_idx]):
+                if t in _STOP_CONSONANTS or t in _FRICATIVE_CONSONANTS or t in _VOICED_OBSTRUENTS or t in _BREATH_TOKENS:
+                    onset_tok = t
+                    break
+        coda_tok = ""
+        if vowel_idx is not None:
+            for t in tokens[vowel_idx + 1:]:
+                if t in _STOP_CONSONANTS or t in _FRICATIVE_CONSONANTS or t in _VOICED_OBSTRUENTS:
+                    coda_tok = t
+                    break
+
+        onset_len = 0
+        if onset_tok in _STOP_CONSONANTS:
+            onset_len = min(int(0.045 * SR), max(6, int(0.22 * nlen)))
+        elif onset_tok in _FRICATIVE_CONSONANTS:
+            onset_len = min(int(0.075 * SR), max(6, int(0.30 * nlen)))
+        elif onset_tok in _BREATH_TOKENS:
+            onset_len = min(int(0.090 * SR), max(6, int(0.30 * nlen)))
+        coda_len = 0
+        if coda_tok in _STOP_CONSONANTS:
+            coda_len = min(int(0.012 * SR), max(3, int(0.08 * nlen)))
+        elif coda_tok in _FRICATIVE_CONSONANTS:
+            coda_len = min(int(0.060 * SR), max(3, int(0.22 * nlen)))
+        if onset_len + coda_len > nlen - 4:
+            scale = (nlen - 4) / float(onset_len + coda_len)
+            onset_len = int(onset_len * scale)
+            coda_len = int(coda_len * scale)
+        vowel_len = max(4, nlen - onset_len - coda_len)
+
+        if onset_tok in _BREATH_TOKENS:
+            _render_breath(buf, i0, onset_len, SR, seed, total_samples)
+        elif onset_tok:
+            _render_consonant(buf, i0, onset_len, SR, onset_tok, seed, total_samples)
+
+        fade = min(int(0.015 * SR), vowel_len // 4)
+        v_start = i0 + onset_len
         if v in vowel_bank:
             seg, seg_sr = vowel_bank[v]
             # Pitch-shift real vowel segment relative to nominal C4 (261.63 Hz)
             ratio = (f0 / 261.63) * (seg_sr / float(SR))
             seg_len = len(seg)
             pos = 0.0
-            for k in range(nlen):
-                idx = i0 + k
+            for k in range(vowel_len):
+                idx = v_start + k
                 if idx >= total_samples:
                     break
                 p_int = int(pos) % seg_len
@@ -272,8 +470,8 @@ def render_builtin_preview(notes, out_wav, project_dir=None):
                 env = 1.0
                 if k < fade:
                     env = k / max(1, fade)
-                elif k > nlen - fade:
-                    env = (nlen - k) / max(1, fade)
+                elif k > vowel_len - fade:
+                    env = (vowel_len - k) / max(1, fade)
                 buf[idx] += val * env * 0.55
                 pos += ratio
         else:
@@ -286,8 +484,8 @@ def render_builtin_preview(notes, out_wav, project_dir=None):
                 "o": (570.0, 840.0),
             }.get(v, (730.0, 1090.0))
             f1, f2 = formants
-            for k in range(nlen):
-                idx = i0 + k
+            for k in range(vowel_len):
+                idx = v_start + k
                 if idx >= total_samples:
                     break
                 t = k / float(SR)
@@ -301,10 +499,14 @@ def render_builtin_preview(notes, out_wav, project_dir=None):
                 env = 1.0
                 if k < fade:
                     env = k / max(1, fade)
-                elif k > nlen - fade:
-                    env = (nlen - k) / max(1, fade)
+                elif k > vowel_len - fade:
+                    env = (vowel_len - k) / max(1, fade)
                 buf[idx] += val * env * 0.22
 
+        if coda_tok:
+            _render_consonant(buf, v_start + vowel_len, coda_len, SR, coda_tok, seed + 31, total_samples, coda=True)
+
+    _normalize_preview(buf)
     write_wav_mono_16(out_wav, buf, SR)
     return "builtin-project-wavs" if vowel_bank else "builtin-formant-preview"
 

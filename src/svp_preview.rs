@@ -1066,12 +1066,19 @@ fn render_real_nofs_track(
         }
     }
 
-    // Studio loudness normalization (-3.0 dBFS peak ceiling)
+    // Studio loudness normalization: target -16 dBFS RMS, cap peaks at 0.70 (-3.1 dBFS)
     let peak = pcm.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
     if peak > 1e-4 {
-        let norm = (0.72 / peak).min(6.0);
+        let sum_sq: f64 = pcm.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let rms = (sum_sq / pcm.len().max(1) as f64).sqrt() as f32;
+        let target_rms = 10.0_f32.powf(-16.0 / 20.0);
+        let mut gain = if rms > 1e-6 { (target_rms / rms).min(6.0) } else { 1.0 };
+        let peak_after = peak * gain;
+        if peak_after > 0.70 {
+            gain *= 0.70 / peak_after;
+        }
         for v in &mut pcm {
-            *v = (*v * norm).clamp(-0.98, 0.98);
+            *v = (*v * gain).clamp(-0.70, 0.70);
         }
     }
 
