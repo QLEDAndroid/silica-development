@@ -8,6 +8,7 @@ mod nofs;
 mod project;
 mod sfpk;
 mod swiftf0;
+mod svp_preview;
 mod ui;
 
 use eframe::egui;

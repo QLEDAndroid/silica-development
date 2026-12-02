@@ -1,28 +1,15 @@
 {
   "id": "silica-preview",
-  "name": "Silica .SVP Preview & Renderer",
-  "version": "1.0.0",
-  "description": "Lightweight SynthV-style .svp piano-roll previewer and hybrid headless renderer (local R2 engine or built-in concatenative fallback) with audio QA metrics.",
+  "name": "Silica .SVP Preview Studio",
+  "version": "1.1.0",
+  "description": "Unlocks the native Rust SynthV-style .SVP Preview Studio tab inside Silica Creator (hybrid local R2 engine + built-in Rust preview) and Studio themes.",
   "runner": "python",
   "entry": "silica_preview.py",
-  "modes": [],
-  "ui_buttons": [
-    {
-      "id": "open_svp_preview",
-      "label": "Preview .SVP",
-      "placement": "both",
-      "tooltip": "Open lightweight SynthV-style .svp piano-roll previewer with the current voicebank",
-      "color_hex": "#3B82F6",
-      "args": [
-        "ui",
-        "--voice",
-        "{last_nofs}",
-        "--project",
-        "{project_dir}"
-      ],
-      "detached": true
-    }
+  "capabilities": [
+    "svp_preview"
   ],
+  "modes": [],
+  "ui_buttons": [],
   "themes": [
     {
       "id": "synthv-midnight",
@@ -31,11 +18,11 @@
       "panel_bg": "#181B22",
       "window_bg": "#1F242E",
       "extreme_bg": "#111419",
-      "accent": "#3B82F6",
+      "accent": "#8AC640",
       "text": "#E5E9F0",
       "widget_bg": "#272D3A",
       "widget_hover": "#343C4E",
-      "widget_active": "#3B82F6"
+      "widget_active": "#8AC640"
     },
     {
       "id": "studio-emerald",

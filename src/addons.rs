@@ -94,6 +94,8 @@ pub struct AddonManifest {
     pub themes: Vec<AddonTheme>,
     #[serde(default)]
     pub hooks: Vec<AddonHook>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

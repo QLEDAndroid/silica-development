@@ -1,5 +1,6 @@
 use crate::addons::{discover_addons, parse_hex_rgb, run_addon_action, run_addon_async, AddonActionContext, AddonEvent, AddonTheme, DiscoveredAddon};
 use crate::audio::AudioPlayer;
+use crate::svp_preview::SvpPreviewState;
 use crate::importer::{run_nofs_import_async, run_s5l_import_async, ImportEvent};
 use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio, PitchEstimatorMode};
 use crate::project::{
@@ -89,6 +90,8 @@ pub struct SilicaStudioApp {
     audio_devices: Vec<String>,
     last_built_nofs: Option<PathBuf>,
     active_theme_id: String,
+    active_workspace: u8,
+    svp_preview: SvpPreviewState,
 }
 
 impl SilicaStudioApp {
@@ -159,6 +162,8 @@ impl SilicaStudioApp {
             audio_devices: AudioPlayer::list_output_devices(),
             last_built_nofs: None,
             active_theme_id: "default".to_string(),
+            active_workspace: 0,
+            svp_preview: SvpPreviewState::default(),
         }
     }
 
@@ -248,6 +253,13 @@ impl SilicaStudioApp {
             Some(Err(e)) => self.log(format!("Save failed: {e}")),
             None => {}
         }
+    }
+
+    fn svp_preview_addon_dir(&self) -> Option<PathBuf> {
+        self.addons
+            .iter()
+            .find(|a| a.manifest.capabilities.iter().any(|c| c == "svp_preview"))
+            .map(|a| a.dir.clone())
     }
 
     fn invoke_addon_ui_button(&mut self, addon_idx: usize, btn: &crate::addons::AddonUiButton) {
@@ -1072,8 +1084,27 @@ impl eframe::App for SilicaStudioApp {
                             }
                         }
                     });
+                    if let Some(pdir) = self.svp_preview_addon_dir() {
+                        self.svp_preview.addon_dir = Some(pdir);
+                        ui.separator();
+                        if ui.selectable_label(self.active_workspace == 0, RichText::new("Voicebank Editor").strong()).clicked() {
+                            self.active_workspace = 0;
+                        }
+                        if ui.selectable_label(self.active_workspace == 1, RichText::new("SVP Preview Studio").strong().color(Color32::from_rgb(138, 198, 64))).clicked() {
+                            self.active_workspace = 1;
+                        }
+                    } else {
+                        self.active_workspace = 0;
+                    }
                 });
             });
+
+        if self.active_workspace == 1 {
+            let proj_ref = self.project.as_ref();
+            let last_nofs_ref = self.last_built_nofs.as_deref();
+            self.svp_preview.show_ui(ctx, proj_ref, last_nofs_ref, &mut self.audio_player);
+            return;
+        }
 
         if self.project.is_some() {
         egui::TopBottomPanel::top("top_toolbar")
