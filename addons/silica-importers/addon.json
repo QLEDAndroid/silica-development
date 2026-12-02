@@ -1,18 +1,18 @@
 {
   "id": "silica-importers",
-  "name": "Silica External Importers",
-  "version": "1.0.0",
-  "description": "Direct voicebank importers for UTAU (oto.ini) and VOCALOID (.ddi + .ddb) across all 6 supported languages (JP, EN, ZH, YUE, ES, KO).",
+  "name": "Voicebank Importers",
+  "version": "1.1.0",
+  "description": "Import VOCALOID (.ddi) and UTAU (oto.ini) voicebanks across all 6 languages.",
   "runner": "python",
   "entry": "silica_exp_importers.py",
   "modes": [
     {
       "id": "vocaloid_ddi",
-      "label": "VOCALOID Native (.ddi + .ddb)",
+      "label": "VOCALOID (.ddi)",
       "subcommand": "vocaloid",
       "input_flag": "--ddi",
       "input_kind": "file",
-      "file_filter_name": "VOCALOID Database Index (.ddi)",
+      "file_filter_name": "VOCALOID Voicebank (.ddi)",
       "file_filter_exts": [
         "ddi"
       ],
@@ -20,7 +20,7 @@
     },
     {
       "id": "utau_oto",
-      "label": "UTAU Voicebank Folder (oto.ini)",
+      "label": "UTAU (oto.ini)",
       "subcommand": "utau",
       "input_flag": "--input-dir",
       "input_kind": "dir",
@@ -32,16 +32,16 @@
   "ui_buttons": [
     {
       "id": "import_vocaloid_native",
-      "label": "Import VOCALOID (.ddi)...",
+      "label": "Import VOCALOID...",
       "placement": "file_import",
-      "tooltip": "Convert a VOCALOID .ddi/.ddb voicebank directly into SynthV R2 Standard",
+      "tooltip": "Import a VOCALOID voicebank (.ddi)",
       "open_mode_id": "vocaloid_ddi"
     },
     {
       "id": "import_utau_native",
-      "label": "Import UTAU (oto.ini)...",
+      "label": "Import UTAU...",
       "placement": "file_import",
-      "tooltip": "Convert an UTAU voicebank folder (oto.ini) directly into SynthV R2 Standard",
+      "tooltip": "Import an UTAU voicebank folder",
       "open_mode_id": "utau_oto"
     }
   ],

@@ -554,7 +554,7 @@ impl SilicaStudioApp {
             return;
         }
         let mut open = self.show_addons_window;
-        egui::Window::new("External Addons")
+        egui::Window::new("Addons")
             .open(&mut open)
             .resizable(true)
             .default_width(540.0)
@@ -680,7 +680,7 @@ impl SilicaStudioApp {
                         );
                         if let Some(p) = rfd::FileDialog::new()
                             .set_file_name(&def_name)
-                            .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                            .add_filter("Voicebank (.nofs)", &["nofs"])
                             .save_file()
                         {
                             self.addon_output_path = p.display().to_string();
@@ -703,8 +703,8 @@ impl SilicaStudioApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.addon_export_sfpk, "Also export package (.sfpk)");
-                    ui.checkbox(&mut self.addon_store_llsm, "High-detail acoustic mode (recommended for Mandarin)");
+                    ui.checkbox(&mut self.addon_export_sfpk, "Export .sfpk");
+                    ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode");
                 });
 
                 ui.add_space(6.0);
@@ -913,7 +913,7 @@ impl eframe::App for SilicaStudioApp {
                             let def_name = format!("{}.nofs", self.voice_name.trim().replace(' ', "_"));
                             if let Some(out) = rfd::FileDialog::new()
                                 .set_file_name(&def_name)
-                                .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                                .add_filter("Voicebank (.nofs)", &["nofs"])
                                 .save_file()
                             {
                                 self.start_r2_build(out);
@@ -983,9 +983,9 @@ impl eframe::App for SilicaStudioApp {
                     });
                     ui.menu_button("Settings", |ui| {
                         ui.menu_button("Pitch Estimator", |ui| {
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic Refined (High Accuracy)");
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "Native YIN (Fast)");
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 Neural (Built-in ONNX)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic (High Accuracy)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "YIN (Fast)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 (Neural)");
                         });
                         ui.menu_button("Analysis Threads", |ui| {
                             ui.selectable_value(&mut self.analysis_threads, 0, "Auto (All Cores)");
@@ -1041,7 +1041,7 @@ impl eframe::App for SilicaStudioApp {
                         });
                     });
                     ui.menu_button("Addons", |ui| {
-                        if ui.button("Open External Addons...").clicked() {
+                        if ui.button("Manage Addons...").clicked() {
                             self.show_addons_window = true;
                             ui.close_menu();
                         }
@@ -1157,7 +1157,7 @@ impl eframe::App for SilicaStudioApp {
                         );
                         if let Some(out) = rfd::FileDialog::new()
                             .set_file_name(&def_name)
-                            .add_filter("SynthV R2 STD (.nofs)", &["nofs"])
+                            .add_filter("Voicebank (.nofs)", &["nofs"])
                             .save_file()
                         {
                             self.start_r2_build(out);
@@ -1481,7 +1481,7 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
-                ui.checkbox(&mut self.store_llsm, "High-detail acoustic mode (recommended for Mandarin)");
+                ui.checkbox(&mut self.store_llsm, "High-Detail Mode");
                 if let Some(proj) = &self.project {
                     if proj.groups_order.len() > 1 {
                         ui.add_space(4.0);
@@ -1614,7 +1614,7 @@ impl eframe::App for SilicaStudioApp {
 
                                 ui.label(RichText::new("Output Format:").size(13.0_f32));
                                 ui.label(
-                                    RichText::new("Standard Voicebank (.nofs / .sfpk)")
+                                    RichText::new("Voicebank Project")
                                         .size(12.5_f32)
                                         .color(Color32::from_rgb(0x90, 0xEE, 0x91)),
                                 );
@@ -1709,7 +1709,7 @@ impl eframe::App for SilicaStudioApp {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new(format!("External Addons ({})...", self.addons.len()))).clicked() {
+                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new(format!("Addons ({})...", self.addons.len()))).clicked() {
                             self.show_addons_window = true;
                         }
                     });

@@ -232,8 +232,8 @@ XSAMPA_TO_R2_EN: Dict[str, str] = {
     "r": "r", "r\\": "r", "w": "w", "j": "y",
     # Silence / breath
     "Sil": "sil", "sil": "sil", "#": "sil", "-": "sil", "pau": "sil", "sp": "sil", "R": "sil",
-    "Asp": "sil", "Br": "sil", "Br1": "sil", "Br2": "sil", "Br3": "sil", "Br4": "sil", "Br5": "sil",
-    "br": "sil", "br1": "sil", "br2": "sil", "br3": "sil", "br4": "sil", "br5": "sil",
+    "Asp": "br", "Br": "br", "Br1": "br", "Br2": "br", "Br3": "br", "Br4": "br", "Br5": "br",
+    "br": "br", "br1": "br", "br2": "br", "br3": "br", "br4": "br", "br5": "br",
 }
 
 R2_EN_VOWELS = {"aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw"}
@@ -259,7 +259,7 @@ def xsampa_to_r2_en(ph: str) -> Optional[str]:
     if clean in XSAMPA_TO_R2_EN:
         return XSAMPA_TO_R2_EN[clean]
     if clean.lower().startswith("br") and clean[2:].isdigit():
-        return "sil"
+        return "br"
     return None
 
 _EN_RC_DIPH_SPLIT: Dict[str, List[str]] = {
@@ -1900,11 +1900,14 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
 
     # Choose smooth crossfade duration (longer on vowels, tighter on consonants so stops stay crisp)
     if is_vowel:
-        max_xf = 0.032
-        frac = 0.65
+        max_xf = 0.030
+        frac = 0.60
+    elif shared_ph in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
+        max_xf = 0.006
+        frac = 0.30
     else:
-        max_xf = 0.018
-        frac = 0.70
+        max_xf = 0.012
+        frac = 0.45
 
     xf_sec = min(max_xf, frac * dur_a_last, frac * dur_b_first)
     xf_n = int(round(max(0.006, xf_sec) * sr))
@@ -2036,7 +2039,7 @@ def _build_exact_vcv_chains_for_group(
     group_name: str,
     stage_dir: Path,
     target_dbfs: float = -26.5,
-    max_chain_units: int = 9,
+    max_chain_units: int = 5,
     vowels_set: Optional[set] = None,
 ) -> List[srb.AnnotatedSample]:
     _vset = vowels_set if vowels_set is not None else R2_JA_VOWELS

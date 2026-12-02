@@ -660,7 +660,7 @@ def analyze_wav_to_features(
     #    mic, and pitch register from G2 bass to C6 soprano!
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
     # Exact libllsm2/coder.c line 215 output RMS in dBFS (-17.5 dBFS matches Kasane Teto studio sweet spot!)
-    target_hrms_db = -18.5 + (float(target_rms_dbfs) - (-22.0))
+    target_hrms_db = -13.5 + (float(target_rms_dbfs) - (-22.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -740,8 +740,8 @@ def analyze_wav_to_features(
 
     # Timbre-preserving per-frame soft harmonic-RMS limiter (prevents transient spikes without coloring vowels)
     _target_hrms_np = np.float32(target_hrms_db / 8.6858896)
-    _fmt_knee = np.float32(_target_hrms_np + 0.30)
-    _fmt_head = np.float32(0.25)
+    _fmt_knee = np.float32(_target_hrms_np + 0.20)
+    _fmt_head = np.float32(0.18)
     over_fmt = v_mask & (hrms_np_all > _fmt_knee)
     if np.any(over_fmt):
         limited_fmt = _fmt_knee + _fmt_head * np.tanh((hrms_np_all - _fmt_knee) / _fmt_head)

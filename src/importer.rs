@@ -572,3 +572,235 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
         }
     });
 }
+
+
+// ============================================================================
+// Native Studio Voicebank Loader (decodes real .nofs phoneme frames for Silica Studio)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct StudioNofsFrame {
+    pub voiced: bool,
+    pub spec64: [f32; 64],
+    pub bap5: [f32; 5],
+}
+
+#[derive(Clone, Debug)]
+pub struct StudioNofsGroup {
+    pub name: String,
+    pub median_midi: f32,
+    pub phones: HashMap<String, Vec<StudioNofsFrame>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StudioNofsVoice {
+    pub path: PathBuf,
+    pub name: String,
+    pub language: String,
+    pub groups: Vec<StudioNofsGroup>,
+}
+
+fn pitch_label_to_midi(label: &str) -> f32 {
+    // Strip optional voice-color prefix like "SG_C4" -> "C4"
+    let s = label.rsplit('_').next().unwrap_or(label).trim();
+    if s.len() < 2 {
+        return 60.0;
+    }
+    let bytes = s.as_bytes();
+    let base = match bytes[0].to_ascii_uppercase() {
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        b'A' => 9,
+        b'B' => 11,
+        _ => return 60.0,
+    };
+    let mut idx = 1usize;
+    let mut semi = base;
+    if idx < bytes.len() {
+        match bytes[idx] {
+            b'#' | b's' | b'S' => {
+                semi += 1;
+                idx += 1;
+            }
+            b'b' => {
+                semi -= 1;
+                idx += 1;
+            }
+            _ => {}
+        }
+    }
+    let oct: i32 = s[idx..].parse().unwrap_or(4);
+    ((oct + 1) * 12 + semi) as f32
+}
+
+pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, String> {
+    let raw = std::fs::read(nofs_path).map_err(|e| format!("Failed to read .nofs: {e}"))?;
+    let entries = parse_nofs_entries(&raw)?;
+
+    let cfg_blob = entries
+        .get(b"config".as_slice())
+        .map(|e| lcg_xor_bytes(&e.data))
+        .unwrap_or_default();
+    let cfg_map = decode_feff_strings(&cfg_blob);
+
+    let voice_name = cfg_map
+        .get("name")
+        .and_then(|v| v.first())
+        .cloned()
+        .unwrap_or_else(|| {
+            nofs_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Voicebank".into())
+        });
+    let language = cfg_map
+        .get("language")
+        .and_then(|v| v.first())
+        .cloned()
+        .unwrap_or_else(|| "japanese".into());
+
+    let mut group_names: Vec<String> = Vec::new();
+    for k in entries.keys() {
+        if let Some(pos) = k.iter().position(|&b| b == 0x01) {
+            if k.ends_with(b"entries") {
+                if let Ok(g) = std::str::from_utf8(&k[..pos]) {
+                    if !g.is_empty() && !group_names.contains(&g.to_string()) {
+                        group_names.push(g.to_string());
+                    }
+                }
+            }
+        }
+    }
+    group_names.sort();
+    if group_names.is_empty() {
+        return Err("No voice groups found in .nofs archive.".into());
+    }
+
+    let mut groups_out = Vec::new();
+    for gname in group_names {
+        let mut phones: HashMap<String, Vec<StudioNofsFrame>> = HashMap::new();
+        let mut f0_sum = 0.0_f64;
+        let mut f0_cnt = 0usize;
+
+        let g_entries_key = [gname.as_bytes(), &[0x01], b"entries"].concat();
+        let unit_names: Vec<String> = if let Some(ge) = entries.get(&g_entries_key) {
+            let dec = lcg_xor_bytes(&ge.data);
+            decode_feff_strings(&dec)
+                .into_values()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Scan units and collect representative phoneme frames (capped at 140 frames/phone for fast loading)
+        for uname in &unit_names {
+            let lcod_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"lcod"].concat();
+            let txt_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"txt"].concat();
+            let txtp_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"txtp"].concat();
+
+            let Some(lcod_ent) = entries.get(&lcod_key) else {
+                continue;
+            };
+            let segs = if let Some(te) = entries.get(&txt_key).or_else(|| entries.get(&txtp_key)) {
+                decode_txt_segments(&te.data)
+            } else {
+                continue;
+            };
+            if segs.len() < 2 {
+                continue;
+            }
+
+            let offsets = &lcod_ent.table_item_offsets;
+            let hop_sec = HOP_SAMPLES as f64 / SAMPLE_RATE as f64;
+
+            for si in 0..segs.len() - 1 {
+                let ph = segs[si].1.trim();
+                if ph.is_empty() || ph == "sil" || ph == "pau" {
+                    continue;
+                }
+                let entry_vec = phones.entry(ph.to_string()).or_default();
+                if entry_vec.len() >= 140 {
+                    continue;
+                }
+                let f0_idx = ((segs[si].0 / hop_sec).round() as usize).min(offsets.len());
+                let f1_idx = ((segs[si + 1].0 / hop_sec).round() as usize).min(offsets.len());
+                if f1_idx <= f0_idx {
+                    continue;
+                }
+                // Take middle slice of segment for cleanest steady-state timbre (or full short consonant)
+                let seg_len = f1_idx - f0_idx;
+                let (take_a, take_b) = if seg_len > 28 {
+                    let mid = (f0_idx + f1_idx) / 2;
+                    (mid.saturating_sub(14), (mid + 14).min(f1_idx))
+                } else {
+                    (f0_idx, f1_idx)
+                };
+
+                for fi in take_a..take_b {
+                    if entry_vec.len() >= 140 {
+                        break;
+                    }
+                    let p = offsets[fi] as usize;
+                    if p + 10 > raw.len() {
+                        continue;
+                    }
+                    let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+                    if blk < 30 || p + blk > raw.len() {
+                        continue;
+                    }
+                    let row = &raw[p + 6..p + blk - 4];
+                    if row.len() < 20 {
+                        continue;
+                    }
+                    let voiced = row[0] > 0;
+                    let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap());
+                    if voiced && (65.0..1200.0).contains(&f0) {
+                        f0_sum += f0 as f64;
+                        f0_cnt += 1;
+                    }
+                    let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
+                    let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
+                    if let Some(sp64) = decode_predictor8_64(row, cmin, cmax) {
+                        let bap5 = decode_bap5_tail(row);
+                        entry_vec.push(StudioNofsFrame {
+                            voiced,
+                            spec64: sp64,
+                            bap5,
+                        });
+                    }
+                }
+            }
+        }
+
+        let median_midi = if f0_cnt > 20 {
+            let avg_hz = (f0_sum / f0_cnt as f64).max(65.0);
+            (69.0 + 12.0 * (avg_hz / 440.0).log2()) as f32
+        } else {
+            pitch_label_to_midi(&gname)
+        };
+
+        if !phones.is_empty() {
+            groups_out.push(StudioNofsGroup {
+                name: gname,
+                median_midi,
+                phones,
+            });
+        }
+    }
+
+    if groups_out.is_empty() {
+        return Err("Decoded 0 phoneme frames from .nofs archive.".into());
+    }
+
+    Ok(StudioNofsVoice {
+        path: nofs_path.to_path_buf(),
+        name: voice_name,
+        language,
+        groups: groups_out,
+    })
+}
