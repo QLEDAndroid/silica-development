@@ -1090,7 +1090,7 @@ impl eframe::App for SilicaStudioApp {
                         if ui.selectable_label(self.active_workspace == 0, RichText::new("Voicebank Editor").strong()).clicked() {
                             self.active_workspace = 0;
                         }
-                        if ui.selectable_label(self.active_workspace == 1, RichText::new("SVP Preview Studio").strong().color(Color32::from_rgb(138, 198, 64))).clicked() {
+                        if ui.selectable_label(self.active_workspace == 1, RichText::new("Silica Studio").strong().color(Color32::from_rgb(138, 198, 64))).clicked() {
                             self.active_workspace = 1;
                         }
                     } else {
