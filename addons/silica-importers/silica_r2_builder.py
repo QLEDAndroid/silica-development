@@ -420,7 +420,7 @@ def analyze_wav_to_features(
     phonemes: Sequence[str],
     boundaries: Sequence[float],
     voiced_map: Dict[str, bool],
-    target_rms_dbfs: float = -22.0,
+    target_rms_dbfs: float = -16.0,
     return_spec_psd: bool = False,
     expected_f0_hz: Optional[float] = None,
 ):
@@ -660,7 +660,7 @@ def analyze_wav_to_features(
     #    mic, and pitch register from G2 bass to C6 soprano!
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
     # Exact libllsm2/coder.c line 215 output RMS in dBFS (-17.5 dBFS matches Kasane Teto studio sweet spot!)
-    target_hrms_db = -13.5 + (float(target_rms_dbfs) - (-22.0))
+    target_hrms_db = -13.5 + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -1469,7 +1469,7 @@ def build_r2_std_from_project(
     voice_version: str = "100",
     donor_nofs_path: Optional[Union[str, Path]] = None,
     pitch_mode: str = "auto",
-    target_rms_dbfs: float = -22.0,
+    target_rms_dbfs: float = -16.0,
     max_samples: Optional[int] = None,
     voice_colors: Optional[Sequence[str]] = None,
     store_llsm: bool = False,
@@ -1809,8 +1809,12 @@ def build_r2_std_from_project(
     cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES for d in ds]
     # Use responsive 40th-percentile consonant duration (clamped 40-58 ms) so fast 29-59 ms
     # chopped notes (VOCALOID-style SVPs) articulate crisply without over-stretching consonants.
-    base_dur = float(np.percentile(cons_durs, 30)) if cons_durs else 0.038
-    base_dur = max(0.032, min(0.044, base_dur))
+    if phoneset.lower() == "arpabet":
+        base_dur = float(np.percentile(cons_durs, 45)) if cons_durs else 0.050
+        base_dur = max(0.044, min(0.062, base_dur))
+    else:
+        base_dur = float(np.percentile(cons_durs, 40)) if cons_durs else 0.044
+        base_dur = max(0.038, min(0.056, base_dur))
     _log(f"Fitted scratch UDE base consonant duration={base_dur*1000:.1f} ms across {len(ph_durs)} phonemes.")
 
     def _build_scratch_ude(member_idx: int) -> bytes:
@@ -1835,10 +1839,12 @@ def build_r2_std_from_project(
             if pnm in ph_durs:
                 med_d = float(np.median(ph_durs[pnm]))
                 if pnm in ("k", "t", "p", "ky", "ty", "py", "g", "d", "b", "gy", "dy", "by"):
-                    med_d = min(med_d, 0.062)
-                elif pnm in ("ts", "ch"):
-                    med_d = min(med_d, 0.078)
-                delta = max(-0.035, min(0.042, med_d - base_dur))
+                    med_d = max(0.046, min(med_d, 0.068))
+                elif pnm in ("ts", "ch", "jh", "tr", "dr"):
+                    med_d = max(0.058, min(med_d, 0.084))
+                elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh"):
+                    med_d = max(0.052, min(med_d, 0.090))
+                delta = max(-0.035, min(0.048, med_d - base_dur))
                 emb32[pi * 32] = delta
         w2[0] = 1.0
         w3[0] = 1.0
@@ -1973,7 +1979,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bld.add_argument("--version", default="100", help="Voicebank version (default: 100)")
     p_bld.add_argument("--donor", default=None, help="Optional official R2 STD donor .nofs path")
     p_bld.add_argument("--pitch", default="auto", help="Pitch group naming: 'auto' (detect from WAV F0), 'keep' (folder name), or explicit note (e.g. D4, A4)")
-    p_bld.add_argument("--target-dbfs", type=float, default=-22.0, help="Target Parseval RMS loudness in dBFS (default: -22.0)")
+    p_bld.add_argument("--target-dbfs", type=float, default=-16.0, help="Target Parseval RMS loudness in dBFS (default: -16.0)")
     p_bld.add_argument("--max-samples", type=int, default=None, help="Optional cap on WAV files per group (for quick PoC tests)")
     p_bld.add_argument("--voice-colors", default=None, help="Comma-separated voice color group names or prefixes (e.g. 'SG_C4,W_D4' or 'SG,W,C'); non-N_ prefixed groups are auto-detected")
     p_bld.add_argument("--store-llsm", action="store_true", help="Build full LLSM voicebank (use_enc_only=0, storing <group>/\\xa2/<unit>.llsm + dir_enc_fwd/bwd)")

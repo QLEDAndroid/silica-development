@@ -2555,10 +2555,22 @@ def load_vocaloid_ddb_project(
             for ch in node.children:
                 _walk_art(ch, prefix)
 
+    def _is_any_sta_vowel(ph_lbl: str) -> bool:
+        if xsampa_to_r2_ja(ph_lbl) in R2_JA_VOWELS:
+            return True
+        if xsampa_to_r2_en(ph_lbl) in R2_EN_VOWELS:
+            return True
+        try:
+            if xsampa_to_r2_zh(ph_lbl) in R2_ZH_VOWELS:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _walk_sta(node: _DDINode) -> None:
         if node.tag == b"STAu":
             ph = node.label
-            if xsampa_to_r2_ja(ph) in R2_JA_VOWELS:
+            if _is_any_sta_vowel(ph):
                 for part in node.children:
                     if part.tag == b"STAp":
                         info = _extract_part_info(part, ddi_version)
