@@ -85,6 +85,8 @@ pub struct SilicaStudioApp {
     show_coverage_window: bool,
     coverage_report: Option<CoverageReport>,
     build_selected_groups: std::collections::BTreeSet<String>,
+    custom_phone_table_info: String,
+    audio_devices: Vec<String>,
 }
 
 impl SilicaStudioApp {
@@ -151,6 +153,8 @@ impl SilicaStudioApp {
             show_coverage_window: false,
             coverage_report: None,
             build_selected_groups: std::collections::BTreeSet::new(),
+            custom_phone_table_info: "Built-in default".to_string(),
+            audio_devices: AudioPlayer::list_output_devices(),
         }
     }
 

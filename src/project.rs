@@ -170,7 +170,7 @@ pub fn evaluate_sample_health(phonemes: &[String], boundaries: &[f64]) -> Health
             } else {
                 cons_durs.push(dt);
                 let nxt = phonemes.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
-                if ph == "n" && !is_pure_vowel(nxt) {
+                if ph == "n" && !is_pure_vowel(nxt) && phonemes.iter().all(|p| jp_romaji_ude_41().contains(&p.as_str())) {
                     return HealthStatus::Warning("Typo: 'n' before non-vowel (should be 'N')".to_string());
                 }
                 if is_pure_vowel(nxt) && dt > 0.300 {
@@ -426,7 +426,7 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                     continue;
                 }
                 for i in 0..phs.len() {
-                    if phs[i] == "n" {
+                    if project.language.eq_ignore_ascii_case("japanese") && phs[i] == "n" {
                         let nxt = phs.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
                         if !is_pure_vowel(nxt) {
                             phs[i] = "N".to_string();
