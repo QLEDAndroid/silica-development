@@ -533,7 +533,7 @@ XSAMPA_TO_R2_ZH: Dict[str, List[str]] = {
     "iE_n": ["iE", ":n"], "iAN": ["iA", "N"], "iUN": ["iU", "N"],
     "uaI": ["ua", ":\\i"], "ua_n": ["ua", ":n"], "uAN": ["uA", "N"],
     "uei": ["ue", ":\\i"], "u@_n": ["u@", ":n"], "u@N": ["u@", "N"],
-    "y{_n": ["y{", ":n"], "y_n": ["yE", ":n"],
+    "y{_n": ["y{", ":n"], "y_n": ["y", ":n"],
     # Consonants (initials)
     "p": ["p"], "p_h": ["ph"], "ph": ["ph"],
     "t": ["t"], "t_h": ["th"], "th": ["th"],
@@ -569,9 +569,69 @@ def xsampa_to_r2_zh(ph: str) -> Optional[List[str]]:
     if clean in XSAMPA_TO_R2_ZH:
         return list(XSAMPA_TO_R2_ZH[clean])
     if clean.lower().startswith("br") and clean[2:].isdigit():
-        return ["sil"]
+        return ["br"]
     return None
 
+
+
+
+
+def _append_zh_missing_glide_aliases(clips: List[_RawDDBClip]) -> int:
+    """
+    VOCALOID4 Chinese banks (e.g. Hatsune Miku V4 Chinese) do not store separate
+    `w` or `j` initial consonant diphones (`wo` is `Sil->uo`, `yi` is `Sil->i`),
+    whereas SynthV Mandarin G2P explicitly requires `w -> u*` and `j -> i*/y*`.
+    Synthesize clean `w` and `j` glide onset aliases by splitting the initial ~45ms
+    of recorded `u*` / `i*` / `y*` vowel onsets so `wo` never falls back to `s->uo`!
+    """
+    present = {ph for c in clips for ph in c.phonemes}
+    added: List[_RawDDBClip] = []
+    _u_finals = {"u", "ua", "uA", "u@", "ue", "uo", "o", "U", "a", "A", "@"}
+    _i_finals = {"i", "ia", "iA", "iAU", "ie", "iE", "iU", "i@U", "y", "y{", "yE", "e", "o"}
+
+    for glide, target_finals in (("w", _u_finals), ("j", _i_finals)):
+        if glide in present:
+            continue
+        seen_pairs = set()
+        for c in clips:
+            if c.kind != "art" or len(c.phonemes) < 1 or len(c.boundaries) != len(c.phonemes) + 1:
+                continue
+            # Case A: sil -> u*/i* (or single-phone u*/i* onset) -> sil -> w/j -> u*/i*
+            if c.phonemes[0] in target_finals and c.starts_from_sil:
+                key = ("sil", glide, c.phonemes[0])
+                if key in seen_pairs:
+                    continue
+                t0, t1 = c.boundaries[0], c.boundaries[1]
+                dur = t1 - t0
+                if dur >= 0.09:
+                    split_t = t0 + min(0.048, dur * 0.32)
+                    new_phs = [glide] + list(c.phonemes)
+                    new_bnds = [t0, split_t] + list(c.boundaries[1:])
+                    added.append(_RawDDBClip(
+                        audio=c.audio.copy(), sr=c.sr, phonemes=new_phs, boundaries=new_bnds,
+                        kind="art", pitch_val=c.pitch_val, f0_hz=c.f0_hz,
+                        starts_from_sil=True, ends_with_sil=c.ends_with_sil,
+                    ))
+                    seen_pairs.add(key)
+            # Case B: V -> u*/i* -> V -> w/j -> u*/i* (intervocalic glides like "ni wo", "a yi")
+            elif len(c.phonemes) >= 2 and c.phonemes[0] in R2_ZH_VOWELS and c.phonemes[1] in target_finals:
+                key = (c.phonemes[0], glide, c.phonemes[1])
+                if key in seen_pairs:
+                    continue
+                t1, t2 = c.boundaries[1], c.boundaries[2]
+                dur = t2 - t1
+                if dur >= 0.09:
+                    split_t = t1 + min(0.045, dur * 0.30)
+                    new_phs = [c.phonemes[0], glide] + list(c.phonemes[1:])
+                    new_bnds = [c.boundaries[0], t1, split_t] + list(c.boundaries[2:])
+                    added.append(_RawDDBClip(
+                        audio=c.audio.copy(), sr=c.sr, phonemes=new_phs, boundaries=new_bnds,
+                        kind="art", pitch_val=c.pitch_val, f0_hz=c.f0_hz,
+                        starts_from_sil=c.starts_from_sil, ends_with_sil=c.ends_with_sil,
+                    ))
+                    seen_pairs.add(key)
+    clips.extend(added)
+    return len(added)
 
 
 def _is_raw_japanese_dir_or_zip(raw_source: str) -> bool:
@@ -2561,7 +2621,8 @@ def load_vocaloid_ddb_project(
         if xsampa_to_r2_en(ph_lbl) in R2_EN_VOWELS:
             return True
         try:
-            if xsampa_to_r2_zh(ph_lbl) in R2_ZH_VOWELS:
+            _zm = xsampa_to_r2_zh(ph_lbl)
+            if _zm and len(_zm) == 1 and _zm[0] in R2_ZH_VOWELS:
                 return True
         except Exception:
             pass
@@ -2918,6 +2979,10 @@ def load_vocaloid_ddb_project(
             n_al = _append_en_missing_flap_aliases(g_clips)
             if n_al > 0:
                 print(f"[VOCALOID/EN] [{gname}] Added {n_al} dx/tr/dr consonant aliases for SynthV English G2P.")
+        elif is_mandarin:
+            n_gl = _append_zh_missing_glide_aliases(g_clips)
+            if n_gl > 0:
+                print(f"[VOCALOID/ZH] [{gname}] Added {n_gl} w/j glide onset aliases for SynthV Mandarin G2P.")
         if chain_vcv:
             smps = _build_exact_vcv_chains_for_group(
                 clips=g_clips,
@@ -4318,12 +4383,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _add_common_build_args(p_voc)
 
     p_utau = sub.add_parser("utau", help="Convert UTAU voicebank folder (oto.ini + prefix.map + wavs) directly to R2 STD using Henkan + full-WAV VCV autolabeling")
-    p_utau.add_argument("--bank", required=True, help="Path to UTAU voicebank folder containing oto.ini")
+    p_utau.add_argument("--bank", "--input-dir", dest="bank", required=True, help="Path to UTAU voicebank folder containing oto.ini")
     p_utau.add_argument("--color", default=None, help="Comma-separated Voice Colors to include (e.g. 'Main,Soft' or 'Main')")
     p_utau.add_argument("--exclude-color", default=None, help="Comma-separated Voice Colors to skip")
     p_utau.add_argument("--export-lab", default=None, help="Optional folder to also export UTAR1-style auto-labeled .wav + .lab files")
     p_utau.add_argument("--include-extras", action="store_true", help="Also scan extra/breath subfolders")
     p_utau.add_argument("--aligner", choices=("hybrid", "henkan", "utar1"), default="hybrid", help="UTAU boundary aligner: hybrid (UTAR1 preutter/overlap anchor + Henkan acoustic snap, default), henkan, or utar1")
+    p_utau.add_argument("--language", default="auto", help="Target language (default: auto)")
+    p_utau.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder (project.json + .wav + .lab) without building .nofs")
     _add_common_build_args(p_utau)
 
     args = parser.parse_args(argv)
@@ -4388,6 +4455,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             detected_vcolors = None
         else:
+            proj_export_dir = None
+            if getattr(args, "export_project_only", False):
+                out_p = Path(args.output)
+                base_p = out_p.with_suffix("") if out_p.suffix.lower() == ".nofs" else out_p
+                proj_export_dir = base_p.parent / f"{base_p.name}_Project"
+                proj_export_dir.mkdir(parents=True, exist_ok=True)
+            eff_export_lab = proj_export_dir if proj_export_dir is not None else (Path(args.export_lab) if args.export_lab else None)
             proj, detected_vcolors = load_utau_bank_project(
                 bank_root=Path(args.bank),
                 stage_dir=stage_dir,
@@ -4395,10 +4469,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_samples=args.max_samples,
                 colors_include=([s.strip() for s in args.color.split(",") if s.strip()] if args.color else None),
                 colors_exclude=([s.strip() for s in args.exclude_color.split(",") if s.strip()] if args.exclude_color else None),
-                export_lab_dir=(Path(args.export_lab) if args.export_lab else None),
+                export_lab_dir=eff_export_lab,
                 include_extras=bool(args.include_extras),
                 aligner=args.aligner,
             )
+            if proj_export_dir is not None:
+                meta = {
+                    "name": args.name or proj.name,
+                    "version": args.version,
+                    "language": proj.language,
+                    "phoneset": proj.phoneset,
+                    "default_group": proj.groups_order[0] if proj.groups_order else "C4",
+                }
+                (proj_export_dir / "project.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                total_smps = sum(len(v) for v in proj.samples_by_group.values())
+                print(f"[UTAU] Exported editable Silica Creator project ({len(proj.groups_order)} groups, {total_smps} takes) -> {proj_export_dir}")
+                print("[UTAU] Open this folder via File -> Open Project... in Silica Creator to adjust boundaries manually!")
+                return 0
 
         res = srb.build_r2_std_from_project(
             project_spec=proj,
