@@ -7,6 +7,7 @@ mod importer;
 mod nofs;
 mod project;
 mod sfpk;
+mod swiftf0;
 mod ui;
 
 use eframe::egui;

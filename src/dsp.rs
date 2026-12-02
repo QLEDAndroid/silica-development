@@ -592,10 +592,22 @@ fn analyze_and_pack_unit(
         Some(ef) if (65.0..=1050.0).contains(&ef) => ((ef * 0.65).max(65.0), (ef * 1.55).min(1050.0)),
         _ => (65.0, 1050.0),
     };
-    let mut f0 = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
-    if pitch_mode == PitchEstimatorMode::HarmonicRefined || pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
-        refine_f0_harmonic_continuity(&mut f0, &v_mask);
-    }
+    let mut f0 = if pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
+        match crate::swiftf0::estimate_f0_swiftf0(&x, n_frames, &v_mask, f0_min, f0_max) {
+            Ok(s_f0) => s_f0,
+            Err(_) => {
+                let mut fb = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
+                refine_f0_harmonic_continuity(&mut fb, &v_mask);
+                fb
+            }
+        }
+    } else {
+        let mut y = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
+        if pitch_mode == PitchEstimatorMode::HarmonicRefined {
+            refine_f0_harmonic_continuity(&mut y, &v_mask);
+        }
+        y
+    };
     let mut pos_f0: Vec<f32> = f0.iter().copied().filter(|&v| v > 65.0).collect();
     pos_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med_f0 = if pos_f0.is_empty() { 220.0 } else { pos_f0[pos_f0.len() / 2] };

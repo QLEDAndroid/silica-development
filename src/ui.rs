@@ -815,7 +815,7 @@ impl eframe::App for SilicaStudioApp {
                         ui.menu_button("Pitch Estimator", |ui| {
                             ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic Refined (High Accuracy)");
                             ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "Native YIN (Fast)");
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 ONNX (models/f0_estimator.onnx)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 Neural (Built-in ONNX)");
                         });
                         ui.menu_button("Analysis Threads", |ui| {
                             ui.selectable_value(&mut self.analysis_threads, 0, "Auto (All Cores)");
