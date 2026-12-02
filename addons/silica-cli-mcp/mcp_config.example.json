@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "silica-creator": {
+      "command": "C:\\Path\\To\\Silica-CLI-MCP\\silica-cli.exe",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

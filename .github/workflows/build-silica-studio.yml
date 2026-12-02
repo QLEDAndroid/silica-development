@@ -1,4 +1,4 @@
-name: Build Silica Studio (.exe & Addons)
+name: Build Silica Creator (.exe & Addons)
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Windows x64 (.exe)
+    name: Windows x64 (.exe + CLI/MCP Addon)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -26,46 +26,69 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Silica Studio (Release)
-        run: cargo build --release --locked || cargo build --release
+      - name: Build Silica Creator GUI (Release)
+        run: cargo build --release --bin silica-studio
 
-      - name: Package Core App (Silica-Studio-Windows-x64.zip)
+      - name: Build Silica CLI & MCP Addon (Release)
+        run: cargo build --release --bin silica-cli
+
+      - name: Stage Core GUI App
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/Silica-Studio | Out-Null
-          Copy-Item target/release/silica-studio.exe dist/Silica-Studio/
-          Copy-Item README.md dist/Silica-Studio/
-          Compress-Archive -Path dist/Silica-Studio/* -DestinationPath Silica-Studio-Windows-x64.zip -Force
+          New-Item -ItemType Directory -Force -Path dist/Silica-Creator | Out-Null
+          Copy-Item target/release/silica-studio.exe dist/Silica-Creator/Silica-Creator.exe
+          if (Test-Path README.md) { Copy-Item README.md dist/Silica-Creator/ }
 
-      - name: Package External Importers Addon (Silica-Importers-Addon.zip)
+      - name: Stage CLI & MCP Addon
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-cli-mcp/Silica-CLI-MCP | Out-Null
+          Copy-Item target/release/silica-cli.exe dist-cli-mcp/Silica-CLI-MCP/
+          if (Test-Path addons/silica-cli-mcp) { Copy-Item -Recurse addons/silica-cli-mcp/* dist-cli-mcp/Silica-CLI-MCP/ }
+
+      - name: Stage External Importers Addon
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-addon/addons | Out-Null
-          Copy-Item -Recurse addons/silica-importers dist-addon/addons/silica-importers
-          Compress-Archive -Path dist-addon/addons -DestinationPath Silica-Importers-Addon.zip -Force
+          if (Test-Path addons/silica-importers) { Copy-Item -Recurse addons/silica-importers dist-addon/addons/silica-importers }
 
-      - name: Upload Windows .exe Artifact
+      - name: Upload Windows Core App Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Silica-Studio-Windows-x64
-          path: dist/Silica-Studio/
+          name: Silica-Creator-Windows-x64
+          path: dist/Silica-Creator
+
+      - name: Upload Windows CLI & MCP Addon Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Silica-CLI-MCP-Addon-Windows-x64
+          path: dist-cli-mcp/Silica-CLI-MCP
 
       - name: Upload External Importers Addon Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Silica-Importers-Addon
-          path: dist-addon/
+          path: dist-addon/addons
 
       - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/Silica-Creator/* -DestinationPath Silica-Creator-Windows-x64.zip -Force
+          Compress-Archive -Path dist-cli-mcp/Silica-CLI-MCP/* -DestinationPath Silica-CLI-MCP-Addon-Windows-x64.zip -Force
+          Compress-Archive -Path dist-addon/addons -DestinationPath Silica-Importers-Addon.zip -Force
+
+      - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            Silica-Studio-Windows-x64.zip
+            Silica-Creator-Windows-x64.zip
+            Silica-CLI-MCP-Addon-Windows-x64.zip
             Silica-Importers-Addon.zip
 
   build-linux:
-    name: Linux x64
+    name: Linux x64 (App + CLI/MCP Addon)
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -82,18 +105,28 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Silica Studio (Release)
-        run: cargo build --release
+      - name: Build Silica Creator GUI (Release)
+        run: cargo build --release --bin silica-studio
 
-      - name: Package Linux Core App
+      - name: Build Silica CLI & MCP Addon (Release)
+        run: cargo build --release --bin silica-cli
+
+      - name: Stage Linux Core App & CLI/MCP Addon
         run: |
-          mkdir -p dist-linux/Silica-Studio
-          cp target/release/silica-studio dist-linux/Silica-Studio/
-          cp README.md dist-linux/Silica-Studio/
-          tar -czf Silica-Studio-Linux-x64.tar.gz -C dist-linux Silica-Studio
+          mkdir -p dist-linux/Silica-Creator dist-linux-cli/Silica-CLI-MCP
+          cp target/release/silica-studio dist-linux/Silica-Creator/silica-creator
+          [ -f README.md ] && cp README.md dist-linux/Silica-Creator/ || true
+          cp target/release/silica-cli dist-linux-cli/Silica-CLI-MCP/
+          [ -d addons/silica-cli-mcp ] && cp -r addons/silica-cli-mcp/* dist-linux-cli/Silica-CLI-MCP/ || true
 
-      - name: Upload Linux Artifact
+      - name: Upload Linux Core App Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Silica-Studio-Linux-x64
-          path: dist-linux/Silica-Studio/
+          name: Silica-Creator-Linux-x64
+          path: dist-linux/Silica-Creator
+
+      - name: Upload Linux CLI & MCP Addon Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Silica-CLI-MCP-Addon-Linux-x64
+          path: dist-linux-cli/Silica-CLI-MCP
