@@ -172,6 +172,57 @@ fn decode_txt_segments(blob: &[u8]) -> Vec<(f64, String)> {
     segs
 }
 
+fn decode_predictor8_64(row: &[u8], low: f32, high: f32) -> Option<[f32; 64]> {
+    // Decodes both compressed variable-width AR(2) predictor8 blocks (official/custom .nofs)
+    // and uncompressed width==8 (0x88) blocks!
+    if row.len() < 17 {
+        return None;
+    }
+    let mut pos = 15usize;
+    let mut codes = [0u16; 64];
+    codes[0] = u16::from_le_bytes([row[pos], row[pos + 1]]);
+    pos += 2;
+    let mut tags = 0u8;
+    for group in 0..8usize {
+        if group % 2 == 0 {
+            if pos >= row.len() {
+                return None;
+            }
+            tags = row[pos];
+            pos += 1;
+        }
+        let width = if group % 2 == 0 { tags >> 4 } else { tags & 0x0F } as usize;
+        if width > 8 || pos + width > row.len() {
+            return None;
+        }
+        let packed = &row[pos..pos + width];
+        pos += width;
+        for lane in 0..8usize {
+            let mut code = 0i32;
+            for bit in 0..width {
+                let bit_idx = lane * width + bit;
+                code = (code << 1) | (((packed[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) as i32);
+            }
+            let i = group * 8 + lane;
+            codes[i] = if width == 8 {
+                code as u16
+            } else {
+                let a = (codes[i.saturating_sub(1)] as f32) * f32::from_bits(0x3FD3_3333);
+                let b = (codes[i.saturating_sub(2)] as f32) * f32::from_bits(0x3F26_6666);
+                let residual = (code >> 1) ^ -(code & 1);
+                ((a - b).round() as i32).wrapping_add(residual) as u16
+            };
+        }
+    }
+    let delta = high - low;
+    let mut out = [0.0f32; 64];
+    for i in 0..64 {
+        let v = ((codes[i] as f32) * f32::from_bits(0x3B80_8081)) * delta + low;
+        out[i] = if v.is_finite() { v } else { -10.0 };
+    }
+    Some(out)
+}
+
 fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTables, out_wav: &Path) -> Result<(), String> {
     let n_frames = item_offsets.len();
     let total_samples = n_frames * HOP_SAMPLES;
@@ -181,29 +232,24 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
 
     for (fi, &ioff) in item_offsets.iter().enumerate() {
         let p = ioff as usize;
-        if p + 6 > raw.len() {
+        if p + 10 > raw.len() {
             continue;
         }
         let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
-        if blk < 108 || p + blk > raw.len() {
+        if blk < 30 || p + blk > raw.len() {
             continue;
         }
         let row = &raw[p + 6..p + blk - 4];
-        if row.len() < 98 {
+        if row.len() < 20 {
             continue;
         }
         let voiced = row[0] > 0;
         let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap()).clamp(60.0, 1400.0);
         let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
         let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
-        let mut sp64 = [0.0f32; 64];
-        for blk_i in 0..4 {
-            let boff = 17 + blk_i * 17;
-            for j in 0..16 {
-                let u = row[boff + 1 + j] as f32 / 255.0;
-                sp64[blk_i * 16 + j] = cmin + u * (cmax - cmin);
-            }
-        }
+        let Some(sp64) = decode_predictor8_64(row, cmin, cmax) else {
+            continue;
+        };
         let s0 = fi * HOP_SAMPLES;
         let s1 = (s0 + HOP_SAMPLES).min(total_samples);
         if voiced {
