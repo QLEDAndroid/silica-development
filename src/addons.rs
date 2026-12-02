@@ -20,6 +20,65 @@ pub struct AddonMode {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct AddonUiButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_placement")]
+    pub placement: String, // "toolbar", "menu", "both", "file_import", "wizard"
+    #[serde(default)]
+    pub tooltip: String,
+    #[serde(default)]
+    pub color_hex: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub open_mode_id: String, // If non-empty, opens native addon dialog pre-selected to this mode
+}
+
+fn default_placement() -> String {
+    "toolbar".to_string()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AddonTheme {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub dark: bool,
+    #[serde(default)]
+    pub panel_bg: String,
+    #[serde(default)]
+    pub window_bg: String,
+    #[serde(default)]
+    pub extreme_bg: String,
+    #[serde(default)]
+    pub accent: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub widget_bg: String,
+    #[serde(default)]
+    pub widget_hover: String,
+    #[serde(default)]
+    pub widget_active: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AddonHook {
+    pub event: String, // e.g. "on_build_complete"
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub detached: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct AddonManifest {
     pub id: String,
     pub name: String,
@@ -27,7 +86,14 @@ pub struct AddonManifest {
     pub description: String,
     pub runner: String, // "python" or "exe"
     pub entry: String,  // relative path inside addon folder
+    #[serde(default)]
     pub modes: Vec<AddonMode>,
+    #[serde(default)]
+    pub ui_buttons: Vec<AddonUiButton>,
+    #[serde(default)]
+    pub themes: Vec<AddonTheme>,
+    #[serde(default)]
+    pub hooks: Vec<AddonHook>,
 }
 
 #[derive(Clone, Debug)]
@@ -36,9 +102,28 @@ pub struct DiscoveredAddon {
     pub manifest: AddonManifest,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AddonActionContext {
+    pub project_dir: Option<PathBuf>,
+    pub last_nofs: Option<PathBuf>,
+    pub group: String,
+    pub sample_wav: Option<PathBuf>,
+}
+
 pub enum AddonEvent {
     Log(String),
     Finished(Result<String, String>),
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
 }
 
 pub fn discover_addons() -> Vec<DiscoveredAddon> {
@@ -83,6 +168,165 @@ pub fn discover_addons() -> Vec<DiscoveredAddon> {
     found
 }
 
+fn expand_arg_template(raw: &str, addon_dir: &Path, ctx: &AddonActionContext) -> String {
+    let proj = ctx
+        .project_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let nofs = ctx
+        .last_nofs
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let wav = ctx
+        .sample_wav
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    raw.replace("{project_dir}", &proj)
+        .replace("{last_nofs}", &nofs)
+        .replace("{group}", &ctx.group)
+        .replace("{sample_wav}", &wav)
+        .replace("{addon_dir}", &addon_dir.to_string_lossy())
+}
+
+pub fn build_addon_command(addon: &DiscoveredAddon) -> Command {
+    let mut entry_path = addon.dir.join(&addon.manifest.entry);
+    if addon.manifest.runner != "python" && !entry_path.is_file() {
+        // Cross-platform binary resolution (.exe on Windows, or sibling next to Silica-Creator.exe)
+        let exe_name = if cfg!(target_os = "windows") && !addon.manifest.entry.ends_with(".exe") {
+            format!("{}.exe", addon.manifest.entry)
+        } else {
+            addon.manifest.entry.clone()
+        };
+        let cand_dir = addon.dir.join(&exe_name);
+        if cand_dir.is_file() {
+            entry_path = cand_dir;
+        } else if let Ok(cur) = std::env::current_exe() {
+            if let Some(parent) = cur.parent() {
+                let sibling = parent.join(&exe_name);
+                if sibling.is_file() {
+                    entry_path = sibling;
+                }
+            }
+        }
+    }
+    let mut cmd = if addon.manifest.runner == "python" {
+        let py_bin = if cfg!(target_os = "windows") {
+            "python"
+        } else {
+            "python3"
+        };
+        let mut c = Command::new(py_bin);
+        c.arg(&entry_path);
+        c
+    } else {
+        Command::new(&entry_path)
+    };
+    cmd.current_dir(&addon.dir).env("PYTHONUNBUFFERED", "1");
+    cmd
+}
+
+/// Launch a declarative UI button or hook action safely in an isolated subprocess.
+pub fn run_addon_action(
+    addon: DiscoveredAddon,
+    label: String,
+    arg_templates: Vec<String>,
+    detached: bool,
+    ctx: AddonActionContext,
+    tx: Option<Sender<AddonEvent>>,
+) -> Result<(), String> {
+    let mut cmd = build_addon_command(&addon);
+    for raw in &arg_templates {
+        let expanded = expand_arg_template(raw, &addon.dir, &ctx);
+        cmd.arg(expanded);
+    }
+
+    if detached {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map_err(|e| format!("[Addon:{}] Failed to launch '{}': {}", addon.manifest.name, label, e))?;
+        if let Some(t) = tx {
+            let _ = t.send(AddonEvent::Log(format!(
+                "[Addon:{}] Launched '{}' in background window.",
+                addon.manifest.name, label
+            )));
+        }
+        return Ok(());
+    }
+
+    std::thread::spawn(move || {
+        if let Some(t) = &tx {
+            let _ = t.send(AddonEvent::Log(format!(
+                "[Addon:{}] Running '{}' ...",
+                addon.manifest.name, label
+            )));
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let err_handle = child.stderr.take().map(|stderr| {
+                    let tx_err = tx.clone();
+                    let name = addon.manifest.name.clone();
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines().flatten() {
+                            if let Some(t) = &tx_err {
+                                let _ = t.send(AddonEvent::Log(format!("[Addon:{}:err] {}", name, line)));
+                            }
+                        }
+                    })
+                });
+                if let Some(stdout) = child.stdout.take() {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().flatten() {
+                        if let Some(t) = &tx {
+                            let _ = t.send(AddonEvent::Log(format!("[Addon:{}] {}", addon.manifest.name, line)));
+                        }
+                    }
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                if let Some(t) = &tx {
+                    match child.wait() {
+                        Ok(st) if st.success() => {
+                            let _ = t.send(AddonEvent::Finished(Ok(format!(
+                                "[Addon:{}] '{}' completed.",
+                                addon.manifest.name, label
+                            ))));
+                        }
+                        Ok(st) => {
+                            let _ = t.send(AddonEvent::Finished(Err(format!(
+                                "[Addon:{}] '{}' exited with status {}",
+                                addon.manifest.name, label, st
+                            ))));
+                        }
+                        Err(e) => {
+                            let _ = t.send(AddonEvent::Finished(Err(format!(
+                                "[Addon:{}] Wait error: {}",
+                                addon.manifest.name, e
+                            ))));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(t) = &tx {
+                    let _ = t.send(AddonEvent::Finished(Err(format!(
+                        "[Addon:{}] Failed to launch '{}': {}",
+                        addon.manifest.name, label, e
+                    ))));
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_addon_async(
     addon: DiscoveredAddon,
@@ -98,22 +342,9 @@ pub fn run_addon_async(
 ) {
     std::thread::spawn(move || {
         let entry_path = addon.dir.join(&addon.manifest.entry);
-        let mut cmd = if addon.manifest.runner == "python" {
-            let py_bin = if cfg!(target_os = "windows") {
-                "python"
-            } else {
-                "python3"
-            };
-            let mut c = Command::new(py_bin);
-            c.arg(&entry_path);
-            c
-        } else {
-            Command::new(&entry_path)
-        };
+        let mut cmd = build_addon_command(&addon);
 
-        cmd.current_dir(&addon.dir)
-            .env("PYTHONUNBUFFERED", "1")
-            .arg(&mode.subcommand)
+        cmd.arg(&mode.subcommand)
             .arg(&mode.input_flag)
             .arg(&input_path)
             .arg("--output")

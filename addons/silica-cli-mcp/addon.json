@@ -1,0 +1,49 @@
+{
+  "id": "silica-cli-mcp",
+  "name": "Silica CLI & MCP Agent Bridge",
+  "version": "1.0.0",
+  "description": "Headless CLI diagnostics & Model Context Protocol (MCP) server for AI Agent automation.",
+  "runner": "exe",
+  "entry": "silica-cli",
+  "modes": [],
+  "ui_buttons": [
+    {
+      "id": "cli_inspect_project",
+      "label": "CLI: Inspect Project (JSON)",
+      "placement": "menu",
+      "tooltip": "Run headless project diagnostics and print summary to Build Log",
+      "args": [
+        "inspect",
+        "{project_dir}",
+        "--json"
+      ],
+      "detached": false
+    },
+    {
+      "id": "cli_check_coverage",
+      "label": "CLI: Check Phoneme Coverage",
+      "placement": "menu",
+      "tooltip": "Run headless phoneme inventory coverage report to Build Log",
+      "args": [
+        "coverage",
+        "{project_dir}",
+        "--json"
+      ],
+      "detached": false
+    },
+    {
+      "id": "cli_sanitize_preview",
+      "label": "CLI: Sanitize Dry-Run",
+      "placement": "menu",
+      "tooltip": "Preview n->N typo fixes and skipped takes before building",
+      "args": [
+        "sanitize-preview",
+        "{project_dir}",
+        "--json"
+      ],
+      "detached": false
+    }
+  ],
+  "themes": [],
+  "hooks": []
+}

@@ -1,4 +1,4 @@
-use crate::addons::{discover_addons, run_addon_async, AddonEvent, DiscoveredAddon};
+use crate::addons::{discover_addons, parse_hex_rgb, run_addon_action, run_addon_async, AddonActionContext, AddonEvent, AddonTheme, DiscoveredAddon};
 use crate::audio::AudioPlayer;
 use crate::importer::{run_nofs_import_async, run_s5l_import_async, ImportEvent};
 use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio, PitchEstimatorMode};
@@ -87,6 +87,8 @@ pub struct SilicaStudioApp {
     build_selected_groups: std::collections::BTreeSet<String>,
     custom_phone_table_info: String,
     audio_devices: Vec<String>,
+    last_built_nofs: Option<PathBuf>,
+    active_theme_id: String,
 }
 
 impl SilicaStudioApp {
@@ -155,6 +157,8 @@ impl SilicaStudioApp {
             build_selected_groups: std::collections::BTreeSet::new(),
             custom_phone_table_info: "Built-in default".to_string(),
             audio_devices: AudioPlayer::list_output_devices(),
+            last_built_nofs: None,
+            active_theme_id: "default".to_string(),
         }
     }
 
@@ -246,11 +250,136 @@ impl SilicaStudioApp {
         }
     }
 
+    fn invoke_addon_ui_button(&mut self, addon_idx: usize, btn: &crate::addons::AddonUiButton) {
+        if !btn.open_mode_id.is_empty() {
+            if let Some(addon) = self.addons.get(addon_idx) {
+                if let Some(m_idx) = addon
+                    .manifest
+                    .modes
+                    .iter()
+                    .position(|m| m.id == btn.open_mode_id)
+                {
+                    self.selected_addon_idx = addon_idx;
+                    self.selected_addon_mode_idx = m_idx;
+                    self.show_addons_window = true;
+                    return;
+                }
+            }
+        }
+        let Some(addon) = self.addons.get(addon_idx).cloned() else {
+            return;
+        };
+        let act_ctx = self.current_addon_context();
+        let (tx, rx) = mpsc::channel();
+        match run_addon_action(
+            addon,
+            btn.label.clone(),
+            btn.args.clone(),
+            btn.detached,
+            act_ctx,
+            Some(tx),
+        ) {
+            Ok(()) => {
+                if !btn.detached {
+                    self.addon_rx = Some(rx);
+                    self.addon_running = true;
+                    self.show_console = true;
+                }
+            }
+            Err(e) => self.log(e),
+        }
+    }
+
+    fn current_addon_context(&self) -> AddonActionContext {
+        let sample_wav = self.project.as_ref().and_then(|p| {
+            self.selected_sample_idx.and_then(|idx| {
+                p.samples_by_group
+                    .get(&self.selected_group)
+                    .and_then(|v| v.get(idx))
+                    .map(|s| s.wav_path.clone())
+            })
+        });
+        AddonActionContext {
+            project_dir: self.project.as_ref().map(|p| p.root_dir.clone()),
+            last_nofs: self.last_built_nofs.clone(),
+            group: self.selected_group.clone(),
+            sample_wav,
+        }
+    }
+
+    fn trigger_addon_hooks(&mut self, event_name: &str) {
+        let ctx = self.current_addon_context();
+        let addons_snap = self.addons.clone();
+        for addon in addons_snap {
+            for hook in &addon.manifest.hooks {
+                if hook.event == event_name {
+                    let (tx, rx) = mpsc::channel();
+                    if let Err(e) = run_addon_action(
+                        addon.clone(),
+                        format!("hook:{}", event_name),
+                        hook.args.clone(),
+                        hook.detached,
+                        ctx.clone(),
+                        Some(tx),
+                    ) {
+                        self.log(e);
+                    } else if !hook.detached {
+                        self.addon_rx = Some(rx);
+                        self.addon_running = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_addon_theme(&mut self, ctx: &egui::Context, theme: Option<&AddonTheme>) {
+        let mut visuals = match theme {
+            Some(t) if !t.dark => egui::Visuals::light(),
+            _ => egui::Visuals::dark(),
+        };
+        if let Some(t) = theme {
+            self.active_theme_id = t.id.clone();
+            if let Some([r, g, b]) = parse_hex_rgb(&t.panel_bg) {
+                visuals.panel_fill = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.window_bg) {
+                visuals.window_fill = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.extreme_bg) {
+                visuals.extreme_bg_color = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.accent) {
+                visuals.selection.bg_fill = Color32::from_rgb(r, g, b);
+                visuals.hyperlink_color = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.text) {
+                visuals.override_text_color = Some(Color32::from_rgb(r, g, b));
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.widget_bg) {
+                visuals.widgets.inactive.bg_fill = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.widget_hover) {
+                visuals.widgets.hovered.bg_fill = Color32::from_rgb(r, g, b);
+            }
+            if let Some([r, g, b]) = parse_hex_rgb(&t.widget_active) {
+                visuals.widgets.active.bg_fill = Color32::from_rgb(r, g, b);
+            }
+        } else {
+            self.active_theme_id = "default".to_string();
+            visuals.window_fill = Color32::from_rgb(28, 30, 34);
+            visuals.panel_fill = Color32::from_rgb(24, 26, 30);
+            visuals.extreme_bg_color = Color32::from_rgb(18, 20, 23);
+            visuals.selection.bg_fill = Color32::from_rgb(66, 148, 76);
+        }
+        ctx.set_visuals(visuals);
+    }
+
     fn start_r2_build(&mut self, out_nofs: PathBuf) {
         let Some(proj) = self.project.clone() else {
             self.log("Open a project before building.");
             return;
         };
+        self.last_built_nofs = Some(out_nofs.clone());
         let cfg = BuildConfig {
             output_nofs: out_nofs,
             voice_name: self.voice_name.trim().to_string(),
@@ -289,6 +418,7 @@ impl SilicaStudioApp {
                 BuildEvent::Progress(p) => self.build_progress = p.clamp(0.0, 1.0),
                 BuildEvent::Finished(Ok(msg)) => {
                     self.log(format!("BUILD SUCCEEDED: {msg}"));
+                    self.trigger_addon_hooks("on_build_complete");
                     finished = true;
                 }
                 BuildEvent::Finished(Err(err)) => {
@@ -738,6 +868,30 @@ impl eframe::App for SilicaStudioApp {
                             }
                             ui.close_menu();
                         }
+                        let file_import_btns: Vec<(usize, crate::addons::AddonUiButton)> = self
+                            .addons
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(ai, a)| {
+                                a.manifest
+                                    .ui_buttons
+                                    .iter()
+                                    .filter(|b| b.placement == "file_import")
+                                    .cloned()
+                                    .map(move |b| (ai, b))
+                            })
+                            .collect();
+                        if !file_import_btns.is_empty() {
+                            ui.separator();
+                            for (ai, btn) in file_import_btns {
+                                let resp = ui.button(&btn.label);
+                                let resp = if !btn.tooltip.is_empty() { resp.on_hover_text(&btn.tooltip) } else { resp };
+                                if resp.clicked() {
+                                    self.invoke_addon_ui_button(ai, &btn);
+                                    ui.close_menu();
+                                }
+                            }
+                        }
                         if ui.add_enabled(self.selected_sample_idx.is_some(), egui::Button::new("Save Annotation (Ctrl+S)")).clicked() {
                             self.save_current_sample();
                             ui.close_menu();
@@ -846,6 +1000,33 @@ impl eframe::App for SilicaStudioApp {
                                 self.audio_devices = AudioPlayer::list_output_devices();
                             }
                         });
+                        ui.menu_button("Theme", |ui| {
+                            if ui.selectable_label(self.active_theme_id == "default", "Silica Dark (Default)").clicked() {
+                                self.apply_addon_theme(ctx, None);
+                                ui.close_menu();
+                            }
+                            let addon_themes: Vec<(String, AddonTheme)> = self
+                                .addons
+                                .iter()
+                                .flat_map(|a| {
+                                    a.manifest
+                                        .themes
+                                        .iter()
+                                        .cloned()
+                                        .map(move |t| (a.manifest.name.clone(), t))
+                                })
+                                .collect();
+                            if !addon_themes.is_empty() {
+                                ui.separator();
+                                for (aname, th) in addon_themes {
+                                    let lbl = format!("{} ({})", th.name, aname);
+                                    if ui.selectable_label(self.active_theme_id == th.id, lbl).clicked() {
+                                        self.apply_addon_theme(ctx, Some(&th));
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        });
                     });
                     ui.menu_button("Addons", |ui| {
                         if ui.button("Open External Addons...").clicked() {
@@ -855,6 +1036,40 @@ impl eframe::App for SilicaStudioApp {
                         if ui.button("Reload Addons").clicked() {
                             self.addons = discover_addons();
                             ui.close_menu();
+                        }
+                        let menu_btns: Vec<(DiscoveredAddon, crate::addons::AddonUiButton)> = self
+                            .addons
+                            .iter()
+                            .flat_map(|a| {
+                                a.manifest
+                                    .ui_buttons
+                                    .iter()
+                                    .filter(|b| b.placement == "menu" || b.placement == "both")
+                                    .cloned()
+                                    .map(move |b| (a.clone(), b))
+                            })
+                            .collect();
+                        if !menu_btns.is_empty() {
+                            ui.separator();
+                            for (addon, btn) in menu_btns {
+                                let resp = ui.button(&btn.label);
+                                let resp = if !btn.tooltip.is_empty() { resp.on_hover_text(&btn.tooltip) } else { resp };
+                                if resp.clicked() {
+                                    let act_ctx = self.current_addon_context();
+                                    let (tx, rx) = mpsc::channel();
+                                    match run_addon_action(addon, btn.label.clone(), btn.args.clone(), btn.detached, act_ctx, Some(tx)) {
+                                        Ok(()) => {
+                                            if !btn.detached {
+                                                self.addon_rx = Some(rx);
+                                                self.addon_running = true;
+                                                self.show_console = true;
+                                            }
+                                        }
+                                        Err(e) => self.log(e),
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
                         }
                     });
                 });
@@ -919,6 +1134,40 @@ impl eframe::App for SilicaStudioApp {
                     }
                     if self.is_building {
                         ui.add(egui::ProgressBar::new(self.build_progress).desired_width(140.0).show_percentage());
+                    }
+                    let tb_btns: Vec<(DiscoveredAddon, crate::addons::AddonUiButton)> = self
+                        .addons
+                        .iter()
+                        .flat_map(|a| {
+                            a.manifest
+                                .ui_buttons
+                                .iter()
+                                .filter(|b| b.placement == "toolbar" || b.placement == "both")
+                                .cloned()
+                                .map(move |b| (a.clone(), b))
+                        })
+                        .collect();
+                    for (addon, btn) in tb_btns {
+                        let mut eb = egui::Button::new(RichText::new(&btn.label).strong().color(Color32::WHITE));
+                        if let Some([r, g, b]) = parse_hex_rgb(&btn.color_hex) {
+                            eb = eb.fill(Color32::from_rgb(r, g, b));
+                        }
+                        let resp = ui.add(eb);
+                        let resp = if !btn.tooltip.is_empty() { resp.on_hover_text(&btn.tooltip) } else { resp };
+                        if resp.clicked() {
+                            let act_ctx = self.current_addon_context();
+                            let (tx, rx) = mpsc::channel();
+                            match run_addon_action(addon, btn.label.clone(), btn.args.clone(), btn.detached, act_ctx, Some(tx)) {
+                                Ok(()) => {
+                                    if !btn.detached {
+                                        self.addon_rx = Some(rx);
+                                        self.addon_running = true;
+                                        self.show_console = true;
+                                    }
+                                }
+                                Err(e) => self.log(e),
+                            }
+                        }
                     }
                     if ui.add_enabled(self.loaded_audio.is_some(), egui::Button::new("Fit")).clicked() {
                         self.fit_requested = true;
@@ -1393,6 +1642,41 @@ impl eframe::App for SilicaStudioApp {
                                 }
                             }
                         });
+                        let wiz_btns: Vec<(usize, crate::addons::AddonUiButton)> = self
+                            .addons
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(ai, a)| {
+                                a.manifest
+                                    .ui_buttons
+                                    .iter()
+                                    .filter(|b| b.placement == "file_import" || b.placement == "wizard")
+                                    .cloned()
+                                    .map(move |b| (ai, b))
+                            })
+                            .collect();
+                        if !wiz_btns.is_empty() {
+                            ui.add_space(6.0);
+                            for pair in wiz_btns.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    for (idx_in_row, (ai, btn)) in pair.iter().enumerate() {
+                                        if idx_in_row > 0 {
+                                            ui.add_space(4.0);
+                                        }
+                                        let w = if pair.len() == 1 { card_w } else { half_w };
+                                        let mut eb = egui::Button::new(&btn.label).min_size(Vec2::new(w, 34.0_f32));
+                                        if let Some([r, g, b]) = parse_hex_rgb(&btn.color_hex) {
+                                            eb = eb.fill(Color32::from_rgb(r, g, b));
+                                        }
+                                        let resp = ui.add(eb);
+                                        let resp = if !btn.tooltip.is_empty() { resp.on_hover_text(&btn.tooltip) } else { resp };
+                                        if resp.clicked() {
+                                            self.invoke_addon_ui_button(*ai, btn);
+                                        }
+                                    }
+                                });
+                            }
+                        }
                         ui.add_space(8.0);
                         if ui.add_sized([card_w, 34.0_f32], egui::Button::new(format!("External Addons ({})...", self.addons.len()))).clicked() {
                             self.show_addons_window = true;

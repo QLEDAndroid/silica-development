@@ -1,0 +1,6 @@
+{
+  "r2_engine_path": "",
+  "default_svp": "",
+  "sample_rate": 44100,
+  "note": "Set r2_engine_path to a local R2 renderer binary (e.g. rynthv-synth.exe) for exact .nofs synthesis. Leave blank to use the built-in lightweight concatenative previewer."
+}

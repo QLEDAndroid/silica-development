@@ -51,6 +51,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist-addon/addons | Out-Null
           if (Test-Path addons/silica-importers) { Copy-Item -Recurse addons/silica-importers dist-addon/addons/silica-importers }
+          if (Test-Path addons/silica-preview) { Copy-Item -Recurse addons/silica-preview dist-addon/addons/silica-preview }
 
       - name: Upload Windows Core App Artifact
         uses: actions/upload-artifact@v4

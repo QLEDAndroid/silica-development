@@ -1,0 +1,55 @@
+{
+  "id": "silica-preview",
+  "name": "Silica .SVP Preview & Renderer",
+  "version": "1.0.0",
+  "description": "Lightweight SynthV-style .svp piano-roll previewer and hybrid headless renderer (local R2 engine or built-in concatenative fallback) with audio QA metrics.",
+  "runner": "python",
+  "entry": "silica_preview.py",
+  "modes": [],
+  "ui_buttons": [
+    {
+      "id": "open_svp_preview",
+      "label": "Preview .SVP",
+      "placement": "both",
+      "tooltip": "Open lightweight SynthV-style .svp piano-roll previewer with the current voicebank",
+      "color_hex": "#3B82F6",
+      "args": [
+        "ui",
+        "--voice",
+        "{last_nofs}",
+        "--project",
+        "{project_dir}"
+      ],
+      "detached": true
+    }
+  ],
+  "themes": [
+    {
+      "id": "synthv-midnight",
+      "name": "SynthV Midnight",
+      "dark": true,
+      "panel_bg": "#181B22",
+      "window_bg": "#1F242E",
+      "extreme_bg": "#111419",
+      "accent": "#3B82F6",
+      "text": "#E5E9F0",
+      "widget_bg": "#272D3A",
+      "widget_hover": "#343C4E",
+      "widget_active": "#3B82F6"
+    },
+    {
+      "id": "studio-emerald",
+      "name": "Studio Emerald",
+      "dark": true,
+      "panel_bg": "#141D1A",
+      "window_bg": "#1B2823",
+      "extreme_bg": "#0E1512",
+      "accent": "#10B981",
+      "text": "#E6F4EE",
+      "widget_bg": "#22332C",
+      "widget_hover": "#2D443A",
+      "widget_active": "#10B981"
+    }
+  ],
+  "hooks": []
+}

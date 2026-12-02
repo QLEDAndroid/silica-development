@@ -42,6 +42,8 @@ fn main() {
         "import-nofs" => cli_import_nofs(rest, !json_mode),
         "import-s5l" => cli_import_s5l(rest, !json_mode),
         "inspect-nofs" => cli_inspect_nofs(rest),
+        "preview-svp" => cli_preview_svp(rest),
+        "analyze-wav" => cli_analyze_wav(rest),
         "addons" => cli_addons(rest, !json_mode),
         other => Err(format!("Unknown command '{}'. Run `silica-cli --help` for usage.", other)),
     };
@@ -1007,6 +1009,100 @@ fn write_mcp_message<W: Write>(writer: &mut W, msg: &Value, use_headers: bool) -
     writer.flush()
 }
 
+
+fn find_preview_addon_script() -> Result<PathBuf, String> {
+    let found = addons::discover_addons();
+    if let Some(a) = found.into_iter().find(|x| x.manifest.id == "silica-preview") {
+        let p = a.dir.join(&a.manifest.entry);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let fallback = PathBuf::from("addons/silica-preview/silica_preview.py");
+    if fallback.is_file() {
+        return Ok(fallback);
+    }
+    Err("Addon 'silica-preview' not found in addons/silica-preview/.".into())
+}
+
+fn op_preview_svp(
+    svp_path: &str,
+    out_wav: &str,
+    voice_nofs: Option<&str>,
+    project_dir: Option<&str>,
+    bars: Option<&str>,
+    track: usize,
+) -> Result<Value, String> {
+    let script = find_preview_addon_script()?;
+    let py = if cfg!(target_os = "windows") { "python" } else { "python3" };
+    let mut cmd = std::process::Command::new(py);
+    cmd.arg(&script)
+        .arg("render")
+        .arg("--svp")
+        .arg(svp_path)
+        .arg("--out")
+        .arg(out_wav)
+        .arg("--track")
+        .arg(track.to_string());
+    if let Some(v) = voice_nofs {
+        if !v.is_empty() {
+            cmd.arg("--voice").arg(v);
+        }
+    }
+    if let Some(p) = project_dir {
+        if !p.is_empty() {
+            cmd.arg("--project").arg(p);
+        }
+    }
+    if let Some(b) = bars {
+        if !b.is_empty() {
+            cmd.arg("--bars").arg(b);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run silica_preview.py: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "silica_preview failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<Value>(&stdout_str)
+        .map_err(|e| format!("Invalid JSON from silica_preview: {} ({})", e, stdout_str))
+}
+
+fn op_analyze_wav(wav_path: &Path) -> Result<Value, String> {
+    let diag = analyze_wav_diagnostics(wav_path);
+    if diag.get("error").is_some() {
+        return Err(diag["error"].as_str().unwrap_or("WAV analysis error").to_string());
+    }
+    Ok(json!({
+        "ok": true,
+        "wav_path": wav_path.to_string_lossy(),
+        "analysis": diag
+    }))
+}
+
+fn cli_preview_svp(args: &[String]) -> Result<Value, String> {
+    let svp = flag_val(args, "--svp").ok_or("Missing --svp <song.svp>")?;
+    let out = flag_val(args, "--out").ok_or("Missing --out <preview.wav>")?;
+    let voice = flag_val(args, "--voice");
+    let project = flag_val(args, "--project");
+    let bars = flag_val(args, "--bars");
+    let track = flag_val(args, "--track")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    op_preview_svp(&svp, &out, voice.as_deref(), project.as_deref(), bars.as_deref(), track)
+}
+
+fn cli_analyze_wav(args: &[String]) -> Result<Value, String> {
+    let pos = positional_args(args, &[]);
+    let wav = pos.first().ok_or("Missing <audio.wav>")?;
+    op_analyze_wav(Path::new(wav))
+}
+
 fn mcp_tools_schema() -> Value {
     json!([
         {
@@ -1179,6 +1275,33 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["addon_id", "mode_id", "input_path", "output_nofs", "voice_name"]
             }
+        },
+        {
+            "name": "render_svp_preview",
+            "description": "Render a real .svp project (or bar range) using the Hybrid silica-preview addon and return acoustic QA metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "svp_path": { "type": "string" },
+                    "output_wav": { "type": "string" },
+                    "voice_nofs": { "type": "string" },
+                    "project_dir": { "type": "string" },
+                    "bars": { "type": "string", "description": "Optional bar range, e.g. 1-8" },
+                    "track": { "type": "integer" }
+                },
+                "required": ["svp_path", "output_wav"]
+            }
+        },
+        {
+            "name": "analyze_render",
+            "description": "Analyze a rendered WAV file (duration, RMS/Peak dBFS, leading/trailing silence) for automated voicebank QA.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wav_path": { "type": "string" }
+                },
+                "required": ["wav_path"]
+            }
         }
     ])
 }
@@ -1297,6 +1420,15 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
             args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),
             false,
         ),
+        "render_svp_preview" => op_preview_svp(
+            req_str(args, "svp_path")?,
+            req_str(args, "output_wav")?,
+            args.get("voice_nofs").and_then(|v| v.as_str()),
+            args.get("project_dir").and_then(|v| v.as_str()),
+            args.get("bars").and_then(|v| v.as_str()),
+            args.get("track").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        ),
+        "analyze_render" => op_analyze_wav(Path::new(req_str(args, "wav_path")?)),
         other => Err(format!("Unknown MCP tool '{}'", other)),
     }
 }
