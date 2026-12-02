@@ -1,3 +1,4 @@
+use crate::nofs::build_unitsynth_encoder_stream;
 use crate::nofs::{
     build_group_catalogue, build_pt_model0_stream, build_res_generator_stream, build_root_config_x91,
     build_scratch_ude, NofsWriter,
