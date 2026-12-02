@@ -1086,14 +1086,17 @@ def build_llsm_table_from_features(
       - `noise_psd[256]` in dB across 0..24000 Hz
       - `noise_dc[4]` (`[1, 1, 1, 1]` on active frames, `[0, 0, 0, 0]` on silent frames)
     """
-    tabs = r2conv._get_llsm_coder_tables(F_NYQ)
-    faxis24 = tabs["faxis"]             # (1025,) 0..F_NYQ
-    lip_mag = tabs["lip_mag"]           # (1024,) for bins 1..1024
-    lf_table = tabs["lf_table"]         # (64, 4096)
-    lf_phase_table = tabs["lf_phase_table"]  # (64, 4096) exact coder.c line 246 glottal phase
+    # Match root config voc_fnyq = 24000.0 Hz when use_enc_only = 0 (fixes +8.8% fricative/formant shift!)
+    llsm_fnyq = 24000.0
+    tabs24 = r2conv._get_llsm_coder_tables(llsm_fnyq)
+    tabs22 = r2conv._get_llsm_coder_tables(F_NYQ)
+    faxis24 = tabs24["faxis"]             # (1025,) 0..24000.0 Hz
+    lip_mag = tabs24["lip_mag"]           # (1024,) for bins 1..1024 on 24000 Hz axis
+    lf_table = tabs24["lf_table"]         # (64, 4096)
+    lf_phase_table = tabs24["lf_phase_table"]  # (64, 4096) exact coder.c line 246 glottal phase
 
     n_frames = len(voiced)
-    apaxis = np.linspace(0.0, float(F_NYQ), 6, dtype=np.float32)  # exact coder.c line 71
+    apaxis = np.linspace(0.0, float(F_NYQ), 6, dtype=np.float32)  # bap5 measured on 0..22050 Hz
     # Precompute coder.c lines 204-210 low-frequency voicing noise ramp (<500 Hz -> 1e-3, 500..2000 Hz linear ramp)
     low_ap_mask = faxis24 < np.float32(500.0)
     ramp_ap_mask = (faxis24 >= np.float32(500.0)) & (faxis24 < np.float32(2000.0))
@@ -1101,11 +1104,7 @@ def build_llsm_table_from_features(
     psd256_idx = np.linspace(0.0, 1024.0, 256, dtype=np.float32)
     idx_1025 = np.arange(1025, dtype=np.float32)
 
-    if spec_psd_1025 is None:
-        mel_max = 1127.0 * math.log(1.0 + float(F_NYQ) / 700.0)
-        mel_pts = np.linspace(0.0, mel_max, 64, dtype=np.float32)
-        mel_hz = (700.0 * (np.exp(mel_pts / 1127.0) - 1.0)).astype(np.float32)
-
+    # Resample 0..22050 Hz source PSD cleanly onto 0..24000 Hz LLSM axis, tapering above 22050 Hz to silence
     src_pos = np.clip(faxis24 / float(F_NYQ) * 1024.0, 0.0, 1023.999).astype(np.float32)
     src_i0 = src_pos.astype(np.int32)
     src_frac = src_pos - src_i0
@@ -1117,9 +1116,17 @@ def build_llsm_table_from_features(
         f0_t = float(f0[t]) if is_v else 0.0
         rd_t = float(max(0.05, min(2.95, float(rd[t]))))
 
-        # Exact libllsm2/coder.c Mel-DCT64 -> 1025-bin reconstruction (smooth, zero STFT bin jitter!)
-        log_1025 = (spec64[t] @ tabs["recon_spec64"]).astype(np.float32)
-        psd24 = np.exp(np.float32(2.0) * np.clip(log_1025, np.float32(-15.0), np.float32(6.0))).astype(np.float32)
+        # Use true 1025-bin high-res CheapTrick PSD when provided; otherwise decode spec64 on 22050 Hz axis
+        if spec_psd_1025 is not None:
+            psd22 = np.maximum(spec_psd_1025[t].astype(np.float32, copy=False), np.float32(1e-12))
+        else:
+            log_22 = (spec64[t] @ tabs22["recon_spec64"]).astype(np.float32)
+            psd22 = np.exp(np.float32(2.0) * np.clip(log_22, np.float32(-15.0), np.float32(6.0))).astype(np.float32)
+
+        # Interpolate 0..22050 Hz PSD -> 0..24000 Hz faxis24 (zero-floor above 22050 Hz)
+        psd24 = ((np.float32(1.0) - src_frac) * psd22[src_i0] + src_frac * psd22[src_i0 + 1]).astype(np.float32)
+        if np.any(over_nyq):
+            psd24[over_nyq] = np.float32(1e-10)
 
         if is_v:
             # Exact libllsm2/coder.c lines 197-216: bap_pad=[0, bap5] + <500Hz=1e-3 + 500..2000Hz ramp
@@ -1132,7 +1139,7 @@ def build_llsm_table_from_features(
             spec_noise = psd24 * full_ap
             spec_harm = psd24 * (np.float32(1.0) - full_ap)
 
-            nhar = min(120, max(3, int(math.floor((float(F_NYQ) - 50.0) / f0_t))))
+            nhar = min(120, max(3, int(math.floor((llsm_fnyq - 50.0) / f0_t))))
             r_idx = max(0, min(63, int(round((rd_t - 0.05) / (2.95 - 0.05) * 63.0))))
             h_vals = faxis24[1:] / np.float32(f0_t)
             h_pos = np.clip((h_vals - np.float32(0.02)) / np.float32(250.0 - 0.02) * np.float32(4095.0), 0.0, 4094.999)
@@ -1142,7 +1149,7 @@ def build_llsm_table_from_features(
             g_lf = (np.float32(1.0) - hf) * lf_row[h0] + hf * lf_row[h0 + 1]
 
             vt_lin = np.empty(1025, dtype=np.float32)
-            vt_lin[1:] = np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(f0_t / 11025.0)) / np.maximum(g_lf * lip_mag, np.float32(1e-6))
+            vt_lin[1:] = np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(f0_t / (0.5 * llsm_fnyq))) / np.maximum(g_lf * lip_mag, np.float32(1e-6))
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(80.0))
 
@@ -1166,7 +1173,7 @@ def build_llsm_table_from_features(
         noise_db_1025 = np.clip(np.float32(10.0) * np.log10(np.maximum(spec_noise, np.float32(1e-12))), np.float32(-120.0), np.float32(20.0))
         noise_psd_256 = np.interp(psd256_idx, idx_1025, noise_db_1025).astype(np.float32).tolist()
         is_sil = (not is_v) and (float(noise_db_1025.max()) < -92.0)
-        ndc = [0.0, 0.0, 0.0, 0.0]
+        ndc = [0.0, 0.0, 0.0, 0.0] if is_sil else [1.0, 1.0, 1.0, 1.0]
 
         llsm_frames.append(
             r2conv.R1AnalyzedFrame(
@@ -1629,7 +1636,7 @@ def build_r2_std_from_project(
             x, smp_phs, smp_bnds = trim_excess_silence(x_raw, smp.phonemes, smp.boundaries, pad_sec=0.10)
             if store_llsm:
                 v, f0, rd, sp64, bp5, cal_psd = analyze_wav_to_features(
-                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs + 1.5, return_spec_psd=True, expected_f0_hz=group_expected_f0
+                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, return_spec_psd=True, expected_f0_hz=group_expected_f0
                 )
             else:
                 v, f0, rd, sp64, bp5 = analyze_wav_to_features(
