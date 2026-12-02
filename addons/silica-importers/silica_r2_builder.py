@@ -585,38 +585,50 @@ def analyze_wav_to_features(
         # Floor log-PSD at -20.0 (-10.0 Nepers) BEFORE liftering so 8-bit LCOD72 never wastes bits on -180 dB silence!
         log_p = np.maximum(np.float32(-20.0), np.log(np.maximum(sm_p, np.float32(1e-12))))
 
-        # Stage 2: Official WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09) — eliminates metallic formant ringing
+        # Stage 2: Per-frame WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09, strict q*f0 < 0.75)
+        # Using per-frame f0[v_idx] prevents source-pitch harmonic comb leakage on vibrato/glides (fixes metallic/buzzy timbre!)
         q_sec = np.arange(1025, dtype=np.float32) / np.float32(SAMPLE_RATE)
-        q_arg = np.float32(max(float(med_f0), 175.0)) * q_sec
+        f0_lift = np.maximum(f0[v_idx], np.float32(150.0))[:, None]
+        q_arg = f0_lift * q_sec[None, :]
         lifter = np.where(
-            q_arg < 1.0,
+            q_arg < np.float32(0.75),
             np.sinc(q_arg) * (np.float32(1.18) - np.float32(0.18) * np.cos(np.float32(2.0 * np.pi) * q_arg)),
             np.float32(0.0),
         ).astype(np.float32)
-        lifter_full = np.concatenate([lifter, lifter[1023:0:-1]])
+        lifter_full = np.concatenate([lifter, lifter[:, 1023:0:-1]], axis=1)
 
         cep = np.fft.irfft(log_p, n=N_FFT, axis=1)
-        cep *= lifter_full[None, :]
+        cep *= lifter_full
         log_env = np.fft.rfft(cep, n=N_FFT, axis=1).real.astype(np.float32)
         env_v = np.exp(np.clip(log_env, np.float32(-22.0), np.float32(10.0)))
         spec_psd[v_idx] = env_v
 
-        # Vibrato-immune 5-band Spectral Flatness aperiodicity (SFM = geometric / arithmetic mean per band):
-        # unlike fixed-f0 comb filters, SFM never mistakes human vibrato/pitch drift for whisper noise!
-        p_bands = pwr_hi[v_idx, :1020].reshape(-1, 5, 204)
-        geo = np.exp(np.mean(np.log(np.maximum(p_bands, np.float32(1e-20))), axis=2))
-        ari = np.maximum(np.mean(p_bands, axis=2), np.float32(1e-20))
-        sfm = np.clip(geo / ari, np.float32(0.0), np.float32(1.0))
-        _vocal_bap_ceil = np.array([0.12, 0.55, 0.86, 0.95, 0.99], dtype=np.float32)
+        # Blended 5-band Spectral Flatness aperiodicity (2048-pt + 3*T0 pitch-adaptive window):
+        # preserves natural vocal airiness on breathy voices (e.g. Luka) without 2048-pt inter-harmonic valley buzz!
+        p_bands_hi = pwr_hi[v_idx, :1020].reshape(-1, 5, 204)
+        sfm_hi = np.clip(
+            np.exp(np.mean(np.log(np.maximum(p_bands_hi, np.float32(1e-20))), axis=2))
+            / np.maximum(np.mean(p_bands_hi, axis=2), np.float32(1e-20)),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        p_bands_v = pwr_v[:, :1020].reshape(-1, 5, 204)
+        sfm_v = np.clip(
+            np.exp(np.mean(np.log(np.maximum(p_bands_v, np.float32(1e-20))), axis=2))
+            / np.maximum(np.mean(p_bands_v, axis=2), np.float32(1e-20)),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        sfm = np.float32(0.55) * sfm_hi + np.float32(0.45) * sfm_v
+        _vocal_bap_ceil = np.array([0.14, 0.52, 0.85, 0.95, 0.99], dtype=np.float32)
         bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
 
-        # Vectorized glottal Rd in tight natural singing range [0.70, 0.95] across all registers
-        # prevents low C4 pitches from becoming soft/quiet (rd>1.15) relative to high As4 pitches
+        # Vectorized glottal Rd in natural singing range [0.85, 1.15] across all registers
         low_e = env_v[:, 10:48].mean(axis=1) + np.float32(1e-18)
         mid_e = env_v[:, 70:186].mean(axis=1) + np.float32(1e-18)
         tilt_db = np.float32(10.0) * np.log10(low_e / mid_e)
-        low_f0_warmth = np.clip((np.float32(230.0) - f0[v_idx]) / np.float32(90.0), np.float32(0.0), np.float32(1.0)) * np.float32(0.18)
-        rd[v_idx] = np.clip(np.float32(1.00) + low_f0_warmth + np.float32(0.012) * np.maximum(np.float32(0.0), tilt_db), np.float32(0.95), np.float32(1.28))
+        low_f0_warmth = np.clip((np.float32(230.0) - f0[v_idx]) / np.float32(90.0), np.float32(0.0), np.float32(1.0)) * np.float32(0.14)
+        rd[v_idx] = np.clip(np.float32(0.88) + low_f0_warmth + np.float32(0.010) * np.maximum(np.float32(0.0), tilt_db), np.float32(0.85), np.float32(1.15))
 
     # Silence frames: dead quiet -100 dB floor
     if np.any(silence_mask):
@@ -659,8 +671,8 @@ def analyze_wav_to_features(
     #    -> -17.5 dBFS in SynthV Studio Flat) guarantees IDENTICAL loudness across EVERY voice,
     #    mic, and pitch register from G2 bass to C6 soprano!
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
-    # Exact libllsm2/coder.c line 215 output RMS in dBFS (-17.5 dBFS matches Kasane Teto studio sweet spot!)
-    target_hrms_db = -10.5 + (float(target_rms_dbfs) - (-16.0))
+    # Exact libllsm2/coder.c line 215 output RMS in dBFS (-11.8 gives clean studio headroom without hot stop pops or C5-F5 strain)
+    target_hrms_db = -11.8 + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -782,20 +794,58 @@ def analyze_wav_to_features(
             spec64[_u_idx] += _u_att[:, None]
             frame_gain_np[_u_idx] += _u_att
 
-    # Timbre-preserving per-frame soft harmonic-RMS limiter (prevents transient spikes without coloring vowels)
+    # Timbre-preserving bidirectional voiced harmonic-RMS stabilizer (fixes +/-10 dB mora-to-mora
+    # loudness jumps inside multi-mora UTAU VCV WAVs & tames high-register B4/C5 formant explosions!)
     _target_hrms_np = np.float32(target_hrms_db / 8.6858896)
-    _fmt_knee = np.float32(_target_hrms_np + 0.20)
-    _fmt_head = np.float32(0.18)
+    if np.any(v_mask):
+        # Build mask of core voiced sonorant frames (exclude voiced obstruents & trailing release_taper)
+        _stab_mask = v_mask & (release_taper <= 0.01)
+        for _si, _ph in enumerate(phonemes):
+            if _ph in _VOICED_OBSTRUENTS:
+                _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+                _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+                _stab_mask[_fa:_fb] = False
+        if np.any(_stab_mask):
+            # Smooth local harmonic RMS over ~90ms (19 frames) within voiced frames so pitch/syllable
+            # loudness drifts level out smoothly without pumping consonants
+            _h_fill = np.where(_stab_mask, hrms_np_all, _target_hrms_np).astype(np.float32)
+            _w_s = np.ones(19, dtype=np.float32) / np.float32(19.0)
+            _h_sm = np.convolve(np.pad(_h_fill, 9, mode="edge"), _w_s, mode="valid").astype(np.float32)
+            # Only lift genuinely voiced audio (skip near-silent frames < target - 18 dB = -2.07 Np)
+            _active_v = _stab_mask & (hrms_np_all > (_target_hrms_np - np.float32(2.07)))
+            # 78% bidirectional pull toward target_hrms_np, clamped to [-6.5 dB, +6.5 dB] ([-0.75, +0.75] Np)
+            _raw_corr = np.where(
+                _active_v,
+                np.clip((_target_hrms_np - _h_sm) * np.float32(0.78), np.float32(-0.75), np.float32(0.75)),
+                np.float32(0.0),
+            ).astype(np.float32)
+            # Smooth gain curve across 55ms (11 frames) for zero step jumps
+            _corr_sm = np.convolve(np.pad(_raw_corr, 5, mode="edge"), np.ones(11, dtype=np.float32) / np.float32(11.0), mode="valid").astype(np.float32)
+            _corr_sm = np.where(_active_v, _corr_sm, np.float32(0.0))
+            spec64 = spec64 + _corr_sm[:, None]
+            hrms_np_all = hrms_np_all + _corr_sm
+            frame_gain_np = frame_gain_np + _corr_sm
+
+    # Final soft peak ceiling on voiced harmonic RMS (prevents any remaining transient/high-note spike)
+    _fmt_knee = np.float32(_target_hrms_np + 0.14)
+    _fmt_head = np.float32(0.14)
     over_fmt = v_mask & (hrms_np_all > _fmt_knee)
     if np.any(over_fmt):
         limited_fmt = _fmt_knee + _fmt_head * np.tanh((hrms_np_all - _fmt_knee) / _fmt_head)
         fmt_att = np.where(over_fmt, limited_fmt - hrms_np_all, np.float32(0.0))
         spec64 = spec64 + fmt_att[:, None]
+        hrms_np_all = hrms_np_all + fmt_att
         frame_gain_np = frame_gain_np + fmt_att
 
-    # Transparent high-headroom per-bin ceiling (+1.20 Np knee / +2.00 Np asymptote so high-register B4/C5 peaks never squash)
-    _bin_knee = np.float32(1.20)
-    _bin_head = np.float32(0.80)
+    # Gentle voiced HF shelf above ~4.5 kHz (Mel bins 28..63) to tame C5-F5 belt harshness/buzz without dulling consonants
+    if np.any(v_mask):
+        _hf_shelf = np.zeros(64, dtype=np.float32)
+        _hf_shelf[28:] = np.linspace(0.0, -0.35, 64 - 28, dtype=np.float32)
+        spec64[v_mask] += _hf_shelf[None, :]
+
+    # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
+    _bin_knee = np.float32(0.85)
+    _bin_head = np.float32(0.60)
     over_b = spec64 > _bin_knee
     if np.any(over_b):
         spec64 = np.where(over_b, _bin_knee + _bin_head * np.tanh((spec64 - _bin_knee) / _bin_head), spec64)

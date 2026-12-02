@@ -1969,8 +1969,9 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
         max_xf = 0.012
         frac = 0.45
 
+    min_xf = 0.0025 if shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"} else 0.006
     xf_sec = min(max_xf, frac * dur_a_last, frac * dur_b_first)
-    xf_n = int(round(max(0.006, xf_sec) * sr))
+    xf_n = int(round(max(min_xf, xf_sec) * sr))
     xf_n = max(64, min(xf_n, len(a_audio) // 3, len(b.audio) // 3))
 
     # Phase-align voiced overlaps via normalized cross-correlation over ~1.5 pitch periods
@@ -2190,11 +2191,14 @@ def _build_exact_vcv_chains_for_group(
             nxt = art_clips[pick_i]
             # If joining on a vowel and combined vowel would be short (< 135 ms), splice a 95 ms STA cushion!
             joined: Optional[_RawDDBClip] = None
-            if want_ph in _vset and want_ph in sta_by_vowel:
+            _en_diphthongs = {"ay", "ey", "oy", "aw", "ow"}
+            if want_ph in _vset and want_ph not in _en_diphthongs and want_ph in sta_by_vowel:
                 dur_a_last = cur.boundaries[-1] - cur.boundaries[-2]
                 dur_b_first = nxt.boundaries[1] - nxt.boundaries[0]
-                if dur_a_last + dur_b_first < 0.240:
-                    sta_mid = _slice_sta_core(sta_by_vowel[want_ph], target_sec=0.160)
+                # VOCALOID ARTp monophthongs are ~60% transition (verified in LUKA_V4X_ENG_Straight.ddi);
+                # insert a steady STA core whenever combined < 420ms (skip diphthongs to avoid double-gliding!)
+                if dur_a_last + dur_b_first < 0.420:
+                    sta_mid = _slice_sta_core(sta_by_vowel[want_ph], target_sec=0.140)
                     tmp = _join_two_clips(cur, sta_mid)
                     if tmp is not None:
                         joined = _join_two_clips(tmp, nxt)
@@ -2207,9 +2211,9 @@ def _build_exact_vcv_chains_for_group(
             cur = joined
             units_in_chain += 1
 
-        # Never let a chain end on a dangling non-vowel consonant (e.g. e->n->sil, o->s->sil):
-        # append 1 clean C->V unit so every V->C diphone completes into natural V->C->V!
-        if cur.phonemes[-1] not in _vset and not cur.ends_with_sil:
+        # Never let a chain end on a dangling continuant consonant (e.g. e->n->sil, o->s->sil),
+        # while still respecting _no_splice_stops so short 11ms VOCALOID stops never get smeared across V1->C->V2!
+        if cur.phonemes[-1] not in _vset and cur.phonemes[-1] not in _no_splice_stops and not cur.ends_with_sil:
             last_c = cur.phonemes[-1]
             c_cands = by_first.get(last_c) or []
             for ci in c_cands:
@@ -2219,21 +2223,22 @@ def _build_exact_vcv_chains_for_group(
                         cur = joined_close
                         break
 
-        # Protect phrase edges from Silica's 50ms trailing-silence release_taper (-17.4 dB)!
-        # If chain ends on a vowel (not a genuine V->sil fade), append a 95ms pitch-matched STA tail cushion.
+        # Protect phrase edges from Silica's 50ms trailing-silence release_taper (-17.4 dB)
+        # and ensure edge vowels have a clean steady STA tail so held notes never stretch the onset transition.
+        _en_diph_edge = {"ay", "ey", "oy", "aw", "ow"}
         end_ph = cur.phonemes[-1]
-        if end_ph in _vset and not cur.ends_with_sil and end_ph in sta_by_vowel:
-            if (cur.boundaries[-1] - cur.boundaries[-2]) < 0.220:
+        if end_ph in _vset and end_ph not in _en_diph_edge and not cur.ends_with_sil and end_ph in sta_by_vowel:
+            if (cur.boundaries[-1] - cur.boundaries[-2]) < 0.280:
                 sta_tail = _slice_sta_core(sta_by_vowel[end_ph], target_sec=0.160)
                 padded_end = _join_two_clips(cur, sta_tail)
                 if padded_end is not None:
                     cur = padded_end
 
-        # If chain starts on a short vowel (< 180ms) and isn't sil->V, prepend a 120ms STA lead cushion.
+        # Ensure leading monophthong vowels have a clean steady STA lead cushion (< 260ms).
         start_ph = cur.phonemes[0]
-        if start_ph in _vset and not cur.starts_from_sil and start_ph in sta_by_vowel:
-            if (cur.boundaries[1] - cur.boundaries[0]) < 0.180:
-                sta_lead = _slice_sta_core(sta_by_vowel[start_ph], target_sec=0.120)
+        if start_ph in _vset and start_ph not in _en_diph_edge and not cur.starts_from_sil and start_ph in sta_by_vowel:
+            if (cur.boundaries[1] - cur.boundaries[0]) < 0.260:
+                sta_lead = _slice_sta_core(sta_by_vowel[start_ph], target_sec=0.140)
                 padded_start = _join_two_clips(sta_lead, cur)
                 if padded_start is not None:
                     cur = padded_start
@@ -4215,6 +4220,13 @@ def load_utau_bank_project(
         for ent, lead_v, tgt_phs, _ in rows:
             if max_samples is not None and max_samples > 0 and total_out >= max_samples:
                 break
+            # Skip standalone UTAU vowel-release/end-breath aliases (`a R`, `o R`, `o -`):
+            # their oto window is mostly decayed silence/breath tail, which poisons `sil -> V -> sil`
+            # and causes held standalone vowels (e.g. `o`) to drop to silence mid-note!
+            if lead_v is not None and tgt_phs == ["sil"]:
+                skipped += 1
+                continue
+
             t_start = max(0.0, min(wav_dur, ent.offset))
             t_end = max(t_start, min(wav_dur, ent.end_sec(wav_dur)))
             dur = t_end - t_start
@@ -4227,6 +4239,25 @@ def load_utau_bank_project(
             if len(seg_x) < 160:
                 skipped += 1
                 continue
+
+            # Trim decayed trailing silence inside vowel-ending CV/V slices so held notes never stretch silence
+            if tgt_phs and tgt_phs[-1] in R2_JA_VOWELS and len(seg_x) > int(0.090 * sr):
+                hop_t = max(64, int(0.010 * sr))
+                nf_t = len(seg_x) // hop_t
+                if nf_t >= 6:
+                    fe_t = np.sqrt(np.mean(seg_x[: nf_t * hop_t].reshape(nf_t, hop_t) ** 2, axis=1))
+                    top_t = np.sort(fe_t)[int(nf_t * 0.50) :]
+                    med_t = float(np.median(top_t)) if len(top_t) else 0.0
+                    if med_t > 1e-4:
+                        act_t = np.flatnonzero(fe_t >= med_t * 0.14)
+                        if len(act_t) > 0:
+                            last_act_s = min(len(seg_x), int((act_t[-1] + 2) * hop_t))
+                            min_keep_s = max(int(0.060 * sr), int(round((ent.preutter - t_start + 0.045) * sr)))
+                            if min_keep_s < last_act_s < len(seg_x) - int(0.025 * sr):
+                                seg_x = seg_x[:last_act_s].copy()
+                                dur = len(seg_x) / float(sr)
+                                t_end = t_start + dur
+
             fn = min(fade_n, len(seg_x) // 4)
             if fn > 1:
                 t_f = np.linspace(0.0, math.pi, fn, dtype=np.float32)
@@ -4239,9 +4270,8 @@ def load_utau_bank_project(
             phs: List[str] = ["sil"]
             bnds: List[float] = [0.0, pad_sec]
 
-            if lead_v is not None and tgt_phs == ["sil"]:
-                phs.extend([lead_v, "sil"])
-                bnds.extend([pad_sec + dur, total_sec])
+            if False:
+                pass
             elif lead_v is not None and len(tgt_phs) == 1:
                 hint_s = ent.preutter if (t_start + 0.015 < ent.preutter < t_end - 0.015) else (t_start + dur * 0.5)
                 t_sp, _ = _henkan_find_boundary(
