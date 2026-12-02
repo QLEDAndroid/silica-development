@@ -14,13 +14,13 @@ use eframe::egui;
 
 fn load_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
+    let latin_candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
-    for path in candidates {
+    for path in latin_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "system_ui".to_owned(),
@@ -32,6 +32,32 @@ fn load_system_fonts(ctx: &egui::Context) {
                 .or_default()
                 .insert(0, "system_ui".to_owned());
             break;
+        }
+    }
+
+    // Load CJK (Japanese, Chinese, Korean) fallback fonts so kana/kanji/hanzi/hangul render crisply
+    let cjk_candidates = [
+        ("cjk_jp", r"C:\Windows\Fonts\YuGothM.ttc"),
+        ("cjk_jp2", r"C:\Windows\Fonts\meiryo.ttc"),
+        ("cjk_jp3", r"C:\Windows\Fonts\msgothic.ttc"),
+        ("cjk_zh", r"C:\Windows\Fonts\msyh.ttc"),
+        ("cjk_kr", r"C:\Windows\Fonts\malgun.ttf"),
+        ("cjk_lin", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ("cjk_lin2", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+    ];
+    for (key, path) in cjk_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(key.to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(key.to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(key.to_owned());
         }
     }
     ctx.set_fonts(fonts);

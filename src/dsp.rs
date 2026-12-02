@@ -592,7 +592,7 @@ fn analyze_and_pack_unit(
         Some(ef) if (65.0..=1050.0).contains(&ef) => ((ef * 0.65).max(65.0), (ef * 1.55).min(1050.0)),
         _ => (65.0, 1050.0),
     };
-    let mut f0 = if pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
+    let f0 = if pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
         match crate::swiftf0::estimate_f0_swiftf0(&x, n_frames, &v_mask, f0_min, f0_max) {
             Ok(s_f0) => s_f0,
             Err(_) => {
@@ -1010,7 +1010,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 }
             }
         }
-        let supports_cl = work_proj.language.to_lowercase() != "mandarin";
+        let supports_cl = matches!(work_proj.language.to_lowercase().as_str(), "japanese" | "english");
         let need_cl = supports_cl && real_cl_cnt == 0;
         let need_br = real_br_cnt == 0;
 
@@ -1023,6 +1023,9 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             let core_vowels: Vec<&str> = match work_proj.language.to_lowercase().as_str() {
                 "english" => vec!["aa", "ae", "ah", "ao", "eh", "ih", "iy", "ow", "uh", "uw"],
                 "mandarin" => vec!["a", "e", "i", "o", "u", "y"],
+                "cantonese" => vec!["a", "6", "E", "i", "O", "u", "y"],
+                "spanish" => vec!["a", "e", "i", "o", "u"],
+                "korean" => vec!["6", "e_o", "i", "o", "u", "M"],
                 _ => vec!["a", "i", "u", "e", "o", "N"],
             };
             let mut added_syn = 0usize;

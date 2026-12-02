@@ -124,10 +124,25 @@ pub fn zh_xsampa_ude_57() -> [&'static str; 57] {
     ]
 }
 
+pub fn yue_xsampa_ude() -> Vec<&'static str> {
+    vec!["a", "&", "A", "Q", "{", "6", "E", "9", "3", "V", "O", "8", "e", "2", "@", "7", "o", "I", "U", "i", "y", "1", "}", "M", "u", "3`", "i`", "N=", "m=", "au", "ai", "ei", "ou", "@u", "oi", "ia", "ie", "iu", ":i", ":u", "m", ":m", "F", "n", ":n", "J", "N", "N\\", ":N", "p", "ph", ":p_}", "b", "t", "th", ":t_}", "d", "k", "kh", ":k_}", "g", "?", "p\\", "B", "f", "v", "T", "D", "s", "z", "S", "Z", "s`", "z`", "C", "r\\`", "j", "M\\", "x", "R", "h", "r", "rr", "4", "l", "l\\", "L", "w", "H", "s\\", "tsh", "ts", "tSh", "tS", "ts\\h", "ts\\", "kw", "kwh", "tSw", "dZw", "l\\'", "k'", "p'", "d'", "t'", "n'", "h'", "m'", "g'", "b'", "r'", "pau", "sil", "cl", "br"]
+}
+
+pub fn es_xsampa_ude() -> Vec<&'static str> {
+    vec!["a.", "&.", "A.", "Q.", "{.", "6.", "E.", "9.", "3.", "V.", "O.", "8.", "e.", "2.", "@.", "7.", "o.", "I.", "U.", "i.", "y.", "1.", "}.", "M.", "u.", "3`.", "i`.", "N=.", "m=.", "au.", "ai.", "ei.", "ou.", "@u.", "oi.", "ia.", "ie.", "iu.", ":i.", ":u.", "m.", ":m.", "F.", "n.", ":n.", "J.", "N.", "N\\.", ":N.", "p.", "ph.", ":p.", "b.", "t.", "th.", ":t.", "d.", "k.", "kh.", ":k.", "g.", "?.", "p\\.", "B.", "f.", "v.", "T.", "D.", "s.", "z.", "S.", "Z.", "s`.", "z`.", "C.", "r\\`.", "j.", "M\\.", "x.", "R.", "h.", "r.", "rr.", "4.", "l.", "l\\.", "L.", "w.", "H.", "s\\.", "ts.", "dz.", "tS.", "dZ.", "ts\\.", "dz\\.", "kw.", "kwh.", "tSw.", "dZw.", "l\\'.", "k'.", "p'.", "d'.", "t'.", "n'.", "h'.", "m'.", "g'.", "b'.", "r'.", "a", "e", "i", "o", "u", "U", "I", "y", "ll", "b", "B", "d", "D", "g", "k", "p", "t", "l", "rr", "r", "m", "n", "N", "J", "f", "s", "C", "sh", "ch", "x", "pau", "sil", "cl", "br"]
+}
+
+pub fn ko_xsampa_ude() -> Vec<&'static str> {
+    vec!["4", "6", "b", "d", "dz\\", "e_o", "g", "h", "i", "j", "ts\\h", "k", "k_t", "l", "M", "M_", "m", "n", "N", "o", "p", "p_t", "s", "s_t", "t", "t_t", "ts\\_h", "u", "V", "w", "pau", "sil", "cl"]
+}
+
 pub fn ude_phones_for_language(language: &str) -> Vec<&'static str> {
     match language.to_lowercase().as_str() {
         "english" => en_arpabet_ude_47().to_vec(),
         "mandarin" => zh_xsampa_ude_57().to_vec(),
+        "cantonese" => yue_xsampa_ude(),
+        "spanish" => es_xsampa_ude(),
+        "korean" => ko_xsampa_ude(),
         _ => jp_romaji_ude_41().to_vec(),
     }
 }
@@ -502,10 +517,17 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
 
 pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Result<VoiceProject, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create project folder: {e}"))?;
-    let (language, phoneset) = if language_label.to_lowercase().contains("english") {
+    let low_l = language_label.to_lowercase();
+    let (language, phoneset) = if low_l.contains("english") {
         ("english".to_string(), "arpabet".to_string())
-    } else if language_label.to_lowercase().contains("mandarin") {
+    } else if low_l.contains("mandarin") {
         ("mandarin".to_string(), "xsampa".to_string())
+    } else if low_l.contains("cantonese") {
+        ("cantonese".to_string(), "xsampa".to_string())
+    } else if low_l.contains("spanish") {
+        ("spanish".to_string(), "xsampa".to_string())
+    } else if low_l.contains("korean") {
+        ("korean".to_string(), "xsampa".to_string())
     } else {
         ("japanese".to_string(), "romaji".to_string())
     };

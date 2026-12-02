@@ -522,7 +522,7 @@ impl SilicaStudioApp {
                         .selected_text(&self.addon_language)
                         .width(100.0)
                         .show_ui(ui, |ui| {
-                            for lang in ["auto", "japanese", "english", "mandarin"] {
+                            for lang in ["auto", "japanese", "english", "mandarin", "cantonese", "spanish", "korean"] {
                                 ui.selectable_value(&mut self.addon_language, lang.to_string(), lang);
                             }
                         });
@@ -1299,7 +1299,7 @@ impl eframe::App for SilicaStudioApp {
                                     .selected_text(&self.wizard_language)
                                     .width(280.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for opt in ["Japanese / Romaji", "English / Arpabet", "Mandarin / X-SAMPA"] {
+                                        for opt in ["Japanese / Romaji", "English / Arpabet", "Mandarin / X-SAMPA", "Cantonese / X-SAMPA", "Spanish / X-SAMPA", "Korean / X-SAMPA"] {
                                             ui.selectable_value(&mut self.wizard_language, opt.to_string(), opt);
                                         }
                                     });
