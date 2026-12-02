@@ -135,6 +135,7 @@ pub struct SvpPreviewState {
     pub rendered: Option<RenderedPreview>,
     pub render_rx: Option<Receiver<Result<RenderedPreview, String>>>,
     pub is_rendering: bool,
+    pub render_bars: String,
     pub status_msg: String,
     pub addon_dir: Option<PathBuf>,
 }
@@ -167,6 +168,7 @@ impl Default for SvpPreviewState {
             rendered: None,
             render_rx: None,
             is_rendering: false,
+            render_bars: String::new(),
             status_msg: "Open an .svp project and select a .nofs voicebank to preview.".to_string(),
             addon_dir: None,
         }
@@ -386,14 +388,20 @@ pub fn parse_svp_file(path: &Path) -> Result<SvpDocument, String> {
 fn read_configured_r2_engine(addon_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = addon_dir?;
     let cfg_path = dir.join("config.json");
-    let raw = std::fs::read_to_string(cfg_path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let ep = val.get("r2_engine_path").and_then(|v| v.as_str())?.trim();
-    if ep.is_empty() {
-        return None;
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(ep) = val.get("r2_engine_path").and_then(|v| v.as_str()) {
+                let p = PathBuf::from(ep.trim());
+                if !ep.trim().is_empty() && p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
     }
-    let p = PathBuf::from(ep);
-    if p.is_file() { Some(p) } else { None }
+    // Auto-detect bundled rynthv-synth binary if placed inside addons/silica-preview/
+    let auto_name = if cfg!(target_os = "windows") { "rynthv-synth.exe" } else { "rynthv-synth" };
+    let cand = dir.join(auto_name);
+    if cand.is_file() { Some(cand) } else { None }
 }
 
 fn write_wav_f32_pcm16(path: &Path, samples: &[f32], sr: u32) -> Result<(), String> {
@@ -1066,19 +1074,12 @@ fn render_real_nofs_track(
         }
     }
 
-    // Studio loudness normalization: target -16 dBFS RMS, cap peaks at 0.70 (-3.1 dBFS)
+    // Studio loudness normalization (-3.0 dBFS peak ceiling)
     let peak = pcm.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
     if peak > 1e-4 {
-        let sum_sq: f64 = pcm.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let rms = (sum_sq / pcm.len().max(1) as f64).sqrt() as f32;
-        let target_rms = 10.0_f32.powf(-16.0 / 20.0);
-        let mut gain = if rms > 1e-6 { (target_rms / rms).min(6.0) } else { 1.0 };
-        let peak_after = peak * gain;
-        if peak_after > 0.70 {
-            gain *= 0.70 / peak_after;
-        }
+        let norm = (0.72 / peak).min(6.0);
         for v in &mut pcm {
-            *v = (*v * gain).clamp(-0.70, 0.70);
+            *v = (*v * norm).clamp(-0.98, 0.98);
         }
     }
 
@@ -1121,14 +1122,36 @@ fn render_hybrid_track(
     if let (Some(engine), Some(nofs_path)) = (read_configured_r2_engine(addon_dir.as_deref()), voice_nofs.as_ref()) {
         if nofs_path.is_file() {
             let score_path = std::env::temp_dir().join("silica_studio_score.json");
+            let lang_str = loaded_voice
+                .as_ref()
+                .map(|v| v.language.clone())
+                .unwrap_or_else(|| "japanese".to_string());
+            let mut rynth_notes = Vec::new();
+            let mut cursor_t = notes[0].start_sec;
+            for n in &notes {
+                if n.start_sec > cursor_t + 0.02 {
+                    rynth_notes.push(serde_json::json!({
+                        "duration_seconds": n.start_sec - cursor_t,
+                        "pitch": n.pitch as f64,
+                        "phones": [{"language": lang_str, "token": "sil"}]
+                    }));
+                }
+                let phs = note_to_phonemes(n, &lang_str);
+                let ph_objs: Vec<Value> = phs
+                    .iter()
+                    .map(|p| serde_json::json!({"language": lang_str, "token": p}))
+                    .collect();
+                rynth_notes.push(serde_json::json!({
+                    "duration_seconds": (n.end_sec - n.start_sec).max(0.02),
+                    "pitch": n.pitch as f64,
+                    "phones": ph_objs
+                }));
+                cursor_t = n.end_sec;
+            }
             let score_json = serde_json::json!({
-                "notes": notes.iter().map(|n| serde_json::json!({
-                    "start_sec": n.start_sec,
-                    "dur_sec": (n.end_sec - n.start_sec).max(0.02),
-                    "pitch": n.pitch,
-                    "lyric": n.lyric,
-                    "phonemes": n.phonemes
-                })).collect::<Vec<_>>()
+                "start_seconds": 0.0,
+                "visible_begin_seconds": 0.0,
+                "notes": rynth_notes
             });
             if std::fs::write(&score_path, score_json.to_string()).is_ok() {
                 if let Ok(st) = Command::new(&engine)
@@ -1264,7 +1287,18 @@ impl SvpPreviewState {
         let Some(tr) = doc.tracks.get(self.active_track) else {
             return;
         };
-        let notes = tr.notes.clone();
+        let bars_trim = self.render_bars.trim();
+        let notes: Vec<SvpNote> = if bars_trim.is_empty() {
+            tr.notes.clone()
+        } else {
+            let (b0, b1) = if let Some((a, b)) = bars_trim.split_once('-') {
+                (a.trim().parse::<i32>().unwrap_or(1), b.trim().parse::<i32>().unwrap_or(9999))
+            } else {
+                let x = bars_trim.parse::<i32>().unwrap_or(1);
+                (x, x)
+            };
+            tr.notes.iter().filter(|n| n.bar >= b0 && n.bar <= b1).cloned().collect()
+        };
         let params = tr.params.clone();
         let voice_nofs = self.voice_nofs.clone();
         let loaded_voice = self.loaded_voice.clone();
@@ -1451,6 +1485,8 @@ impl SvpPreviewState {
                     }
                 }
 
+                ui.label(RichText::new("Bars:").small().weak());
+                ui.add(egui::TextEdit::singleline(&mut self.render_bars).hint_text("all (e.g. 5-8)").desired_width(78.0));
                 if ui.add_enabled(self.doc.is_some(), egui::Button::new("Fit Notes")).clicked() {
                     self.fit_to_active_track();
                 }

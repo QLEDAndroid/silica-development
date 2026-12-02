@@ -660,7 +660,7 @@ def analyze_wav_to_features(
     #    mic, and pitch register from G2 bass to C6 soprano!
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
     # Exact libllsm2/coder.c line 215 output RMS in dBFS (-17.5 dBFS matches Kasane Teto studio sweet spot!)
-    target_hrms_db = -13.5 + (float(target_rms_dbfs) - (-16.0))
+    target_hrms_db = -10.5 + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -743,8 +743,8 @@ def analyze_wav_to_features(
 
         _p_unv = _plosive_mask & _unv_all
         if np.any(_p_unv):
-            spec64[_p_unv] += np.float32(0.45)
-            frame_gain_np[_p_unv] += np.float32(0.45)
+            spec64[_p_unv] += np.float32(0.65)
+            frame_gain_np[_p_unv] += np.float32(0.65)
 
         _f_unv = _soft_fric_mask & _unv_all
         if np.any(_f_unv):
@@ -787,6 +787,13 @@ def analyze_wav_to_features(
     if np.any(over_b):
         spec64 = np.where(over_b, _bin_knee + _bin_head * np.tanh((spec64 - _bin_knee) / _bin_head), spec64)
 
+    # Protect English diphthong glides (oy/ay/ey/ow/aw like "boy") from early release cutoff
+    if np.any(release_taper > 0.0):
+        for _si, _ph in enumerate(phonemes):
+            if _ph in ("oy", "ay", "ey", "ow", "aw"):
+                _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+                _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+                release_taper[_fa:_fb] *= np.float32(0.35)
     # Smooth release fade into trailing silence
     if np.any(release_taper > 0.0):
         spec64 = np.maximum(np.float32(-12.0), spec64 - (np.float32(2.0) * release_taper)[:, None])

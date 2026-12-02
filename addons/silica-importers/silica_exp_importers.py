@@ -1903,8 +1903,8 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
         max_xf = 0.030
         frac = 0.60
     elif shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
-        max_xf = 0.006
-        frac = 0.30
+        max_xf = 0.0035
+        frac = 0.22
     else:
         max_xf = 0.012
         frac = 0.45
