@@ -741,22 +741,35 @@ def analyze_wav_to_features(
             elif _ph in ("s", "sh"):
                 _sibilant_mask[_fa:_fb] = True
 
+        # Adaptive target-band consonant balancing (bank-agnostic: works identically on Miku, Rin, JP, EN, ZH)
         _p_unv = _plosive_mask & _unv_all
         if np.any(_p_unv):
-            spec64[_p_unv] += np.float32(0.65)
-            frame_gain_np[_p_unv] += np.float32(0.65)
+            # Only lift muffled/soft plosives up toward -4.80 Np floor (never over-boosts already-crisp banks!)
+            _p_idx = np.flatnonzero(_p_unv)
+            _p_mean = np.mean(spec64[_p_idx], axis=1)
+            _p_lift = np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.75))
+            spec64[_p_idx] += _p_lift[:, None]
+            frame_gain_np[_p_idx] += _p_lift
 
         _f_unv = _soft_fric_mask & _unv_all
         if np.any(_f_unv):
-            _f_deess = np.linspace(0.0, -0.85, 64, dtype=np.float32)
-            spec64[_f_unv] += (np.float32(-0.65) + _f_deess)[None, :]
-            frame_gain_np[_f_unv] -= np.float32(0.65)
+            # Gently cap harsh f/th bursts above -5.30 Np + soft HF de-ess
+            _f_idx = np.flatnonzero(_f_unv)
+            _f_mean = np.mean(spec64[_f_idx], axis=1)
+            _f_cut = np.clip(np.float32(-5.30) - _f_mean, np.float32(-0.90), np.float32(0.0))
+            _f_deess = np.linspace(0.0, -0.60, 64, dtype=np.float32)
+            spec64[_f_idx] += _f_cut[:, None] + _f_deess[None, :]
+            frame_gain_np[_f_idx] += _f_cut
 
         _s_unv = _sibilant_mask & _unv_all
         if np.any(_s_unv):
-            _s_deess = np.linspace(0.0, -0.55, 64, dtype=np.float32)
-            spec64[_s_unv] += (np.float32(-0.25) + _s_deess)[None, :]
-            frame_gain_np[_s_unv] -= np.float32(0.25)
+            # Gently cap sibilant s/sh blasts above -4.60 Np + mild HF de-ess
+            _s_idx = np.flatnonzero(_s_unv)
+            _s_mean = np.mean(spec64[_s_idx], axis=1)
+            _s_cut = np.clip(np.float32(-4.60) - _s_mean, np.float32(-0.70), np.float32(0.0))
+            _s_deess = np.linspace(0.0, -0.40, 64, dtype=np.float32)
+            spec64[_s_idx] += _s_cut[:, None] + _s_deess[None, :]
+            frame_gain_np[_s_idx] += _s_cut
 
         _u_mean = np.mean(spec64[_unv_all], axis=1)
         _u_knee = np.float32(-4.25)

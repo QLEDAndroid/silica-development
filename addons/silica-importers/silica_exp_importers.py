@@ -2739,6 +2739,13 @@ def load_vocaloid_ddb_project(
             if kind == "art" and len(r2_phs) == 2 and r2_phs[0] == r2_phs[1] and r2_phs[0] not in _active_vowels and r2_phs[0] != "sil":
                 skipped += 1
                 continue
+            # English light-L vs dark-L separation: never let coda dark-L (`l0`/`5`) overwrite onset `l -> V`
+            # (fixes Miku V4 English "love" slurring into "lerv" while preserving coda "all"/"fall"/"tell")
+            if is_english and kind == "art" and len(raw_phs) >= 2 and len(r2_phs) >= 2:
+                _r0 = raw_phs[0].strip().lstrip("^")
+                if _r0 in ("l0", "5") and r2_phs[1] in R2_EN_VOWELS:
+                    skipped += 1
+                    continue
 
             if kind == "art":
                 snd_off = int(info["snd_offset"])
