@@ -65,6 +65,7 @@ pub struct SilicaStudioApp {
     addon_temp_dir: String,
     addon_export_sfpk: bool,
     addon_store_llsm: bool,
+    addon_create_project: bool,
     addon_running: bool,
     addon_rx: Option<Receiver<AddonEvent>>,
 
@@ -140,6 +141,7 @@ impl SilicaStudioApp {
             addon_temp_dir: String::new(),
             addon_export_sfpk: true,
             addon_store_llsm: false,
+            addon_create_project: false,
             addon_running: false,
             addon_rx: None,
             undo_stack: Vec::new(),
@@ -741,6 +743,8 @@ impl SilicaStudioApp {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.addon_export_sfpk, "Export .sfpk");
                     ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode");
+                    ui.checkbox(&mut self.addon_create_project, "Create Project")
+                        .on_hover_text("Export an editable Silica Creator project folder (.wav + .lab) to manually adjust boundaries");
                 });
 
                 ui.add_space(6.0);
@@ -758,9 +762,13 @@ impl SilicaStudioApp {
                     self.addon_rx = Some(rx);
                     self.addon_running = true;
                     self.show_console = true;
+                    let mut run_mode = mode;
+                    if self.addon_create_project {
+                        run_mode.extra_args.push("--export-project-only".to_string());
+                    }
                     run_addon_async(
                         addon,
-                        mode,
+                        run_mode,
                         PathBuf::from(self.addon_input_path.trim()),
                         PathBuf::from(self.addon_output_path.trim()),
                         self.addon_voice_name.clone(),

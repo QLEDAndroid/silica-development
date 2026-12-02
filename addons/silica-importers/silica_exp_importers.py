@@ -4380,6 +4380,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_voc.add_argument("--language", choices=("auto", "japanese", "english", "mandarin"), default="auto", help="VOCALOID language (default: auto-detect Japanese romaji vs English arpabet)")
     p_voc.add_argument("--reconstruct", action="store_true", help="Opt-in experimental WSOLA reclist reconstruction for --ddi (default: direct exact .ddi/.ddb extraction)")
     p_voc.add_argument("--no-reconstruct", action="store_true", help=argparse.SUPPRESS)
+    p_voc.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder without building .nofs")
     _add_common_build_args(p_voc)
 
     p_utau = sub.add_parser("utau", help="Convert UTAU voicebank folder (oto.ini + prefix.map + wavs) directly to R2 STD using Henkan + full-WAV VCV autolabeling")
@@ -4454,6 +4455,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_samples=args.max_samples,
                 )
             detected_vcolors = None
+            if getattr(args, "export_project_only", False):
+                out_p = Path(args.output)
+                base_p = out_p.with_suffix("") if out_p.suffix.lower() == ".nofs" else out_p
+                proj_export_dir = base_p.parent / f"{base_p.name}_Project"
+                proj_export_dir.mkdir(parents=True, exist_ok=True)
+                for gname in proj.groups_order:
+                    gdir = proj_export_dir / gname
+                    gdir.mkdir(parents=True, exist_ok=True)
+                    for smp in proj.samples_by_group.get(gname, []):
+                        shutil.copy2(smp.wav_path, gdir / f"{smp.sample_id}.wav")
+                        lab_lines = []
+                        for bi, ph in enumerate(smp.phonemes):
+                            t0 = int(round(smp.boundaries[bi] * 1e7))
+                            t1 = int(round(smp.boundaries[bi + 1] * 1e7))
+                            lab_lines.append(f"{t0} {t1} {ph}")
+                        (gdir / f"{smp.sample_id}.lab").write_text("\n".join(lab_lines) + "\n", encoding="utf-8")
+                meta = {
+                    "name": args.name or proj.name,
+                    "version": args.version,
+                    "language": proj.language,
+                    "phoneset": proj.phoneset,
+                    "default_group": proj.groups_order[0] if proj.groups_order else "C4",
+                }
+                (proj_export_dir / "project.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                total_smps = sum(len(v) for v in proj.samples_by_group.values())
+                print(f"[VOCALOID] Exported editable Silica Creator project ({len(proj.groups_order)} groups, {total_smps} takes) -> {proj_export_dir}")
+                return 0
         else:
             proj_export_dir = None
             if getattr(args, "export_project_only", False):

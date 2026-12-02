@@ -27,18 +27,6 @@
       "file_filter_name": "",
       "file_filter_exts": [],
       "extra_args": []
-    },
-    {
-      "id": "utau_project",
-      "label": "UTAU -> Editable Project (.wav + .lab)",
-      "subcommand": "utau",
-      "input_flag": "--bank",
-      "input_kind": "dir",
-      "file_filter_name": "",
-      "file_filter_exts": [],
-      "extra_args": [
-        "--export-project-only"
-      ]
     }
   ],
   "ui_buttons": [
