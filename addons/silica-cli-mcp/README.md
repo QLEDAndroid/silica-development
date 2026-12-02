@@ -1,32 +1,29 @@
 # Silica Creator — Headless CLI & MCP Addon (`silica-cli`)
 
-A standalone companion console binary for automating **Silica Creator** from terminals, scripts, and AI agents (Claude Desktop, Cursor, Windsurf, Gemini CLI) without touching or bloating the main desktop GUI (`silica-creator.exe`).
+Standalone console binary for automating **Silica Creator** from terminals, scripts, and AI agents (Claude Desktop, Cursor, Windsurf, Gemini CLI), plus native **Addons** menu shortcuts inside Silica Creator GUI via `addon.json` v2.
 
-## Quick CLI Examples
+## CLI Examples
 
 ```powershell
-# Inspect project structure & warnings
+# Project & label diagnostics
 silica-cli inspect "D:\Voicebanks\Otomachi Una" --json
-
-# Check phoneme coverage & missing phonemes
+silica-cli warnings "D:\Voicebanks\Otomachi Una" --limit 50
 silica-cli coverage "D:\Voicebanks\Otomachi Una"
-
-# Diagnose a single take (loudness, silence padding, labels)
+silica-cli sanitize-preview "D:\Voicebanks\Otomachi Una"
 silica-cli sample-info "D:\Voicebanks\Otomachi Una" "C4" "C41_01_sample"
 
-# Build headlessly with SwiftF0 ONNX + .sfpk export
+# Build & inspect .nofs
 silica-cli build "D:\Voicebanks\Otomachi Una" --out "D:\Out\Otomachi_Una_STD.nofs" --pitch swiftf0 --threads 8
-
-# Inspect a compiled .nofs archive
 silica-cli inspect-nofs "D:\Out\Otomachi_Una_STD.nofs" --json
 
-# List & run external addons (VOCALOID / UTAU)
-silica-cli addons list
+# Render & analyze .SVP preview (via addons/silica-preview)
+silica-cli preview-svp --svp "D:\Songs\test.svp" --voice "D:\Out\Otomachi_Una_STD.nofs" --out "D:\Out\preview.wav" --bars 1-8 --json
+silica-cli analyze-wav "D:\Out\preview.wav" --json
 ```
 
-## Connect to an AI Agent (MCP)
+## MCP Server (`silica-cli mcp`)
 
-Add this block to your MCP client config (e.g. Claude Desktop `claude_desktop_config.json`, Cursor `.cursor/mcp.json`, or Gemini CLI `~/.gemini/settings.json`):
+Add to your MCP client config (Claude Desktop, Cursor, or Gemini CLI):
 
 ```json
 {
@@ -39,8 +36,9 @@ Add this block to your MCP client config (e.g. Claude Desktop `claude_desktop_co
 }
 ```
 
-### Exposed MCP Tools (13)
-- `inspect_project`, `list_warnings`, `check_coverage`, `sanitize_preview`
-- `inspect_sample`, `edit_sample_labels`, `draft_labels`
-- `build_voicebank`, `import_nofs`, `import_s5l`, `inspect_nofs`
-- `list_addons`, `run_addon`
+### Exposed MCP Tools (15)
+- **Project & QA:** `inspect_project`, `list_warnings`, `check_coverage`, `sanitize_preview`, `inspect_sample`
+- **Label Editing:** `edit_sample_labels`, `draft_labels`
+- **Build & Import:** `build_voicebank`, `import_nofs`, `import_s5l`, `inspect_nofs`
+- **External Addons:** `list_addons`, `run_addon`
+- **Preview & Render QA:** `render_svp_preview`, `analyze_render`

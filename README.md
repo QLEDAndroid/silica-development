@@ -1,23 +1,32 @@
-# Silica Creator (v0.3.0)
+# Silica Creator (v0.9.7)
 
-Native Rust desktop application for building **100% donor-free Synthesizer V Studio R2 Standard (`.nofs` v10 + Flat Manager `.sfpk`)** voicebanks from SVDBCreator (`.s5db`) or `.wav` + `.lab` projects, with a waveform/spectrogram phoneme boundary editor and an isolated external addon host.
+Native Rust desktop editor, donor-free voicebank compiler, and extensible addon platform for **Synthesizer V Studio R2 Standard (`.nofs` v10 + `.sfpk`)** voicebanks.
 
-## Architecture
-- **Core App (`src/`)**: Pure Rust (`eframe`/`egui`, `rayon`, `rustfft`, `hound`, `rodio`, `zip`). Contains zero UTAU or VOCALOID importer code.
-  - Updated v0.3.0 DSP & `.nofs` engine: calibrated `bap5` floor `[0.015, 0.22, 0.58, 0.82, 0.95]`, center-outward `group_priority`, and balanced `+12 st` pitch-shift `pt_model` (`-7.0 dB` gain / `-1.5 dB` hi-mid softening).
-- **External Addon Host (`src/addons.rs`)**: Dynamically discovers optional addons placed in `./addons/<addon-name>/addon.json` next to `silica-studio.exe` and streams build logs into the console.
-- **Optional External Addon (`addons/silica-importers/`)**: Packaged separately by CI (`Silica-Importers-Addon.zip`). Supports UTAU (`oto.ini`) and native VOCALOID (`.ddi` + `.ddb`) imports for Japanese, English, and Mandarin.
+> **Repository Note:** This private repository (`silica-development`) hosts both the core desktop application and private companion addons during active development. Public releases will ship strictly the core editor and open addon SDK.
 
-## Building Windows `.exe` via GitHub Actions
-Push this repository to GitHub (private or public) on `main`, or trigger **Actions -> Build Silica Studio (.exe & Addons) -> Run workflow**.
+## Key Features
 
-When the workflow finishes, download from **Artifacts**:
-1. **`Silica-Studio-Windows-x64`** — contains `silica-studio.exe` (pure core app).
-2. **`Silica-Importers-Addon`** — optional external addon; unzip its `addons/` folder next to `silica-studio.exe` and click **Addons -> Reload** inside the app (requires Python 3 on PATH).
+- **6 Supported Languages:** Japanese (`romaji`, 41/42), English (`arpabet`, 47/48), Mandarin (`xsampa`, 57/59), Cantonese (`xsampa`, 115), Spanish (`xsampa`, 145), and Korean (`xsampa`, 33).
+- **100% Donor-Free Native Rust Compiler:** Multi-threaded (Rayon) acoustic analysis, built-in **SwiftF0 Neural ONNX** pitch estimator (`Harmonic Refined` and `Native YIN` also selectable), automatic leading/trailing silence trimming with label boundary alignment, voice-color prefix isolation (e.g., `SG_C4` stays separate from `C4`), nearest-neighbor backfill, and `-16.0 dBFS` studio loudness targeting.
+- **Annotation Editor:** Split waveform/spectrogram timeline, F0 pitch curve overlay, CJK system font fallback, Undo/Redo, coverage checker, batch filename label drafting, native `.nofs` (compressed & uncompressed) and `.s5l` importers, and one-click **Copy All** Build Log.
+- **Addon Platform v2 (`addons/*/addon.json`):** Isolated subprocess addons can natively inject toolbar/menu/File-Import/Startup-Wizard buttons, runtime UI themes (**Settings → Theme**), and lifecycle hooks (`on_build_complete`) while keeping core Silica Creator safe.
 
-Tagging a commit (e.g., `git tag v0.3.0 && git push origin v0.3.0`) also publishes both `.zip` files as a GitHub Release.
+## Companion Addons (Private Dev)
 
-## Local Build
+| Addon | Folder | Highlights |
+|---|---|---|
+| **External Importers** | `addons/silica-importers/` | Direct VOCALOID (`.ddi`/`.ddb`) & UTAU (`oto.ini`) import across all 6 languages; appears natively in **File** and **Startup Wizard**. |
+| **Headless CLI & MCP** | `addons/silica-cli-mcp/` | Standalone `silica-cli` console binary + 15-tool JSON-RPC 2.0 `stdio` MCP server for AI agents (Claude Desktop, Cursor, Gemini CLI). |
+| **Hybrid `.SVP` Previewer** | `addons/silica-preview/` | Lightweight SynthV-style `.svp` piano-roll UI + hybrid renderer (local R2 engine or built-in concatenative/formant fallback) + audio QA metrics + 2 themes. |
+
+## Building from Source
+
 ```bash
-cargo build --release
+# Build Desktop GUI
+cargo build --release --bin silica-studio
+
+# Build Headless CLI & MCP Server
+cargo build --release --bin silica-cli
 ```
+
+See `docs/ARCHITECTURE.md`, `docs/ADDONS.md`, and `AGENTS.md` for full technical documentation.

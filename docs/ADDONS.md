@@ -1,128 +1,78 @@
-# Silica Studio Addon SDK & Developer Guide
+# Silica Creator — Addon Platform v2 SDK
 
-Silica Studio uses a **strictly decoupled, open-source external addon architecture**. Anyone can build, share, and install custom voicebank importers, preprocessors, or converters in **any language** (Python, Rust, C/C++, Go, C#, etc.) without modifying or recompiling Silica Studio itself.
+Silica Creator discovers addons automatically from `addons/<addon-folder>/addon.json` (next to `Silica-Creator.exe` or in the current working directory). All addons run in **isolated subprocesses**—a failing addon can never crash core Silica Creator.
 
----
+## Manifest v2 Schema (`addon.json`)
 
-## 1. How Addon Discovery Works
-At startup—and whenever a user clicks **Addons -> Reload**—Silica Studio (`src/addons.rs`) scans the `addons/` folder next to `silica-studio.exe` (or the current working directory):
-
-```text
-Silica-Studio/
-├── silica-studio.exe
-└── addons/
-    ├── silica-importers/
-    │   ├── addon.json
-    │   └── silica_exp_importers.py
-    └── my-custom-addon/
-        ├── addon.json
-        └── my_tool.exe          # or my_script.py
-```
-
-Every subfolder inside `addons/` that contains a valid `addon.json` is automatically registered in the **External Addons** window (deduplicated by `id`, sorted alphabetically by `name`).
-
----
-
-## 2. `addon.json` Manifest Schema
-
-Create an `addon.json` file in your addon folder:
+Existing v1 manifests remain 100% compatible; all v2 fields (`ui_buttons`, `themes`, `hooks`) are optional.
 
 ```json
 {
-  "id": "my-custom-importer",
-  "name": "My Custom Importer",
+  "id": "my-addon",
+  "name": "My Custom Addon",
   "version": "1.0.0",
-  "description": "Imports .myformat voicebanks into SynthV R2 STD (.nofs / .sfpk).",
+  "description": "What this addon does.",
   "runner": "python",
   "entry": "main.py",
-  "modes": [
+  "modes": [],
+  "ui_buttons": [
     {
-      "id": "import_file",
-      "label": "Import .myformat File",
-      "subcommand": "import",
-      "input_flag": "--input",
-      "input_kind": "file",
-      "file_filter_name": "MyFormat Bank (.myformat)",
-      "file_filter_exts": ["myformat"],
-      "extra_args": []
-    },
+      "id": "my_btn",
+      "label": "Run Tool",
+      "placement": "toolbar",
+      "tooltip": "Hover help text",
+      "color_hex": "#3B82F6",
+      "args": ["run", "--project", "{project_dir}", "--voice", "{last_nofs}"],
+      "detached": true,
+      "open_mode_id": ""
+    }
+  ],
+  "themes": [
     {
-      "id": "import_folder",
-      "label": "Import Folder Project",
-      "subcommand": "import-dir",
-      "input_flag": "--input-dir",
-      "input_kind": "dir",
-      "file_filter_name": "",
-      "file_filter_exts": [],
-      "extra_args": ["--strict"]
+      "id": "custom-dark",
+      "name": "Custom Dark",
+      "dark": true,
+      "panel_bg": "#181B22",
+      "window_bg": "#1F242E",
+      "extreme_bg": "#111419",
+      "accent": "#3B82F6",
+      "text": "#E5E9F0",
+      "widget_bg": "#272D3A",
+      "widget_hover": "#343C4E",
+      "widget_active": "#3B82F6"
+    }
+  ],
+  "hooks": [
+    {
+      "event": "on_build_complete",
+      "args": ["post-build", "--voice", "{last_nofs}"],
+      "detached": false
     }
   ]
 }
 ```
 
-### Top-Level Fields
-| Field | Type | Required | Description |
-| :--- | :--- | :---: | :--- |
-| `id` | `string` | Yes | Unique slug for your addon (e.g., `"my-custom-importer"`). |
-| `name` | `string` | Yes | Human-readable display name shown in the Addon dropdown. |
-| `version` | `string` | Yes | SemVer string (e.g., `"1.0.0"`). |
-| `description` | `string` | Yes | Short summary displayed below the selector. |
-| `runner` | `string` | Yes | `"python"` (runs `python <entry>` on Windows / `python3 <entry>` on Linux/macOS) or `"exe"` (executes `<entry>` directly as a native binary). |
-| `entry` | `string` | Yes | Path to the entry script or executable, relative to your addon folder. |
-| `modes` | `array` | Yes | One or more runnable modes shown in the Mode dropdown. |
+## Placement Options (`ui_buttons[].placement`)
 
-### `modes[]` Fields
-| Field | Type | Required | Description |
-| :--- | :--- | :---: | :--- |
-| `id` | `string` | Yes | Unique mode identifier within this addon. |
-| `label` | `string` | Yes | Label shown in the Mode dropdown. |
-| `subcommand` | `string` | Yes | First positional argument passed to your entry script/binary. |
-| `input_flag` | `string` | Yes | CLI flag preceding the user's chosen input path (e.g., `"--input"`, `"--ddi"`, `"--input-dir"`). |
-| `input_kind` | `string` | Yes | `"file"` (opens a file picker) or `"dir"` (opens a folder picker). |
-| `file_filter_name` | `string` | No | Display label for the file picker filter (used when `input_kind` is `"file"`). |
-| `file_filter_exts` | `string[]` | No | Allowed extensions without leading dots (e.g., `["ddi"]`, `["zip", "wav"]`). |
-| `extra_args` | `string[]` | No | Optional fixed CLI flags always appended for this mode. |
+| Placement | Where it appears |
+|---|---|
+| `"toolbar"` | Top editor toolbar (next to **Build Voicebank**) |
+| `"menu"` | Top **Addons** dropdown menu |
+| `"both"` | Both top toolbar and **Addons** dropdown |
+| `"file_import"` | Native **File** menu AND **Startup Wizard** (below `Import .nofs` / `Import .s5l`) |
+| `"wizard"` | **Startup Wizard** only |
 
----
+- Setting `"open_mode_id": "<mode.id>"` opens Silica Creator's native import dialog pre-selected to that exact mode.
+- Setting `"detached": true` launches interactive GUI windows (like `silica-preview`) without blocking Silica Creator; `"detached": false` streams `stdout`/`stderr` live into the Build Log.
 
-## 3. Exact CLI & Environment Contract
+## Supported Argument Templates (`args`)
 
-When the user clicks **Run Addon**, Silica Studio executes your entry point asynchronously with:
-- **Working directory (`cwd`)**: Your addon folder (`addons/<your-addon>/`).
-- **Environment variables**:
-  - `PYTHONUNBUFFERED=1` (ensures live log streaming for Python addons).
-  - `TEMP`, `TMP`, `TMPDIR`: Set to the user's chosen **Temp Dir** if specified in the UI (recommended for staging large WAV/intermediate files on a fast drive).
-- **Command-line arguments** (in this exact order):
+- `{project_dir}` — Currently open voicebank project folder
+- `{last_nofs}` — Most recently built `.nofs` file path
+- `{group}` — Currently selected pitch/voice-color group
+- `{sample_wav}` — Currently selected take's `.wav` path
+- `{addon_dir}` — Absolute path to the addon's own directory
 
-```text
-<runner> <entry> <mode.subcommand> <mode.input_flag> <INPUT_PATH>   --output <OUTPUT_NOFS_PATH>   [--name <VOICE_NAME>]   [--language <auto|japanese|english|mandarin>]   [...mode.extra_args]   [--export-sfpk]   [--store-llsm]
-```
+## Cross-Platform Binary Resolution
 
-> **Tip**: Always accept unknown or optional flags gracefully (e.g., `argparse` with `--name`, `--language`, `--export-sfpk`, `--store-llsm`) so your addon stays forward-compatible as Silica Studio adds new UI toggles.
-
-### Logging & Exit Codes
-- **Live Progress**: Everything printed to `stdout` is streamed line-by-line to Silica Studio's console prefixed with `[Addon]`, and `stderr` is streamed with `[Addon:err]`. Flush output (`flush=True` in Python) for real-time progress updates.
-- **Success**: Exit with status code `0`. Silica Studio logs `Finished cleanly -> <output_path>`.
-- **Failure**: Print a clear error message and exit with any non-zero status code.
-
----
-
-## 4. Building a Minimal Addon (5-Minute Quickstart)
-
-See the working template in `addons/examples/hello-addon/`:
-
-1. Copy `addons/examples/hello-addon/` to `addons/my-addon/`.
-2. Edit `addon.json` with your `id`, `name`, `runner`, `entry`, and `modes`.
-3. Implement your CLI handler in `main.py` (or compile a standalone Rust/C++/Go `.exe` and set `"runner": "exe"`).
-4. In Silica Studio, open **Addons** in the top toolbar and click **Reload**.
-
-### Calling Silica's Core R2 STD Builder from Python Addons
-If your addon converts an external format into clean `.wav` + `.lab` phrases, you can invoke Silica's donor-free R2 STD builder (`silica_r2_builder.py`) to handle DSP analysis, scratch UDE fitting, `.nofs` v10 serialization, and `.sfpk` packaging automatically—so your addon only has to focus on parsing and aligning your source format.
-
----
-
-## 5. Packaging & Sharing Your Open-Source Addon
-To distribute your addon to other Silica Studio users:
-1. Package your folder as a `.zip` with the structure `addons/<your-addon-id>/addon.json` at the root of the archive.
-2. Users simply extract your `.zip` next to `silica-studio.exe` and click **Addons -> Reload**.
-3. For zero-dependency Windows distribution, consider compiling your addon into a single `.exe` (Rust, Go, C++, or PyInstaller) and setting `"runner": "exe"`.
+For `"runner": "exe"`, omit `.exe` in `"entry"` (e.g., `"entry": "silica-cli"`). Silica Creator automatically checks `<addon_dir>/silica-cli.exe` on Windows and falls back to a sibling binary next to `Silica-Creator.exe`.
