@@ -652,6 +652,42 @@ impl SilicaStudioApp {
                         };
                         if let Some(p) = picked {
                             self.addon_input_path = p.display().to_string();
+                            // Auto-fill Voice Name & Output .nofs filename from .ddi stem or UTAU character.txt / folder name
+                            let mut inferred = String::new();
+                            if p.is_dir() {
+                                let char_txt = p.join("character.txt");
+                                if let Ok(raw) = std::fs::read_to_string(&char_txt) {
+                                    for ln in raw.lines() {
+                                        if let Some(rest) = ln.strip_prefix("name=").or_else(|| ln.strip_prefix("Name=")) {
+                                            let t = rest.trim();
+                                            if !t.is_empty() {
+                                                inferred = t.to_string();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if inferred.is_empty() {
+                                    inferred = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                }
+                            } else if let Some(stem) = p.file_stem() {
+                                inferred = stem.to_string_lossy().replace('_', " ").trim().to_string();
+                            }
+                            if !inferred.is_empty() {
+                                let nice_name = if inferred.to_ascii_uppercase().ends_with("STD") {
+                                    inferred
+                                } else {
+                                    format!("{inferred} STD")
+                                };
+                                self.addon_voice_name = nice_name.clone();
+                                let file_slug = nice_name.replace(' ', "_");
+                                let out_dir = PathBuf::from(&self.addon_output_path)
+                                    .parent()
+                                    .map(|d| d.to_path_buf())
+                                    .filter(|d| !d.as_os_str().is_empty())
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                self.addon_output_path = out_dir.join(format!("{file_slug}.nofs")).display().to_string();
+                            }
                         }
                     }
                 });

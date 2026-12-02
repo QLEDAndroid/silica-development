@@ -119,6 +119,8 @@ pub struct SvpPreviewState {
     pub zoom_px_per_sec: f32,
     pub scroll_sec: f64,
     pub playhead_sec: f64,
+    pub playback_start_instant: Option<std::time::Instant>,
+    pub playback_start_sec: f64,
     pub row_height: f32,
     pub top_midi: i32,
     pub show_arrangement: bool,
@@ -149,6 +151,8 @@ impl Default for SvpPreviewState {
             zoom_px_per_sec: 140.0,
             scroll_sec: 0.0,
             playhead_sec: 0.0,
+            playback_start_instant: None,
+            playback_start_sec: 0.0,
             row_height: 18.0,
             top_midi: 78,
             show_arrangement: true,
@@ -432,7 +436,7 @@ fn compute_render_metrics(samples: &[f32]) -> (f64, f64, usize) {
     (rms_db, peak_db, clips)
 }
 
-/// Lightweight multilingual G2P for .svp notes when explicit phonemes are empty
+/// Comprehensive English ARPABET + Japanese Romaji/Kana G2P for .svp notes
 fn note_to_phonemes(note: &SvpNote, language: &str) -> Vec<String> {
     if !note.phonemes.trim().is_empty() {
         let toks: Vec<String> = note
@@ -445,65 +449,196 @@ fn note_to_phonemes(note: &SvpNote, language: &str) -> Vec<String> {
         }
     }
     let lyr = note.lyric.trim();
-    if lyr == "br" || lyr == ".br" {
+    if lyr.eq_ignore_ascii_case("br") || lyr.eq_ignore_ascii_case(".br") {
         return vec!["br".into()];
     }
-    let low = lyr.to_ascii_lowercase();
+    let low: String = lyr
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+        .collect();
     let is_en = language.to_ascii_lowercase().contains("eng");
 
-    if is_en {
-        // Common English singing words + rule-based fallback to ARPABET
-        let dict = match low.as_str() {
-            "santa" => Some(&["s", "ae", "n", "t", "ax"][..]),
-            "tell" => Some(&["t", "eh", "l"][..]),
-            "me" => Some(&["m", "iy"][..]),
-            "if" => Some(&["ih", "f"][..]),
-            "you" | "you're" | "your" => Some(&["y", "uw", "r"][..]),
-            "really" => Some(&["r", "iy", "l", "iy"][..]),
-            "there" => Some(&["dh", "eh", "r"][..]),
-            "don't" => Some(&["d", "ow", "n", "t"][..]),
-            "make" => Some(&["m", "ey", "k"][..]),
-            "fall" => Some(&["f", "ao", "l"][..]),
-            "in" => Some(&["ih", "n"][..]),
-            "love" => Some(&["l", "ah", "v"][..]),
-            "again" => Some(&["ax", "g", "eh", "n"][..]),
-            "he" => Some(&["hh", "iy"][..]),
-            "won't" => Some(&["w", "ow", "n", "t"][..]),
-            "be" => Some(&["b", "iy"][..]),
-            "here" => Some(&["hh", "iy", "r"][..]),
-            "next" => Some(&["n", "eh", "k", "s", "t"][..]),
-            "year" => Some(&["y", "iy", "r"][..]),
-            "all" => Some(&["ao", "l"][..]),
-            "i" => Some(&["ay"][..]),
-            "want" => Some(&["w", "aa", "n", "t"][..]),
-            "for" => Some(&["f", "ao", "r"][..]),
-            "christmas" => Some(&["k", "r", "ih", "s", "m", "ax", "s"][..]),
-            "is" => Some(&["ih", "z"][..]),
-            "the" => Some(&["dh", "ax"][..]),
-            "my" => Some(&["m", "ay"][..]),
-            "and" => Some(&["ae", "n", "d"][..]),
-            "to" => Some(&["t", "uw"][..]),
-            "a" => Some(&["ax"][..]),
-            "+" | "-" => Some(&["aa"][..]),
+    if is_en && !low.is_empty() {
+        let dict: Option<&[&str]> = match low.as_str() {
+            "santa" => Some(&["s", "ae", "n", "t", "ax"]),
+            "tell" => Some(&["t", "eh", "l"]),
+            "me" => Some(&["m", "iy"]),
+            "if" => Some(&["ih", "f"]),
+            "you" => Some(&["y", "uw"]),
+            "you're" | "your" => Some(&["y", "ao", "r"]),
+            "really" => Some(&["r", "iy", "l", "iy"]),
+            "there" => Some(&["dh", "eh", "r"]),
+            "don't" => Some(&["d", "ow", "n", "t"]),
+            "make" => Some(&["m", "ey", "k"]),
+            "fall" => Some(&["f", "ao", "l"]),
+            "in" => Some(&["ih", "n"]),
+            "love" => Some(&["l", "ah", "v"]),
+            "again" => Some(&["ax", "g", "eh", "n"]),
+            "he" => Some(&["hh", "iy"]),
+            "won't" => Some(&["w", "ow", "n", "t"]),
+            "be" => Some(&["b", "iy"]),
+            "here" => Some(&["hh", "iy", "r"]),
+            "next" => Some(&["n", "eh", "k", "s", "t"]),
+            "year" => Some(&["y", "iy", "r"]),
+            "year's" => Some(&["y", "iy", "r", "z"]),
+            "care" => Some(&["k", "eh", "r"]),
+            "cares" => Some(&["k", "eh", "r", "z"]),
+            "cause" | "'cause" => Some(&["k", "ao", "z"]),
+            "can't" => Some(&["k", "ae", "n", "t"]),
+            "give" => Some(&["g", "ih", "v"]),
+            "it" => Some(&["ih", "t"]),
+            "it's" => Some(&["ih", "t", "s"]),
+            "all" => Some(&["ao", "l"]),
+            "away" => Some(&["ax", "w", "ey"]),
+            "feeling" => Some(&["f", "iy", "l", "ih", "ng"]),
+            "christmas" => Some(&["k", "r", "ih", "s", "m", "ax", "s"]),
+            "around" => Some(&["ax", "r", "aw", "n", "d"]),
+            "and" => Some(&["ae", "n", "d"]),
+            "i'm" => Some(&["ay", "m"]),
+            "i" => Some(&["ay"]),
+            "i've" => Some(&["ay", "v"]),
+            "trying" => Some(&["t", "r", "ay", "ih", "ng"]),
+            "to" => Some(&["t", "uw"]),
+            "play" => Some(&["p", "l", "ey"]),
+            "cool" => Some(&["k", "uw", "l"]),
+            "but" => Some(&["b", "ah", "t"]),
+            "hard" => Some(&["hh", "aa", "r", "d"]),
+            "focus" => Some(&["f", "ow", "k", "ax", "s"]),
+            "when" => Some(&["w", "eh", "n"]),
+            "see" => Some(&["s", "iy"]),
+            "him" => Some(&["hh", "ih", "m"]),
+            "walking" => Some(&["w", "ao", "k", "ih", "ng"]),
+            "across" => Some(&["ax", "k", "r", "ao", "s"]),
+            "cross" => Some(&["k", "r", "ao", "s"]),
+            "the" => Some(&["dh", "ax"]),
+            "room" => Some(&["r", "uw", "m"]),
+            "let" => Some(&["l", "eh", "t"]),
+            "snow" => Some(&["s", "n", "ow"]),
+            "is" => Some(&["ih", "z"]),
+            "blasting" => Some(&["b", "l", "ae", "s", "t", "ih", "ng"]),
+            "now" => Some(&["n", "aw"]),
+            "get" => Some(&["g", "eh", "t"]),
+            "mood" => Some(&["m", "uw", "d"]),
+            "avoiding" => Some(&["ax", "v", "oy", "d", "ih", "ng"]),
+            "every" => Some(&["eh", "v", "r", "iy"]),
+            "mistletoe" => Some(&["m", "ih", "s", "ax", "l", "t", "ow"]),
+            "until" => Some(&["ax", "n", "t", "ih", "l"]),
+            "know" => Some(&["n", "ow"]),
+            "true" => Some(&["t", "r", "uw"]),
+            "that" => Some(&["dh", "ae", "t"]),
+            "thinks" => Some(&["th", "ih", "ng", "k", "s"]),
+            "of" => Some(&["ah", "v"]),
+            "so" => Some(&["s", "ow"]),
+            "not" => Some(&["n", "aa", "t"]),
+            "alone" => Some(&["ax", "l", "ow", "n"]),
+            "babe" => Some(&["b", "ey", "b"]),
+            "baby" => Some(&["b", "ey", "b", "iy"]),
+            "been" => Some(&["b", "ih", "n"]),
+            "down" => Some(&["d", "aw", "n"]),
+            "this" => Some(&["dh", "ih", "s"]),
+            "road" => Some(&["r", "ow", "d"]),
+            "before" => Some(&["b", "ih", "f", "ao", "r"]),
+            "fell" => Some(&["f", "eh", "l"]),
+            "on" => Some(&["aa", "n"]),
+            "night" => Some(&["n", "ay", "t"]),
+            "new" => Some(&["n", "uw"]),
+            "day" => Some(&["d", "ey"]),
+            "woke" => Some(&["w", "ow", "k"]),
+            "up" => Some(&["ah", "p"]),
+            "wasn't" => Some(&["w", "aa", "z", "ax", "n", "t"]),
+            "by" => Some(&["b", "ay"]),
+            "my" => Some(&["m", "ay"]),
+            "side" => Some(&["s", "ay", "d"]),
+            "need" => Some(&["n", "iy", "d"]),
+            "someone" => Some(&["s", "ah", "m", "w", "ah", "n"]),
+            "hold" => Some(&["hh", "ow", "l", "d"]),
+            "fire" => Some(&["f", "ay", "er"]),
+            "cold" => Some(&["k", "ow", "l", "d"]),
+            "just" => Some(&["jh", "ah", "s", "t"]),
+            "a" => Some(&["ax"]),
+            "fling" => Some(&["f", "l", "ih", "ng"]),
+            "or" => Some(&["ao", "r"]),
+            "oh" | "ooh" => Some(&["ow"]),
+            "wanna" => Some(&["w", "aa", "n", "ax"]),
+            "have" => Some(&["hh", "ae", "v"]),
+            "beside" => Some(&["b", "ih", "s", "ay", "d"]),
+            "like" => Some(&["l", "ay", "k"]),
+            "twenty" => Some(&["t", "w", "eh", "n", "t", "iy"]),
+            "fifth" => Some(&["f", "ih", "f", "th"]),
+            "fireplace" => Some(&["f", "ay", "er", "p", "l", "ey", "s"]),
+            "broken" => Some(&["b", "r", "ow", "k", "ax", "n"]),
+            "heart" => Some(&["hh", "aa", "r", "t"]),
+            "got" => Some(&["g", "aa", "t"]),
+            "smart" => Some(&["s", "m", "aa", "r", "t"]),
+            "will" => Some(&["w", "ih", "l"]),
+            "boy" => Some(&["b", "oy"]),
+            "do" => Some(&["d", "uw"]),
+            "want" => Some(&["w", "aa", "n", "t"]),
+            "for" => Some(&["f", "ao", "r"]),
+            "tree" => Some(&["t", "r", "iy"]),
+            "underneath" => Some(&["ah", "n", "d", "er", "n", "iy", "th"]),
+            "presents" => Some(&["p", "r", "eh", "z", "ax", "n", "t", "s"]),
+            "more" => Some(&["m", "ao", "r"]),
+            "than" => Some(&["dh", "ae", "n"]),
+            "could" => Some(&["k", "uh", "d"]),
+            "ever" => Some(&["eh", "v", "er"]),
+            "own" => Some(&["ow", "n"]),
+            "wish" => Some(&["w", "ih", "sh"]),
+            "come" => Some(&["k", "ah", "m"]),
             _ => None,
         };
         if let Some(d) = dict {
             return d.iter().map(|s| s.to_string()).collect();
         }
-        // Simple English letter-to-ARPABET fallback
-        let mut out = Vec::new();
-        for ch in low.chars() {
-            let p = match ch {
-                'a' => "aa", 'e' => "eh", 'i' => "iy", 'o' => "ow", 'u' => "uw",
-                'b' => "b", 'c' | 'k' => "k", 'd' => "d", 'f' => "f", 'g' => "g",
-                'h' => "hh", 'j' => "jh", 'l' => "l", 'm' => "m", 'n' => "n",
-                'p' => "p", 'r' => "r", 's' => "s", 't' => "t", 'v' => "v",
-                'w' => "w", 'y' => "y", 'z' => "z",
-                _ => continue,
+        // Smart English digraph & vowel-team G2P fallback
+        let b = low.as_bytes();
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < b.len() {
+            let rem = &low[i..];
+            let (ph, step): (&str, usize) = if rem.starts_with("tion") {
+                out.push("sh".into()); out.push("ax".into()); out.push("n".into());
+                i += 4; continue;
+            } else if rem.starts_with("ing") && i + 3 == b.len() {
+                out.push("ih".into()); out.push("ng".into());
+                i += 3; continue;
+            } else if rem.starts_with("th") { ("th", 2) }
+            else if rem.starts_with("sh") { ("sh", 2) }
+            else if rem.starts_with("ch") { ("ch", 2) }
+            else if rem.starts_with("ng") { ("ng", 2) }
+            else if rem.starts_with("ph") { ("f", 2) }
+            else if rem.starts_with("wh") { ("w", 2) }
+            else if rem.starts_with("ck") { ("k", 2) }
+            else if rem.starts_with("ee") || rem.starts_with("ea") { ("iy", 2) }
+            else if rem.starts_with("oo") { ("uw", 2) }
+            else if rem.starts_with("ou") || rem.starts_with("ow") { ("aw", 2) }
+            else if rem.starts_with("ai") || rem.starts_with("ay") { ("ey", 2) }
+            else if rem.starts_with("oi") || rem.starts_with("oy") { ("oy", 2) }
+            else if rem.starts_with("er") || rem.starts_with("ir") || rem.starts_with("ur") { ("er", 2) }
+            else if rem.starts_with("ar") { out.push("aa".into()); out.push("r".into()); i += 2; continue; }
+            else if rem.starts_with("or") { out.push("ao".into()); out.push("r".into()); i += 2; continue; }
+            else {
+                // Silent trailing 'e' on multi-letter words
+                if b[i] == b'e' && i + 1 == b.len() && b.len() > 2 {
+                    i += 1;
+                    continue;
+                }
+                let p = match b[i] {
+                    b'a' => "ae", b'e' => "eh", b'i' => "ih", b'o' => "aa", b'u' => "ah",
+                    b'b' => "b", b'c' | b'k' => "k", b'd' => "d", b'f' => "f", b'g' => "g",
+                    b'h' => "hh", b'j' => "jh", b'l' => "l", b'm' => "m", b'n' => "n",
+                    b'p' => "p", b'q' => "k", b'r' => "r", b's' => "s", b't' => "t",
+                    b'v' => "v", b'w' => "w", b'x' => "k", b'y' => if i + 1 == b.len() { "iy" } else { "y" },
+                    b'z' => "z",
+                    _ => { i += 1; continue; }
+                };
+                (p, 1)
             };
-            if out.last().map(|x: &String| x.as_str()) != Some(p) {
-                out.push(p.to_string());
+            if out.last().map(|x| x.as_str()) != Some(ph) {
+                out.push(ph.to_string());
             }
+            i += step;
         }
         if out.is_empty() {
             out.push("aa".into());
@@ -511,20 +646,25 @@ fn note_to_phonemes(note: &SvpNote, language: &str) -> Vec<String> {
         return out;
     }
 
-    // Japanese / generic romaji & kana fallback
+    // Japanese Hiragana/Katakana + Romaji G2P
     let mut out = Vec::new();
     for ch in lyr.chars() {
         let m: Option<&[&str]> = match ch {
-            'あ' => Some(&["a"]), 'い' => Some(&["i"]), 'う' => Some(&["u"]), 'え' => Some(&["e"]), 'お' => Some(&["o"]),
-            'か' => Some(&["k", "a"]), 'き' => Some(&["k", "i"]), 'く' => Some(&["k", "u"]), 'け' => Some(&["k", "e"]), 'こ' => Some(&["k", "o"]),
-            'さ' => Some(&["s", "a"]), 'し' => Some(&["sh", "i"]), 'す' => Some(&["s", "u"]), 'せ' => Some(&["s", "e"]), 'そ' => Some(&["s", "o"]),
-            'た' => Some(&["t", "a"]), 'ち' => Some(&["ch", "i"]), 'つ' => Some(&["ts", "u"]), 'て' => Some(&["t", "e"]), 'と' => Some(&["t", "o"]),
-            'な' => Some(&["n", "a"]), 'に' => Some(&["n", "i"]), 'ぬ' => Some(&["n", "u"]), 'ね' => Some(&["n", "e"]), 'の' => Some(&["n", "o"]),
-            'は' => Some(&["h", "a"]), 'ひ' => Some(&["h", "i"]), 'ふ' => Some(&["f", "u"]), 'へ' => Some(&["h", "e"]), 'ほ' => Some(&["h", "o"]),
-            'ま' => Some(&["m", "a"]), 'み' => Some(&["m", "i"]), 'む' => Some(&["m", "u"]), 'め' => Some(&["m", "e"]), 'も' => Some(&["m", "o"]),
-            'や' => Some(&["y", "a"]), 'ゆ' => Some(&["y", "u"]), 'よ' => Some(&["y", "o"]),
-            'ら' => Some(&["r", "a"]), 'り' => Some(&["r", "i"]), 'る' => Some(&["r", "u"]), 'れ' => Some(&["r", "e"]), 'ろ' => Some(&["r", "o"]),
-            'わ' => Some(&["w", "a"]), 'を' => Some(&["o"]), 'ん' => Some(&["N"]),
+            'あ' | 'ア' => Some(&["a"]), 'い' | 'イ' => Some(&["i"]), 'う' | 'ウ' => Some(&["u"]), 'え' | 'エ' => Some(&["e"]), 'お' | 'オ' => Some(&["o"]),
+            'か' | 'カ' => Some(&["k", "a"]), 'き' | 'キ' => Some(&["k", "i"]), 'く' | 'ク' => Some(&["k", "u"]), 'け' | 'ケ' => Some(&["k", "e"]), 'こ' | 'コ' => Some(&["k", "o"]),
+            'さ' | 'サ' => Some(&["s", "a"]), 'し' | 'シ' => Some(&["sh", "i"]), 'す' | 'ス' => Some(&["s", "u"]), 'せ' | 'セ' => Some(&["s", "e"]), 'そ' | 'ソ' => Some(&["s", "o"]),
+            'た' | 'タ' => Some(&["t", "a"]), 'ち' | 'チ' => Some(&["ch", "i"]), 'つ' | 'ツ' => Some(&["ts", "u"]), 'て' | 'テ' => Some(&["t", "e"]), 'と' | 'ト' => Some(&["t", "o"]),
+            'な' | 'ナ' => Some(&["n", "a"]), 'に' | 'ニ' => Some(&["n", "i"]), 'ぬ' | 'ヌ' => Some(&["n", "u"]), 'ね' | 'ネ' => Some(&["n", "e"]), 'の' | 'ノ' => Some(&["n", "o"]),
+            'は' | 'ハ' => Some(&["h", "a"]), 'ひ' | 'ヒ' => Some(&["h", "i"]), 'ふ' | 'フ' => Some(&["f", "u"]), 'へ' | 'ヘ' => Some(&["h", "e"]), 'ほ' | 'ホ' => Some(&["h", "o"]),
+            'ま' | 'マ' => Some(&["m", "a"]), 'み' | 'ミ' => Some(&["m", "i"]), 'む' | 'ム' => Some(&["m", "u"]), 'め' | 'メ' => Some(&["m", "e"]), 'も' | 'モ' => Some(&["m", "o"]),
+            'や' | 'ヤ' => Some(&["y", "a"]), 'ゆ' | 'ユ' => Some(&["y", "u"]), 'よ' | 'ヨ' => Some(&["y", "o"]),
+            'ら' | 'ラ' => Some(&["r", "a"]), 'り' | 'リ' => Some(&["r", "i"]), 'る' | 'ル' => Some(&["r", "u"]), 'れ' | 'レ' => Some(&["r", "e"]), 'ろ' | 'ロ' => Some(&["r", "o"]),
+            'わ' | 'ワ' => Some(&["w", "a"]), 'を' | 'ヲ' => Some(&["o"]), 'ん' | 'ン' => Some(&["N"]),
+            'が' | 'ガ' => Some(&["g", "a"]), 'ぎ' | 'ギ' => Some(&["g", "i"]), 'ぐ' | 'グ' => Some(&["g", "u"]), 'げ' | 'ゲ' => Some(&["g", "e"]), 'ご' | 'ゴ' => Some(&["g", "o"]),
+            'ざ' | 'ザ' => Some(&["z", "a"]), 'じ' | 'ジ' => Some(&["j", "i"]), 'ず' | 'ズ' => Some(&["z", "u"]), 'ぜ' | 'ゼ' => Some(&["z", "e"]), 'ぞ' | 'ゾ' => Some(&["z", "o"]),
+            'だ' | 'ダ' => Some(&["d", "a"]), 'で' | 'デ' => Some(&["d", "e"]), 'ど' | 'ド' => Some(&["d", "o"]),
+            'ば' | 'バ' => Some(&["b", "a"]), 'び' | 'ビ' => Some(&["b", "i"]), 'ぶ' | 'ブ' => Some(&["b", "u"]), 'べ' | 'ベ' => Some(&["b", "e"]), 'ぼ' | 'ボ' => Some(&["b", "o"]),
+            'ぱ' | 'パ' => Some(&["p", "a"]), 'ぴ' | 'ピ' => Some(&["p", "i"]), 'ぷ' | 'プ' => Some(&["p", "u"]), 'ぺ' | 'ペ' => Some(&["p", "e"]), 'ぽ' | 'ポ' => Some(&["p", "o"]),
             _ => None,
         };
         if let Some(ps) = m {
@@ -555,7 +695,11 @@ fn is_vowel_phone(ph: &str) -> bool {
     )
 }
 
-/// Real native Rust .NOFS singing synthesizer (100-harmonic + bap5 OLA IFFT along .svp pitchDelta & parameters)
+/// SynthV-grade Native Rust .NOFS Vocoder:
+/// - Real diphone transition selection (prev_ph -> cur_ph -> next_ph) for natural coarticulation
+/// - Exact libllsm2 minimum-phase cepstral harmonic synthesis (phase-locked fundamental + vocal-tract min-phase)
+/// - 512-pt OLA IFFT bap5 breathiness / consonant noise
+/// - Full .svp pitchDelta + vibrato + loudness + tension + breathiness + gender + voicing modulation
 fn render_real_nofs_track(
     voice: &StudioNofsVoice,
     notes: &[SvpNote],
@@ -578,7 +722,6 @@ fn render_real_nofs_track(
 
     let tables = CoderTables::new(F_NYQ as f64);
 
-    // Precompute active note & phoneme frame per hop
     #[derive(Clone, Copy)]
     struct HopTarget<'a> {
         frame: &'a StudioNofsFrame,
@@ -587,9 +730,31 @@ fn render_real_nofs_track(
     }
 
     let mut hop_targets: Vec<Option<HopTarget<'_>>> = vec![None; n_frames];
+    let mut last_vowel = if voice.language.to_ascii_lowercase().contains("eng") {
+        "aa".to_string()
+    } else {
+        "a".to_string()
+    };
 
+    // Build flat phoneme timeline with diphone context (prev_ph, cur_ph, next_ph)
+    let mut note_ph_lists: Vec<(Vec<String>, bool)> = Vec::with_capacity(notes.len());
     for note in notes {
-        let phs = note_to_phonemes(note, &voice.language);
+        let lyr_trim = note.lyric.trim();
+        let is_br = lyr_trim.eq_ignore_ascii_case("br") || lyr_trim.eq_ignore_ascii_case(".br");
+        let phs = if lyr_trim == "+" || lyr_trim == "-" {
+            vec![last_vowel.clone()]
+        } else {
+            let p = note_to_phonemes(note, &voice.language);
+            if let Some(v) = p.iter().rev().find(|x| is_vowel_phone(x)) {
+                last_vowel = v.clone();
+            }
+            p
+        };
+        note_ph_lists.push((phs, is_br));
+    }
+
+    for (ni, note) in notes.iter().enumerate() {
+        let (ref phs, is_breath_note) = note_ph_lists[ni];
         let f_start = (((note.start_sec - start_sec).max(0.0)) / hop_sec).floor() as usize;
         let f_end = (((note.end_sec - start_sec).max(0.0)) / hop_sec).ceil() as usize;
         let f_end = f_end.min(n_frames);
@@ -598,7 +763,6 @@ fn render_real_nofs_track(
         }
         let dur_frames = f_end - f_start;
 
-        // Pick closest pitch-layer group in .nofs
         let best_grp = voice
             .groups
             .iter()
@@ -610,13 +774,23 @@ fn render_real_nofs_track(
             })
             .unwrap_or(&voice.groups[0]);
 
-        // Allocate frame spans across consonants (~70ms each) and vowels (stretch to fill note)
         let n_cons = phs.iter().filter(|p| !is_vowel_phone(p)).count();
         let n_vow = phs.len().saturating_sub(n_cons).max(1);
-        let cons_frames = ((0.065 / hop_sec) as usize).min((dur_frames / (phs.len().max(1) + 1)).max(2));
+        let cons_frames = ((0.062 / hop_sec) as usize).min((dur_frames / (phs.len().max(1) + 1)).max(2));
         let total_cons = cons_frames * n_cons;
         let vow_total = dur_frames.saturating_sub(total_cons).max(1);
         let vow_each = (vow_total / n_vow).max(1);
+
+        let note_prev_ph: &str = if ni > 0 && (note.start_sec - notes[ni - 1].end_sec) < 0.08 {
+            note_ph_lists[ni - 1].0.last().map(|s| s.as_str()).unwrap_or("sil")
+        } else {
+            "sil"
+        };
+        let note_next_ph: &str = if ni + 1 < notes.len() && (notes[ni + 1].start_sec - note.end_sec) < 0.08 {
+            note_ph_lists[ni + 1].0.first().map(|s| s.as_str()).unwrap_or("sil")
+        } else {
+            "sil"
+        };
 
         let mut cursor = f_start;
         for (pi, ph) in phs.iter().enumerate() {
@@ -630,83 +804,132 @@ fn render_real_nofs_track(
             if span == 0 {
                 continue;
             }
-            let frames_pool = best_grp
-                .phones
-                .get(ph.as_str())
-                .or_else(|| {
-                    voice.groups.iter().find_map(|g| g.phones.get(ph.as_str()))
-                })
-                .or_else(|| best_grp.phones.get("aa"))
-                .or_else(|| best_grp.phones.get("a"))
-                .or_else(|| best_grp.phones.values().next());
+            let prev_ph = if pi > 0 { phs[pi - 1].as_str() } else { note_prev_ph };
+            let next_ph = if pi + 1 < phs.len() { phs[pi + 1].as_str() } else { note_next_ph };
 
-            if let Some(pool) = frames_pool {
-                if !pool.is_empty() {
-                    for k in 0..span {
-                        let fi = cursor + k;
-                        if fi >= n_frames {
-                            break;
+            // Look up REAL recorded diphone head (prev_ph -> ph) and tail (ph -> next_ph)!
+            let k_head = (prev_ph.to_string(), ph.clone());
+            let k_tail = (ph.clone(), next_ph.to_string());
+            let diph_head = best_grp
+                .diphones
+                .get(&k_head)
+                .or_else(|| voice.groups.iter().find_map(|g| g.diphones.get(&k_head)))
+                .map(|(_, r)| r.as_slice());
+            let diph_tail = best_grp
+                .diphones
+                .get(&k_tail)
+                .or_else(|| voice.groups.iter().find_map(|g| g.diphones.get(&k_tail)))
+                .map(|(l, _)| l.as_slice());
+
+            let core_pool = if is_breath_note {
+                best_grp
+                    .phones
+                    .get("br")
+                    .or_else(|| voice.groups.iter().find_map(|g| g.phones.get("br")))
+            } else {
+                best_grp
+                    .phones
+                    .get(ph.as_str())
+                    .or_else(|| voice.groups.iter().find_map(|g| g.phones.get(ph.as_str())))
+                    .or_else(|| best_grp.phones.get("aa"))
+                    .or_else(|| best_grp.phones.get("a"))
+                    .or_else(|| best_grp.phones.values().next())
+            };
+
+            for k in 0..span {
+                let fi = cursor + k;
+                if fi >= n_frames {
+                    break;
+                }
+                let rem = span - 1 - k;
+
+                // Pick real diphone onset -> steady core -> real diphone offset!
+                let frame_opt: Option<&StudioNofsFrame> = if let Some(h) = diph_head {
+                    if k < h.len() {
+                        Some(&h[k])
+                    } else if let Some(t) = diph_tail {
+                        if rem < t.len() {
+                            Some(&t[t.len() - 1 - rem])
+                        } else {
+                            core_pool.and_then(|p| p.get(p.len() / 2)).or_else(|| h.last())
                         }
-                        let t = start_sec + fi as f64 * hop_sec;
-                        let p_cents = SvpParameters::sample_curve(&params.pitch_delta, t, 0.0);
-                        let v_env = SvpParameters::sample_curve(&params.vibrato_env, t, 1.0);
-                        let rel_t = t - note.start_sec;
-                        let vbr_cents = if note.vbr_depth > 0.01 && rel_t > note.vbr_start {
-                            let ramp = ((rel_t - note.vbr_start) / 0.15).clamp(0.0, 1.0);
-                            note.vbr_depth * 100.0 * v_env * ramp * (std::f64::consts::TAU * note.vbr_freq * rel_t).sin()
-                        } else {
-                            0.0
-                        };
-                        let midi_f = note.pitch as f64 + (p_cents + vbr_cents) / 100.0;
-                        let f0_hz = midi_to_hz(midi_f).clamp(65.0, 1400.0) as f32;
-
-                        // Smooth note attack/release envelope
-                        let note_rel = fi - f_start;
-                        let note_rem = f_end - 1 - fi;
-                        let fade = 3usize;
-                        let env = if note_rel < fade {
-                            (note_rel + 1) as f32 / (fade + 1) as f32
-                        } else if note_rem < fade {
-                            (note_rem + 1) as f32 / (fade + 1) as f32
-                        } else {
-                            1.0
-                        };
-
-                        // Loop gently inside vowel steady-state pool
-                        let pidx = if pool.len() <= 1 {
-                            0
-                        } else if is_vowel_phone(ph) {
-                            let period = (pool.len() - 1) * 2;
-                            let m = k % period;
-                            if m < pool.len() { m } else { period - m }
-                        } else {
-                            (k * (pool.len() - 1) / span.max(1)).min(pool.len() - 1)
-                        };
-
-                        hop_targets[fi] = Some(HopTarget {
-                            frame: &pool[pidx],
-                            f0_hz,
-                            env_gain: env,
-                        });
+                    } else {
+                        core_pool.and_then(|p| p.get(p.len() / 2)).or_else(|| h.last())
                     }
+                } else if let Some(t) = diph_tail {
+                    if rem < t.len() {
+                        Some(&t[t.len() - 1 - rem])
+                    } else {
+                        core_pool.and_then(|p| p.get(p.len() / 2)).or_else(|| t.first())
+                    }
+                } else if let Some(p) = core_pool {
+                    if p.is_empty() {
+                        None
+                    } else if is_vowel_phone(ph) {
+                        Some(&p[p.len() / 2])
+                    } else {
+                        Some(&p[(k * (p.len() - 1) / span.max(1)).min(p.len() - 1)])
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(frame) = frame_opt {
+                    let t = start_sec + fi as f64 * hop_sec;
+                    let p_cents = SvpParameters::sample_curve(&params.pitch_delta, t, 0.0);
+                    let v_env = SvpParameters::sample_curve(&params.vibrato_env, t, 1.0);
+                    let rel_t = t - note.start_sec;
+                    let vbr_cents = if note.vbr_depth > 0.01 && rel_t > note.vbr_start {
+                        let ramp = ((rel_t - note.vbr_start) / 0.15).clamp(0.0, 1.0);
+                        note.vbr_depth * 100.0 * v_env * ramp * (std::f64::consts::TAU * note.vbr_freq * rel_t).sin()
+                    } else {
+                        0.0
+                    };
+                    let midi_f = note.pitch as f64 + (p_cents + vbr_cents) / 100.0;
+                    let f0_hz = midi_to_hz(midi_f).clamp(65.0, 1400.0) as f32;
+
+                    let note_rel = fi - f_start;
+                    let note_rem = f_end - 1 - fi;
+                    let fade = 3usize;
+                    let env = if note_rel < fade {
+                        (note_rel + 1) as f32 / (fade + 1) as f32
+                    } else if note_rem < fade {
+                        (note_rem + 1) as f32 / (fade + 1) as f32
+                    } else {
+                        1.0
+                    };
+
+                    hop_targets[fi] = Some(HopTarget {
+                        frame,
+                        f0_hz,
+                        env_gain: env,
+                    });
                 }
             }
             cursor += span;
         }
     }
 
-    // 100-harmonic additive + 512-pt bap5 OLA IFFT vocoder
+    // Exact libllsm2 minimum-phase cepstral harmonic synthesis + 512-pt OLA bap5 noise!
     const MAX_H: usize = 100;
+    const CEP_FFT: usize = 2048;
     const NOISE_FFT: usize = 512;
-    let mut phase = [0.0_f32; MAX_H];
+    let mut phi0 = 0.0_f64;
     let mut prev_amps = [0.0_f32; MAX_H];
+    let mut smooth_spec64 = [0.0_f32; 64];
+    let mut smooth_bap5 = [0.0_f32; 5];
+    let mut has_smooth = false;
     let mut rng: u32 = 0x1234_5678;
 
     let mut planner = FftPlanner::<f32>::new();
-    let ifft = planner.plan_fft_inverse(NOISE_FFT);
+    let cep_ifft = planner.plan_fft_inverse(CEP_FFT);
+    let cep_fft = planner.plan_fft_forward(CEP_FFT);
+    let noise_ifft = planner.plan_fft_inverse(NOISE_FFT);
+
     let ola_win: Vec<f32> = (0..NOISE_FFT)
         .map(|i| 0.5 - 0.5 * (TAU * i as f32 / NOISE_FFT as f32).cos())
         .collect();
+    let mut cep_buf = vec![Complex::new(0.0_f32, 0.0_f32); CEP_FFT];
     let mut nbuf = vec![Complex::new(0.0_f32, 0.0_f32); NOISE_FFT];
 
     let global_gain = 10.0_f32.powf(loudness_db / 20.0);
@@ -714,8 +937,23 @@ fn render_real_nofs_track(
     for fi in 0..n_frames {
         let Some(ref ht) = hop_targets[fi] else {
             prev_amps = [0.0; MAX_H];
+            has_smooth = false;
             continue;
         };
+        if !has_smooth {
+            smooth_spec64 = ht.frame.spec64;
+            smooth_bap5 = ht.frame.bap5;
+            has_smooth = true;
+        } else {
+            let a = 0.42_f32;
+            for k in 0..64 {
+                smooth_spec64[k] += (ht.frame.spec64[k] - smooth_spec64[k]) * a;
+            }
+            for b in 0..5 {
+                smooth_bap5[b] += (ht.frame.bap5[b] - smooth_bap5[b]) * a;
+            }
+        }
+
         let t = start_sec + fi as f64 * hop_sec;
         let p_loud = SvpParameters::sample_curve(&params.loudness, t, 0.0) as f32;
         let p_tens = (SvpParameters::sample_curve(&params.tension, t, 0.0) as f32 + tension).clamp(-1.0, 1.0);
@@ -726,20 +964,35 @@ fn render_real_nofs_track(
         let gain_frame = global_gain * 10.0_f32.powf(p_loud / 20.0) * ht.env_gain;
         let gender_warp = 2.0_f32.powf(-p_gender * 0.25);
 
-        // Reconstruct 1025-bin magnitude spectrum from spec64
+        // Reconstruct 1025-bin log-magnitude & exact minimum-phase spectrum via real cepstrum!
         let mut mag1025 = [0.0_f32; 1025];
         for bin in 0..1025 {
             let mut lv = 0.0_f32;
             for k in 0..64 {
                 let w = tables.recon_spec64[k * 1025 + bin];
                 if w != 0.0 {
-                    lv += ht.frame.spec64[k] * w;
+                    lv += smooth_spec64[k] * w;
                 }
             }
-            // Tension applies gentle high-frequency spectral tilt
             let tilt = p_tens * 0.85 * (bin as f32 / 1024.0);
-            mag1025[bin] = (lv + tilt).clamp(-14.0, 4.0).exp();
+            let log_v = (lv + tilt).clamp(-14.0, 4.0);
+            mag1025[bin] = log_v.exp();
+            cep_buf[bin] = Complex::new(log_v, 0.0);
+            if bin > 0 && bin < 1024 {
+                cep_buf[CEP_FFT - bin] = Complex::new(log_v, 0.0);
+            }
         }
+        cep_ifft.process(&mut cep_buf);
+        let inv_n = 1.0_f32 / CEP_FFT as f32;
+        cep_buf[0] = Complex::new(cep_buf[0].re * inv_n, 0.0);
+        for q in 1..1024 {
+            cep_buf[q] = Complex::new(cep_buf[q].re * (2.0 * inv_n), 0.0);
+        }
+        cep_buf[1024] = Complex::new(cep_buf[1024].re * inv_n, 0.0);
+        for q in 1025..CEP_FFT {
+            cep_buf[q] = Complex::new(0.0, 0.0);
+        }
+        cep_fft.process(&mut cep_buf);
 
         let s0 = fi * HOP_SAMPLES;
         let s1 = (s0 + HOP_SAMPLES).min(total_samples);
@@ -752,35 +1005,41 @@ fn render_real_nofs_track(
         };
 
         let mut cur_amps = [0.0_f32; MAX_H];
+        let mut h_minphase = [0.0_f32; MAX_H];
         if voiced {
             let scale = (f0 * 4.0 / sr as f32).sqrt() * gain_frame * p_voicing;
             for h in 0..nh {
                 let hz = ((h + 1) as f32 * f0 * gender_warp).min(F_NYQ);
                 let bin = ((hz / F_NYQ) * 1024.0).round().clamp(0.0, 1024.0) as usize;
                 let band = ((bin * 5) / 1025).min(4);
-                let bap = (ht.frame.bap5[band] + p_breath * 0.45).clamp(0.0, 0.98);
+                let bap = (smooth_bap5[band] + p_breath * 0.45).clamp(0.0, 0.98);
                 let h_weight = (1.0 - bap).max(0.0).sqrt();
                 cur_amps[h] = mag1025[bin] * scale * h_weight;
+                h_minphase[h] = cep_buf[bin].im;
             }
         }
 
+        // Phase-locked minimum-phase harmonic synthesis (libllsm2 physics!)
         let hop_len = (s1 - s0).max(1) as f32;
+        let dphi0 = std::f64::consts::TAU * (f0 as f64) / (sr as f64);
         for (idx, s) in (s0..s1).enumerate() {
+            phi0 += dphi0;
+            if phi0 > std::f64::consts::TAU {
+                phi0 -= std::f64::consts::TAU;
+            }
             let alpha = idx as f32 / hop_len;
+            let p0 = phi0 as f32;
             let mut v = 0.0_f32;
             for h in 0..nh {
                 let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
-                phase[h] += TAU * ((h + 1) as f32 * f0) / sr as f32;
-                if phase[h] > TAU {
-                    phase[h] -= TAU;
-                }
-                v += amp * phase[h].sin();
+                let ph = ((h + 1) as f32) * p0 + h_minphase[h];
+                v += amp * ph.cos();
             }
             pcm[s] += v;
         }
         prev_amps = cur_amps;
 
-        // Spectrally-shaped aperiodic / consonant noise via 512-pt OLA IFFT
+        // 512-pt OLA IFFT bap5 breathiness / consonant noise
         let n_half = NOISE_FFT / 2;
         nbuf[0] = Complex::new(0.0, 0.0);
         nbuf[n_half] = Complex::new(0.0, 0.0);
@@ -788,7 +1047,7 @@ fn render_real_nofs_track(
         for b in 1..n_half {
             let bin1025 = (b * 1024 / n_half).min(1024);
             let band = ((bin1025 * 5) / 1025).min(4);
-            let bap = (ht.frame.bap5[band] + p_breath * 0.55).clamp(0.0, 1.0);
+            let bap = (smooth_bap5[band] + p_breath * 0.55).clamp(0.0, 1.0);
             let a_weight = if voiced { bap.sqrt() } else { 1.0 };
             let mag = mag1025[bin1025] * a_weight * noise_scale;
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -797,7 +1056,7 @@ fn render_real_nofs_track(
             nbuf[b] = c;
             nbuf[NOISE_FFT - b] = c.conj();
         }
-        ifft.process(&mut nbuf);
+        noise_ifft.process(&mut nbuf);
         let center = s0 + HOP_SAMPLES / 2;
         for i in 0..NOISE_FFT {
             let pos = center as isize + i as isize - n_half as isize;
@@ -807,7 +1066,7 @@ fn render_real_nofs_track(
         }
     }
 
-    // Studio peak normalization (-3.0 dBFS ceiling) so preview is always clear & loud
+    // Studio loudness normalization (-3.0 dBFS peak ceiling)
     let peak = pcm.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
     if peak > 1e-4 {
         let norm = (0.72 / peak).min(6.0);
@@ -829,7 +1088,7 @@ fn render_real_nofs_track(
         rms_dbfs: rms_db,
         peak_dbfs: peak_db,
         clipped: clips,
-        backend: format!("Native .NOFS Vocoder ({})", voice.name),
+        backend: format!("Diphone Min-Phase Vocoder ({})", voice.name),
         wav_path: out_wav,
     })
 }
@@ -1025,6 +1284,28 @@ impl SvpPreviewState {
         audio_player: &mut AudioPlayer,
     ) {
         self.poll_background();
+        // Smooth 60 FPS playhead tracking during playback
+        if audio_player.is_playing() {
+            if let Some(t0) = self.playback_start_instant {
+                self.playhead_sec = self.playback_start_sec + t0.elapsed().as_secs_f64();
+                ctx.request_repaint();
+            }
+        } else if self.playback_start_instant.is_some() {
+            self.playback_start_instant = None;
+        }
+        // Spacebar Play/Stop shortcut in Silica Studio
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) && !ctx.wants_keyboard_input() {
+            if audio_player.is_playing() {
+                audio_player.stop();
+                self.playback_start_instant = None;
+            } else if let Some(r) = &self.rendered {
+                let start_from = self.playhead_sec.max(r.start_sec);
+                let off = (start_from - r.start_sec).clamp(0.0, (r.duration_sec - 0.1).max(0.0));
+                audio_player.play_slice(&r.samples, r.sample_rate, off, r.duration_sec);
+                self.playback_start_sec = r.start_sec + off;
+                self.playback_start_instant = Some(std::time::Instant::now());
+            }
+        }
         if self.voice_nofs.is_none() && !self.is_loading_voice {
             if let Some(p) = last_built_nofs {
                 if p.is_file() {
@@ -1153,9 +1434,13 @@ impl SvpPreviewState {
                 if ui.add_enabled(self.rendered.is_some(), egui::Button::new(play_lbl)).clicked() {
                     if audio_player.is_playing() {
                         audio_player.stop();
+                        self.playback_start_instant = None;
                     } else if let Some(r) = &self.rendered {
-                        let off = (self.playhead_sec - r.start_sec).clamp(0.0, (r.duration_sec - 0.1).max(0.0));
+                        let start_from = self.playhead_sec.max(r.start_sec);
+                        let off = (start_from - r.start_sec).clamp(0.0, (r.duration_sec - 0.1).max(0.0));
                         audio_player.play_slice(&r.samples, r.sample_rate, off, r.duration_sec);
+                        self.playback_start_sec = r.start_sec + off;
+                        self.playback_start_instant = Some(std::time::Instant::now());
                     }
                 }
 
@@ -1373,6 +1658,13 @@ impl SvpPreviewState {
                 painter.text(grid_rect.center(), egui::Align2::CENTER_CENTER, "Click 'Open .SVP...' and 'Select Voicebank (.nofs)...' to preview your voicebank", FontId::proportional(14.0), Color32::from_rgb(150, 158, 170));
             }
 
+            // Auto-scroll when playhead nears right edge during playback
+            if audio_player.is_playing() {
+                let vis_w_sec = grid_rect.width() as f64 / self.zoom_px_per_sec as f64;
+                if self.playhead_sec > self.scroll_sec + vis_w_sec * 0.85 {
+                    self.scroll_sec = (self.playhead_sec - vis_w_sec * 0.15).max(0.0);
+                }
+            }
             // Playhead vertical line
             let ph_x = grid_rect.left() + ((self.playhead_sec - self.scroll_sec) * self.zoom_px_per_sec as f64) as f32;
             if ph_x >= grid_rect.left() && ph_x <= grid_rect.right() {

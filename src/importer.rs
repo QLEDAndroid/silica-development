@@ -575,7 +575,7 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
 
 
 // ============================================================================
-// Native Studio Voicebank Loader (decodes real .nofs phoneme frames for Silica Studio)
+// Native Studio Voicebank Loader (Real Diphone Transitions + Steady-State Cores)
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -590,6 +590,8 @@ pub struct StudioNofsGroup {
     pub name: String,
     pub median_midi: f32,
     pub phones: HashMap<String, Vec<StudioNofsFrame>>,
+    /// Real recorded diphone boundaries: (prev_ph, cur_ph) -> (tail_of_prev, head_of_cur)
+    pub diphones: HashMap<(String, String), (Vec<StudioNofsFrame>, Vec<StudioNofsFrame>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -601,7 +603,6 @@ pub struct StudioNofsVoice {
 }
 
 fn pitch_label_to_midi(label: &str) -> f32 {
-    // Strip optional voice-color prefix like "SG_C4" -> "C4"
     let s = label.rsplit('_').next().unwrap_or(label).trim();
     if s.len() < 2 {
         return 60.0;
@@ -634,6 +635,35 @@ fn pitch_label_to_midi(label: &str) -> f32 {
     }
     let oct: i32 = s[idx..].parse().unwrap_or(4);
     ((oct + 1) * 12 + semi) as f32
+}
+
+fn decode_single_lcod_frame(raw: &[u8], ioff: u64) -> Option<(StudioNofsFrame, f32)> {
+    let p = ioff as usize;
+    if p + 10 > raw.len() {
+        return None;
+    }
+    let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+    if blk < 30 || p + blk > raw.len() {
+        return None;
+    }
+    let row = &raw[p + 6..p + blk - 4];
+    if row.len() < 20 {
+        return None;
+    }
+    let voiced = row[0] > 0;
+    let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap());
+    let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
+    let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
+    let sp64 = decode_predictor8_64(row, cmin, cmax)?;
+    let bap5 = decode_bap5_tail(row);
+    Some((
+        StudioNofsFrame {
+            voiced,
+            spec64: sp64,
+            bap5,
+        },
+        f0,
+    ))
 }
 
 pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, String> {
@@ -680,6 +710,8 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
 
     for gname in group_names {
         let mut phones: HashMap<String, Vec<StudioNofsFrame>> = HashMap::new();
+        let mut diphones: HashMap<(String, String), (Vec<StudioNofsFrame>, Vec<StudioNofsFrame>)> =
+            HashMap::new();
         let mut f0_sum = 0.0_f64;
         let mut f0_cnt = 0usize;
 
@@ -708,66 +740,89 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
             if segs.is_empty() {
                 continue;
             }
-
             let offsets = &e_lcod.table_item_offsets;
+            if offsets.is_empty() {
+                continue;
+            }
+
+            // Build (f0_idx, f1_idx, ph) spans for this unit
+            let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(segs.len());
             let mut t_start = 0.0_f64;
-
             for (t_end, ph_raw) in &segs {
-                let ph = ph_raw.trim();
-                let seg_a = t_start;
-                let seg_b = *t_end;
-                t_start = seg_b;
-                if ph.is_empty() || ph == "sil" || ph == "pau" || seg_b <= seg_a {
-                    continue;
-                }
-                let entry_vec = phones.entry(ph.to_string()).or_default();
-                if entry_vec.len() >= 140 {
-                    continue;
-                }
-                let f0_idx = ((seg_a / hop_sec).round() as usize).min(offsets.len());
-                let f1_idx = ((seg_b / hop_sec).round() as usize).min(offsets.len());
-                if f1_idx <= f0_idx {
-                    continue;
-                }
-                let seg_len = f1_idx - f0_idx;
-                let (take_a, take_b) = if seg_len > 28 {
-                    let mid = (f0_idx + f1_idx) / 2;
-                    (mid.saturating_sub(14), (mid + 14).min(f1_idx))
-                } else {
-                    (f0_idx, f1_idx)
-                };
+                let fa = ((t_start / hop_sec).round() as usize).min(offsets.len());
+                let fb = ((*t_end / hop_sec).round() as usize).min(offsets.len());
+                t_start = *t_end;
+                spans.push((fa, fb, ph_raw.trim().to_string()));
+            }
 
-                for fi in take_a..take_b {
-                    if entry_vec.len() >= 140 {
-                        break;
+            for si in 0..spans.len() {
+                let (fa0, fa1, ref ph_a) = spans[si];
+                if ph_a.is_empty() || fa1 <= fa0 {
+                    continue;
+                }
+
+                // 1) Keep ONE clean steady-state segment per single phoneme
+                if ph_a != "sil" && ph_a != "pau" {
+                    let seg_len = fa1 - fa0;
+                    let existing_len = phones.get(ph_a).map(|v| v.len()).unwrap_or(0);
+                    let target_len = seg_len.min(36);
+                    if existing_len < 22 && target_len > existing_len {
+                        let (ta, tb) = if seg_len > 36 {
+                            let mid = (fa0 + fa1) / 2;
+                            (mid.saturating_sub(18), (mid + 18).min(fa1))
+                        } else {
+                            (fa0, fa1)
+                        };
+                        let mut frs = Vec::with_capacity(tb - ta);
+                        for fi in ta..tb {
+                            if let Some((fr, f0)) = decode_single_lcod_frame(&raw, offsets[fi]) {
+                                if fr.voiced && (65.0..1200.0).contains(&f0) {
+                                    f0_sum += f0 as f64;
+                                    f0_cnt += 1;
+                                }
+                                frs.push(fr);
+                            }
+                        }
+                        if !frs.is_empty() {
+                            phones.insert(ph_a.clone(), frs);
+                        }
                     }
-                    let p = offsets[fi] as usize;
-                    if p + 10 > raw.len() {
+                }
+
+                // 2) Index REAL recorded diphone transitions (ph_a -> ph_b) for genuine coarticulation!
+                if si + 1 < spans.len() {
+                    let (fb0, fb1, ref ph_b) = spans[si + 1];
+                    if ph_b.is_empty() || fb1 <= fb0 || (ph_a == "sil" && ph_b == "sil") {
                         continue;
                     }
-                    let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
-                    if blk < 30 || p + blk > raw.len() {
-                        continue;
-                    }
-                    let row = &raw[p + 6..p + blk - 4];
-                    if row.len() < 20 {
-                        continue;
-                    }
-                    let voiced = row[0] > 0;
-                    let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap());
-                    if voiced && (65.0..1200.0).contains(&f0) {
-                        f0_sum += f0 as f64;
-                        f0_cnt += 1;
-                    }
-                    let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
-                    let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
-                    if let Some(sp64) = decode_predictor8_64(row, cmin, cmax) {
-                        let bap5 = decode_bap5_tail(row);
-                        entry_vec.push(StudioNofsFrame {
-                            voiced,
-                            spec64: sp64,
-                            bap5,
-                        });
+                    let key = (ph_a.clone(), ph_b.clone());
+                    if !diphones.contains_key(&key) {
+                        // Last 10 frames (~50ms) of ph_a + first 14 frames (~70ms) of ph_b
+                        let la = fa1.saturating_sub(10).max(fa0);
+                        let rb = (fb0 + 14).min(fb1);
+                        let mut l_frs = Vec::with_capacity(fa1 - la);
+                        let mut r_frs = Vec::with_capacity(rb - fb0);
+                        for fi in la..fa1 {
+                            if let Some((fr, f0)) = decode_single_lcod_frame(&raw, offsets[fi]) {
+                                if fr.voiced && (65.0..1200.0).contains(&f0) {
+                                    f0_sum += f0 as f64;
+                                    f0_cnt += 1;
+                                }
+                                l_frs.push(fr);
+                            }
+                        }
+                        for fi in fb0..rb {
+                            if let Some((fr, f0)) = decode_single_lcod_frame(&raw, offsets[fi]) {
+                                if fr.voiced && (65.0..1200.0).contains(&f0) {
+                                    f0_sum += f0 as f64;
+                                    f0_cnt += 1;
+                                }
+                                r_frs.push(fr);
+                            }
+                        }
+                        if !l_frs.is_empty() && !r_frs.is_empty() {
+                            diphones.insert(key, (l_frs, r_frs));
+                        }
                     }
                 }
             }
@@ -785,6 +840,7 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
                 name: gname,
                 median_midi,
                 phones,
+                diphones,
             });
         }
     }
