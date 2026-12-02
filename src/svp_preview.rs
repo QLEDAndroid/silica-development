@@ -579,6 +579,7 @@ fn render_real_nofs_track(
     let tables = CoderTables::new(F_NYQ as f64);
 
     // Precompute active note & phoneme frame per hop
+    #[derive(Clone, Copy)]
     struct HopTarget<'a> {
         frame: &'a StudioNofsFrame,
         f0_hz: f32,
