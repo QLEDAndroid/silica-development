@@ -1,3 +1,4 @@
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink};
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ pub struct AudioPlayer {
     play_started: Option<Instant>,
     play_start_sec: f64,
     play_end_sec: f64,
+    pub active_device_name: String,
 }
 
 impl AudioPlayer {
@@ -20,6 +22,7 @@ impl AudioPlayer {
                 play_started: None,
                 play_start_sec: 0.0,
                 play_end_sec: 0.0,
+                active_device_name: "System Default".to_string(),
             },
             Err(_) => Self {
                 _stream: None,
@@ -28,8 +31,47 @@ impl AudioPlayer {
                 play_started: None,
                 play_start_sec: 0.0,
                 play_end_sec: 0.0,
+                active_device_name: "Unavailable".to_string(),
             },
         }
+    }
+
+    pub fn list_output_devices() -> Vec<String> {
+        let host = rodio::cpal::default_host();
+        let mut names = Vec::new();
+        if let Ok(devs) = host.output_devices() {
+            for d in devs {
+                if let Ok(n) = d.name() {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    pub fn select_device(&mut self, device_name: Option<&str>) -> Result<(), String> {
+        self.stop();
+        let Some(target) = device_name else {
+            let (stream, handle) = OutputStream::try_default().map_err(|e| e.to_string())?;
+            self._stream = Some(stream);
+            self.handle = Some(handle);
+            self.active_device_name = "System Default".to_string();
+            return Ok(());
+        };
+        let host = rodio::cpal::default_host();
+        let devs = host.output_devices().map_err(|e| e.to_string())?;
+        for d in devs {
+            if d.name().ok().as_deref() == Some(target) {
+                let (stream, handle) = OutputStream::try_from_device(&d).map_err(|e| e.to_string())?;
+                self._stream = Some(stream);
+                self.handle = Some(handle);
+                self.active_device_name = target.to_string();
+                return Ok(());
+            }
+        }
+        Err(format!("Audio device not found: {target}"))
     }
 
     pub fn play_slice(&mut self, samples: &[f32], sr: u32, start_sec: f64, end_sec: f64) {

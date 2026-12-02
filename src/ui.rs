@@ -823,6 +823,25 @@ impl eframe::App for SilicaStudioApp {
                                 ui.selectable_value(&mut self.analysis_threads, n, format!("{n} thread(s)"));
                             }
                         });
+                        ui.menu_button("Audio Output Device", |ui| {
+                            if ui.selectable_label(self.audio_player.active_device_name == "System Default", "System Default").clicked() {
+                                let _ = self.audio_player.select_device(None);
+                                ui.close_menu();
+                            }
+                            let devs = self.audio_devices.clone();
+                            for d in devs {
+                                if ui.selectable_label(self.audio_player.active_device_name == d, &d).clicked() {
+                                    if let Err(e) = self.audio_player.select_device(Some(&d)) {
+                                        self.log(format!("Audio device error: {e}"));
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Refresh Devices").clicked() {
+                                self.audio_devices = AudioPlayer::list_output_devices();
+                            }
+                        });
                     });
                     ui.menu_button("Addons", |ui| {
                         if ui.button("Open External Addons...").clicked() {
@@ -1280,6 +1299,28 @@ impl eframe::App for SilicaStudioApp {
                                             ui.selectable_value(&mut self.wizard_language, opt.to_string(), opt);
                                         }
                                     });
+                                ui.end_row();
+
+                                ui.label(RichText::new("Phone Table:").size(13.0_f32));
+                                ui.horizontal(|ui| {
+                                    if ui.button("Load Phone Table...").clicked() {
+                                        if let Some(pt_file) = rfd::FileDialog::new().add_filter("Phone Table JSON", &["json"]).pick_file() {
+                                            if let Ok(raw) = std::fs::read_to_string(&pt_file) {
+                                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                                    let cnt = val.get("phones").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                                                    let fname = pt_file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                                    self.custom_phone_table_info = format!("{cnt} phones ({fname})");
+                                                    self.log(format!("Loaded custom phone table: {} ({cnt} phones)", pt_file.display()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(&self.custom_phone_table_info)
+                                            .size(12.0_f32)
+                                            .color(Color32::from_rgb(0x90, 0xEE, 0x91)),
+                                    );
+                                });
                                 ui.end_row();
 
                                 ui.label(RichText::new("Output Format:").size(13.0_f32));
