@@ -988,6 +988,11 @@ impl eframe::App for SilicaStudioApp {
                             if ui.small_button("Hide").clicked() {
                                 self.show_console = false;
                             }
+                            if ui.small_button("Copy All").clicked() {
+                                let all_logs = self.console_logs.join("\n");
+                                ui.output_mut(|o| o.copied_text = all_logs);
+                                self.status_banner = "Copied full Build Log to clipboard".to_string();
+                            }
                         });
                     });
                     ui.separator();

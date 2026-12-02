@@ -566,7 +566,37 @@ fn analyze_and_pack_unit(
     target_dbfs: f64,
     pitch_mode: PitchEstimatorMode,
 ) -> Result<PackedUnit, String> {
-    let x = load_wav_mono_44k(&smp.wav_path)?;
+    let raw_x = load_wav_mono_44k(&smp.wav_path)?;
+    // Trim excessive leading/trailing silence (>0.20s) while shifting boundaries cleanly
+    let mut trim_start = 0.0_f64;
+    let mut trim_end = raw_x.len() as f64 / SAMPLE_RATE as f64;
+    if let (Some(first_ns), Some(last_ns)) = (
+        smp.phonemes.iter().position(|p| !is_silence(p)),
+        smp.phonemes.iter().rposition(|p| !is_silence(p)),
+    ) {
+        if last_ns + 1 < smp.boundaries.len() {
+            let lead = (smp.boundaries[first_ns] - 0.18).max(0.0);
+            let trail = (smp.boundaries[last_ns + 1] + 0.18).min(trim_end);
+            if trail > lead + 0.10 && (lead > 0.25 || trim_end - trail > 0.25) {
+                trim_start = lead;
+                trim_end = trail;
+            }
+        }
+    }
+    let s0_trim = ((trim_start * SAMPLE_RATE as f64).round() as usize).min(raw_x.len());
+    let s1_trim = ((trim_end * SAMPLE_RATE as f64).round() as usize).min(raw_x.len()).max((s0_trim + 1).min(raw_x.len()));
+    let x = raw_x[s0_trim..s1_trim].to_vec();
+    let trimmed_dur = x.len() as f64 / SAMPLE_RATE as f64;
+    let mut adj_bounds: Vec<f64> = smp
+        .boundaries
+        .iter()
+        .map(|&t| (t - trim_start).clamp(0.0, trimmed_dur))
+        .collect();
+    if let Some(first_b) = adj_bounds.first_mut() { *first_b = 0.0; }
+    if let Some(last_b) = adj_bounds.last_mut() { *last_b = trimmed_dur; }
+    let mut adj_smp = smp.clone();
+    adj_smp.boundaries = adj_bounds;
+    let smp = &adj_smp;
     let n_frames = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
     let mut v_mask = vec![false; n_frames];
     let mut sil_mask = vec![false; n_frames];
@@ -737,7 +767,7 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -18.5 + (target_dbfs - (-22.0));
+        let target_hdb = -16.0 + (target_dbfs - (-22.0));
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
         for fi in 0..n_frames {
@@ -1066,8 +1096,18 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             ));
         }
 
-        log(format!("[{gname}] Analyzed {} units -> auto-detected pitch '{}' ({g_med:.1} Hz)", units.len(), auto_p));
-        built_groups.push((auto_p, g_med, units));
+        // Preserve voice-color prefix (e.g. "SG_C4", "Soft_F4") so voice colors NEVER merge into main pitch layers!
+        let final_group_label = if let Some((prefix, _tail)) = gname.rsplit_once('_') {
+            if !prefix.is_empty() {
+                format!("{prefix}_{auto_p}")
+            } else {
+                auto_p.clone()
+            }
+        } else {
+            auto_p.clone()
+        };
+        log(format!("[{gname}] Analyzed {} units -> group '{}' ({g_med:.1} Hz)", units.len(), final_group_label));
+        built_groups.push((final_group_label, g_med, units));
         let _ = tx.send(BuildEvent::Progress((gi + 1) as f32 / total_groups as f32 * 0.85));
     }
 
@@ -1117,7 +1157,10 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 continue;
             }
             // Sort donor groups by strictly increasing semitone distance from group i
-            let mut neighbors: Vec<usize> = (0..built_groups.len()).filter(|&j| j != i).collect();
+            let my_prefix = built_groups[i].0.rsplit_once('_').map(|(pre, _)| pre).unwrap_or("");
+            let mut neighbors: Vec<usize> = (0..built_groups.len())
+                .filter(|&j| j != i && built_groups[j].0.rsplit_once('_').map(|(pre, _)| pre).unwrap_or("") == my_prefix)
+                .collect();
             neighbors.sort_by_key(|&j| (group_midis[j] - group_midis[i]).abs());
 
             let mut covered_now = group_sets[i].clone();
