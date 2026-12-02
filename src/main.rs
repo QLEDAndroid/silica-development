@@ -3,6 +3,7 @@
 mod addons;
 mod audio;
 mod dsp;
+mod importer;
 mod nofs;
 mod project;
 mod sfpk;

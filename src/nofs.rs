@@ -306,6 +306,7 @@ pub fn build_root_config_x91(
     pitch_names: &[String],
     hop_samples: usize,
     sample_rate: usize,
+    use_enc_only: bool,
 ) -> Vec<u8> {
     let mut group_mapdir_flat = Vec::new();
     let mut pt_flat = Vec::new();
@@ -361,7 +362,7 @@ pub fn build_root_config_x91(
     let mut rows: Vec<FeffRow> = vec![
         FeffRow::Str("language".into(), vec![language.into()]),
         FeffRow::Str("phoneset".into(), vec![phoneset.into()]),
-        FeffRow::I32("use_enc_only".into(), vec![1]),
+        FeffRow::I32("use_enc_only".into(), vec![if use_enc_only { 1 } else { 0 }]),
         FeffRow::Str("ac_ext".into(), vec!["lcod".into()]),
         FeffRow::F64("ac_order".into(), vec![72.0]),
         FeffRow::F64("ac_thop".into(), vec![hop_samples as f64, sample_rate as f64]),
@@ -376,7 +377,7 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_maxnhar".into(), vec![120.0]),
         FeffRow::F64("voc_maxnhar_e".into(), vec![5.0]),
         FeffRow::F64("voc_npsd".into(), vec![256.0]),
-        FeffRow::F64("voc_fnyq".into(), vec![sample_rate as f64 * 0.5]),
+        FeffRow::F64("voc_fnyq".into(), vec![if use_enc_only { sample_rate as f64 * 0.5 } else { 24000.0 }]),
         FeffRow::F64("voc_nchannel".into(), vec![4.0]),
         FeffRow::F64("voc_chanfreq".into(), vec![3000.0, 6000.0, 10000.0]),
         FeffRow::F64("voc_nspec".into(), vec![1025.0]),
@@ -410,10 +411,25 @@ pub fn build_root_config_x91(
         FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
         FeffRow::F64("res_db_ceil".into(), vec![24.0]),
         FeffRow::F64("res_db_floor".into(), vec![-24.0]),
-        FeffRow::Str("unitsynth".into(), vec![String::new(), String::new()]),
+        FeffRow::Str(
+            "unitsynth".into(),
+            if use_enc_only {
+                vec![String::new(), String::new()]
+            } else {
+                vec!["dir_enc_fwd".into(), "dir_enc_bwd".into()]
+            },
+        ),
         FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 6000.0, 0.0, 8000.0, -3.0, 24000.0, -3.0]),
         FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
     ]);
+    if !use_enc_only {
+        for (g_idx, g_dir) in group_names.iter().enumerate() {
+            rows.push(FeffRow::Str(
+                "unitsynth_embd".into(),
+                vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
+            ));
+        }
+    }
 
     encode_feff_config(&rows)
 }
@@ -432,9 +448,9 @@ pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
             0.0
         } else if hz <= 4000.0 {
             let t = (hz - 1200.0) / 2800.0;
-            -1.5 * (0.5 - 0.5 * (PI * t).cos())
+            -2.0 * (0.5 - 0.5 * (PI * t).cos())
         } else {
-            -1.5
+            -2.0
         };
         vt_up.push((-7.0 + tilt) as f32);
     }
@@ -461,7 +477,7 @@ pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
             floats.extend_from_slice(&nm_zero);
         }
     };
-    push_comp(f0_ref, f0_ref * 0.5, -0.08, &vt_down);
+    push_comp(f0_ref, f0_ref * 0.5, 0.04, &vt_down);
     push_comp(f0_ref, f0_ref * 2.0, 0.18, &vt_up);
 
     let mut bytes = Vec::with_capacity(floats.len() * 4);
@@ -472,16 +488,30 @@ pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
 }
 
 pub fn build_res_generator_stream() -> Vec<u8> {
-    // Neutral zero-output residual generator matching RynthV/SynthV Studio Flat
-    let mut floats: Vec<f32> = Vec::new();
-    let mut push_lin = |out_d: usize, in_d: usize| {
-        floats.push(out_d as f32);
-        floats.push(in_d as f32);
-        floats.extend(std::iter::repeat(0.0f32).take(out_d * in_d + out_d));
-    };
-    push_lin(64, 65);
-    push_lin(64, 64);
-    push_lin(256, 64);
+    // Exact 132,743-float (530,972-byte) zero-residual PsdResidual stream:
+    // [256.0] + lower[256](-100.0) + upper[256](-20.0) + offset[256](0.0)
+    // + Linear(128, 256) zero weights & bias
+    // + Linear(768, 128) zero weights, bias=[0.0]*256 + [-20.0]*512
+    let mut floats: Vec<f32> = Vec::with_capacity(132_743);
+    floats.push(256.0);
+    floats.extend(std::iter::repeat(-100.0f32).take(256));
+    floats.extend(std::iter::repeat(-20.0f32).take(256));
+    floats.extend(std::iter::repeat(0.0f32).take(256));
+
+    // Linear layer 1: [rows=128, cols=256, rows=128] + w + b
+    floats.push(128.0);
+    floats.push(256.0);
+    floats.push(128.0);
+    floats.extend(std::iter::repeat(0.0f32).take(128 * 256 + 128));
+
+    // Linear layer 2: [rows=768, cols=128, rows=768] + w + b
+    floats.push(768.0);
+    floats.push(128.0);
+    floats.push(768.0);
+    floats.extend(std::iter::repeat(0.0f32).take(768 * 128));
+    floats.extend(std::iter::repeat(0.0f32).take(256));
+    floats.extend(std::iter::repeat(-20.0f32).take(512));
+
     let mut bytes = Vec::with_capacity(floats.len() * 4);
     for f in floats {
         bytes.extend_from_slice(&f.to_le_bytes());
@@ -535,6 +565,7 @@ pub fn build_scratch_ude(
     let mut push_lin = |out_d: usize, in_d: usize, w: &[f32], b: &[f32]| {
         floats.push(out_d as f32);
         floats.push(in_d as f32);
+        floats.push(out_d as f32);
         floats.extend_from_slice(w);
         floats.extend_from_slice(b);
     };
@@ -544,6 +575,20 @@ pub fn build_scratch_ude(
     push_lin(32, 64, &w5, &b5);
     push_lin(1, 96, &w6, &b6);
 
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    for f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}
+
+pub fn build_unitsynth_encoder_stream(num_phones: usize) -> Vec<u8> {
+    // Minimal neutral directional encoder stream for use_enc_only=0 mode
+    let mut floats: Vec<f32> = Vec::new();
+    let p = num_phones.max(1);
+    floats.push(p as f32);
+    floats.push(32.0);
+    floats.extend(std::iter::repeat(0.0f32).take(p * 32));
     let mut bytes = Vec::with_capacity(floats.len() * 4);
     for f in floats {
         bytes.extend_from_slice(&f.to_le_bytes());

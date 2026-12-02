@@ -20,6 +20,13 @@ pub const HOP_SEC: f64 = HOP_SAMPLES as f64 / SAMPLE_RATE as f64;
 pub const N_FFT: usize = 2048;
 pub const F_NYQ: f32 = SAMPLE_RATE as f32 * 0.5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PitchEstimatorMode {
+    YinFast,
+    HarmonicRefined,
+    SwiftF0Onnx,
+}
+
 pub struct LoadedAudio {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
@@ -28,6 +35,8 @@ pub struct LoadedAudio {
     pub spec_cols: usize,
     pub spec_bins: usize,
     pub spec_data: Vec<f32>,
+    /// Per-column F0 pitch curve in Hz (0.0 = unvoiced) for spectrogram overlay
+    pub f0_curve: Vec<f32>,
 }
 
 pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
@@ -101,6 +110,56 @@ pub fn load_audio_for_editor(path: &Path) -> Result<LoadedAudio, String> {
         }
     }
 
+    // Compute lightweight F0 pitch curve aligned to spec_cols for spectrogram overlay
+    let mut f0_curve = vec![0.0f32; spec_cols];
+    let tau_min = (SAMPLE_RATE / 900).max(20);
+    let tau_max = (SAMPLE_RATE / 75).min(600);
+    let win_len = tau_max * 2;
+    for c in 0..spec_cols {
+        let start = (c * step).min(samples.len().saturating_sub(win_len));
+        if start + win_len > samples.len() {
+            continue;
+        }
+        let seg = &samples[start..start + win_len];
+        let energy: f32 = seg.iter().map(|s| s * s).sum::<f32>() / win_len as f32;
+        if energy < 1.5e-4 {
+            continue;
+        }
+        let mut best_tau = 0usize;
+        let mut best_val = 1.0f32;
+        let mut running_sum = 0.0f32;
+        for tau in 1..=tau_max {
+            let mut d = 0.0f32;
+            for j in 0..tau_max {
+                let diff = seg[j] - seg[j + tau];
+                d += diff * diff;
+            }
+            running_sum += d;
+            if tau >= tau_min && running_sum > 1e-9 {
+                let cmnd = d * (tau as f32) / running_sum;
+                if cmnd < best_val {
+                    best_val = cmnd;
+                    best_tau = tau;
+                }
+            }
+        }
+        if best_tau >= tau_min && best_val < 0.22 {
+            f0_curve[c] = SAMPLE_RATE as f32 / best_tau as f32;
+        }
+    }
+    if spec_cols >= 5 {
+        let raw_f0 = f0_curve.clone();
+        for c in 2..(spec_cols - 2) {
+            let mut w: Vec<f32> = raw_f0[c - 2..=c + 2].iter().copied().filter(|&v| v > 65.0).collect();
+            if w.len() >= 3 {
+                w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                f0_curve[c] = w[w.len() / 2];
+            } else {
+                f0_curve[c] = 0.0;
+            }
+        }
+    }
+
     Ok(LoadedAudio {
         samples,
         sample_rate: SAMPLE_RATE as u32,
@@ -108,6 +167,7 @@ pub fn load_audio_for_editor(path: &Path) -> Result<LoadedAudio, String> {
         spec_cols,
         spec_bins,
         spec_data,
+        f0_curve,
     })
 }
 
@@ -279,6 +339,7 @@ fn pitch_midi(label: &str) -> i32 {
     (oct + 1) * 12 + base + acc
 }
 
+#[derive(Clone)]
 struct PackedUnit {
     txt: Vec<u8>,
     txtp: Vec<u8>,
@@ -288,6 +349,137 @@ struct PackedUnit {
     lcod_items: Vec<Vec<u8>>,
     median_f0: f32,
     n_frames: usize,
+    diphones: Vec<(String, String)>,
+}
+
+fn make_synthetic_cl_br_unit(
+    phonemes: &[String],
+    boundaries: &[f64],
+    tables: &CoderTables,
+    group_f0_hz: f32,
+    is_breath: bool,
+) -> PackedUnit {
+    let dur = *boundaries.last().unwrap_or(&0.30);
+    let n_frames = ((dur / HOP_SEC).round() as usize).max(6);
+    let f_val = group_f0_hz.clamp(80.0, 1200.0);
+
+    let mut lcod_desc = Vec::new();
+    lcod_desc.extend_from_slice(&5u16.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x22, 0x12]);
+    lcod_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&1.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x22, 0x00]);
+    lcod_desc.extend_from_slice(&[0x22, 0x11]);
+    lcod_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&5.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x33, 0x22]);
+    lcod_desc.extend_from_slice(&64u32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x33, 0x02]);
+    lcod_desc.extend_from_slice(&5u32.to_le_bytes());
+    lcod_desc.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut thumb_desc = Vec::new();
+    thumb_desc.extend_from_slice(&2u16.to_le_bytes());
+    thumb_desc.extend_from_slice(&[0x33, 0x00]);
+    thumb_desc.extend_from_slice(&32u32.to_le_bytes());
+    thumb_desc.extend_from_slice(&[0x12, 0x01]);
+    thumb_desc.extend_from_slice(&0u32.to_le_bytes());
+
+    // Gentle breath spectral envelope (soft pink tilt, never harsh) or dead-quiet glottal stop
+    let mut spec64_all = vec![vec![-10.0f32; 64]; n_frames];
+    if is_breath {
+        let mid_t0 = boundaries.get(1).copied().unwrap_or(0.05);
+        let mid_t1 = boundaries.get(2).copied().unwrap_or(dur - 0.05);
+        for fi in 0..n_frames {
+            let t = fi as f64 * HOP_SEC;
+            if t >= mid_t0 && t <= mid_t1 {
+                let u = ((t - mid_t0) / (mid_t1 - mid_t0).max(0.02)) as f32;
+                let env = (std::f32::consts::PI * u.clamp(0.0, 1.0)).sin();
+                for k in 0..64 {
+                    let frac = k as f32 / 63.0;
+                    // Soft natural breath contour around -5.8 Np -> -7.6 Np
+                    let base = -5.8 - 1.8 * frac;
+                    spec64_all[fi][k] = -10.0 + (base - (-10.0)) * env;
+                }
+            }
+        }
+    }
+
+    let mut lcod_items = Vec::with_capacity(n_frames);
+    let rd_u16 = ((1.20f32 / 5.0) * 65535.0).round() as u16;
+    for fi in 0..n_frames {
+        let mut row = vec![0u8; 98];
+        row[0] = 0; // unvoiced
+        row[1..5].copy_from_slice(&f_val.to_le_bytes());
+        row[5..7].copy_from_slice(&rd_u16.to_le_bytes());
+        let sp = &spec64_all[fi];
+        let mut cmin = f32::INFINITY;
+        let mut cmax = f32::NEG_INFINITY;
+        for &v in sp {
+            cmin = cmin.min(v);
+            cmax = cmax.max(v);
+        }
+        if (cmax - cmin) < 1e-6 {
+            cmax = cmin + 1.0;
+        }
+        row[7..11].copy_from_slice(&cmin.to_le_bytes());
+        row[11..15].copy_from_slice(&cmax.to_le_bytes());
+        let mut sp_u8 = [0u8; 64];
+        for k in 0..64 {
+            sp_u8[k] = (((sp[k] - cmin) / (cmax - cmin)) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        row[15] = sp_u8[0];
+        row[16] = 0;
+        for blk in 0..4 {
+            let off = 17 + blk * 17;
+            row[off] = 0x88;
+            row[off + 1..off + 17].copy_from_slice(&sp_u8[blk * 16..(blk + 1) * 16]);
+        }
+        // bap5 = [1.0; 5]
+        let bmin = 0.999f32;
+        let bmax = 1.000f32;
+        row[85..89].copy_from_slice(&bmin.to_le_bytes());
+        row[89..93].copy_from_slice(&bmax.to_le_bytes());
+        for k in 0..5 {
+            row[93 + k] = 255;
+        }
+        lcod_items.push(row);
+    }
+
+    let mut thumb_items = Vec::new();
+    for b0 in (0..n_frames).step_by(6) {
+        let b1 = (b0 + 6).min(n_frames);
+        let cnt = (b1 - b0) as f32;
+        let mut avg = [0.0f32; 32];
+        for fi in b0..b1 {
+            for r in 0..64 {
+                let s = spec64_all[fi][r];
+                for c in 0..32 {
+                    avg[c] += s * tables.thumb_mat[r * 32 + c];
+                }
+            }
+        }
+        let mut item = Vec::with_capacity(32 * 4 + 2);
+        for c in 0..32 {
+            item.extend_from_slice(&(avg[c] / cnt).to_le_bytes());
+        }
+        item.extend_from_slice(&((b1 - b0) as i16).to_le_bytes());
+        thumb_items.push(item);
+    }
+
+    let (txt, txtp) = build_txt_and_txtp(phonemes, boundaries);
+    let diphones: Vec<(String, String)> = phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
+    PackedUnit {
+        txt,
+        txtp,
+        thumb_desc,
+        thumb_items,
+        lcod_desc,
+        lcod_items,
+        median_f0: f_val,
+        n_frames,
+        diphones,
+    }
 }
 
 fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64]) -> (Vec<u8>, Vec<u8>) {
@@ -296,7 +488,7 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64]) -> (Vec<u8>, Vec<
     txt.extend_from_slice(&(phonemes.len() as u32).to_le_bytes());
     for (i, ph) in phonemes.iter().enumerate() {
         let ep = boundaries[i + 1];
-        let fl: u8 = if is_silence(ph) { 0 } else { 1 };
+        let fl: u8 = 1;
         let pb = ph.as_bytes();
         txt.extend_from_slice(&ep.to_le_bytes());
         txt.push(fl);
@@ -319,7 +511,7 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64]) -> (Vec<u8>, Vec<
         }
     }
     for (i, ph) in phonemes.iter().enumerate() {
-        let fl: u8 = if is_silence(ph) { 0 } else { 1 };
+        let fl: u8 = 1;
         let pb = ph.as_bytes();
         txtp.extend_from_slice(&eps[i].to_le_bytes());
         txtp.push(fl);
@@ -329,12 +521,49 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64]) -> (Vec<u8>, Vec<
     (txt, txtp)
 }
 
+fn refine_f0_harmonic_continuity(f0: &mut [f32], v_mask: &[bool]) {
+    let n = f0.len();
+    if n < 5 {
+        return;
+    }
+    let mut voiced_vals: Vec<f32> = f0.iter().zip(v_mask.iter()).filter(|&(&f, &v)| v && f > 65.0).map(|(&f, _)| f).collect();
+    if voiced_vals.len() < 5 {
+        return;
+    }
+    voiced_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = voiced_vals[voiced_vals.len() / 2];
+
+    for i in 0..n {
+        if v_mask[i] && f0[i] > 65.0 {
+            if f0[i] > med * 1.75 && f0[i] * 0.5 >= 65.0 {
+                f0[i] *= 0.5;
+            } else if f0[i] < med * 0.58 && f0[i] * 2.0 <= 1200.0 {
+                f0[i] *= 2.0;
+            }
+        }
+    }
+    let orig = f0.to_vec();
+    for i in 2..(n - 2) {
+        if v_mask[i] {
+            let mut w: Vec<f32> = (i - 2..=i + 2)
+                .filter(|&k| v_mask[k] && orig[k] > 65.0)
+                .map(|k| orig[k])
+                .collect();
+            if w.len() >= 3 {
+                w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                f0[i] = w[w.len() / 2];
+            }
+        }
+    }
+}
+
 fn analyze_and_pack_unit(
     smp: &AnnotatedSample,
     voiced_map: &HashMap<String, bool>,
     tables: &CoderTables,
     expected_f0_hz: Option<f64>,
     target_dbfs: f64,
+    pitch_mode: PitchEstimatorMode,
 ) -> Result<PackedUnit, String> {
     let x = load_wav_mono_44k(&smp.wav_path)?;
     let n_frames = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
@@ -362,7 +591,10 @@ fn analyze_and_pack_unit(
         Some(ef) if (65.0..=1050.0).contains(&ef) => ((ef * 0.65).max(65.0), (ef * 1.55).min(1050.0)),
         _ => (65.0, 1050.0),
     };
-    let f0 = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
+    let mut f0 = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
+    if pitch_mode == PitchEstimatorMode::HarmonicRefined || pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
+        refine_f0_harmonic_continuity(&mut f0, &v_mask);
+    }
     let mut pos_f0: Vec<f32> = f0.iter().copied().filter(|&v| v > 65.0).collect();
     pos_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med_f0 = if pos_f0.is_empty() { 220.0 } else { pos_f0[pos_f0.len() / 2] };
@@ -433,7 +665,7 @@ fn analyze_and_pack_unit(
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
             let tilt_db = 10.0 * (low_e / mid_e).log10();
-            rd_all[fi] = (0.98 + 0.014 * tilt_db.max(0.0)).clamp(0.95, 1.32);
+            rd_all[fi] = (0.98 + 0.012 * tilt_db.max(0.0)).clamp(0.95, 1.28);
         }
 
         // Project 0.5 * ln(sm) onto 64 Mel bins
@@ -470,11 +702,29 @@ fn analyze_and_pack_unit(
         spec64_all[fi] = sp;
     }
 
-    // Calibrate harmonic RMS to target (-21.0 dBFS default) + soft unvoiced / 'h' rolloff
+    // Light 3-frame [0.20, 0.60, 0.20] temporal smoothing across contiguous voiced frames
+    if n_frames >= 3 {
+        let orig_sp = spec64_all.clone();
+        let orig_bp = bap5_all.clone();
+        let orig_rd = rd_all.clone();
+        for fi in 1..(n_frames - 1) {
+            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1] {
+                for k in 0..64 {
+                    spec64_all[fi][k] = 0.20 * orig_sp[fi - 1][k] + 0.60 * orig_sp[fi][k] + 0.20 * orig_sp[fi + 1][k];
+                }
+                for b in 0..5 {
+                    bap5_all[fi][b] = 0.20 * orig_bp[fi - 1][b] + 0.60 * orig_bp[fi][b] + 0.20 * orig_bp[fi + 1][b];
+                }
+                rd_all[fi] = 0.20 * orig_rd[fi - 1] + 0.60 * orig_rd[fi] + 0.20 * orig_rd[fi + 1];
+            }
+        }
+    }
+
+    // Calibrate harmonic RMS to exact Python sweet spot (-18.5 dB default) + soft unvoiced ceiling (-3.60 Np)
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -21.0 + (target_dbfs - (-22.0));
+        let target_hdb = -18.5 + (target_dbfs - (-22.0));
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
         for fi in 0..n_frames {
@@ -487,7 +737,7 @@ fn analyze_and_pack_unit(
                 }
             } else {
                 for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    *v += u_delta;
+                    *v = (*v + u_delta).min(-3.60);
                     if h_mask[fi] {
                         let tilt = -1.10 * (k as f32 / 63.0);
                         *v += -0.95 + tilt;
@@ -601,6 +851,7 @@ fn analyze_and_pack_unit(
         lcod_items,
         median_f0: med_f0,
         n_frames,
+        diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
     })
 }
 
@@ -612,6 +863,10 @@ pub struct BuildConfig {
     pub auto_sanitize: bool,
     pub export_sfpk: bool,
     pub selected_groups: Vec<String>,
+    pub synth_missing_cl_br: bool,
+    pub pitch_mode: PitchEstimatorMode,
+    pub analysis_threads: usize, // 0 = Auto
+    pub store_llsm: bool,
 }
 
 pub enum BuildEvent {
@@ -707,41 +962,186 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             None
         };
 
-        let units: Vec<PackedUnit> = smps
-            .par_iter()
-            .filter_map(|s| analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs).ok())
-            .collect();
+        let pitch_mode = cfg.pitch_mode;
+        let run_pack = || -> Vec<PackedUnit> {
+            smps.par_iter()
+                .filter_map(|s| {
+                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode).ok()
+                })
+                .collect()
+        };
+        let mut units: Vec<PackedUnit> = if cfg.analysis_threads > 0 {
+            match rayon::ThreadPoolBuilder::new().num_threads(cfg.analysis_threads).build() {
+                Ok(pool) => pool.install(run_pack),
+                Err(_) => run_pack(),
+            }
+        } else {
+            run_pack()
+        };
 
         let mut g_f0s: Vec<f32> = units.iter().map(|u| u.median_f0).filter(|&v| v > 65.0).collect();
         g_f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let g_med = if g_f0s.is_empty() { 261.6 } else { g_f0s[g_f0s.len() / 2] };
         let auto_p = pitch_name_from_hz(g_med);
+
+        // Verify whether real recorded cl / br segments already exist in this group
+        let mut real_cl_cnt = 0usize;
+        let mut real_br_cnt = 0usize;
+        for s in smps {
+            for (i, ph) in s.phonemes.iter().enumerate() {
+                let dt = s.boundaries[i + 1] - s.boundaries[i];
+                if ph == "cl" && dt >= 0.015 {
+                    real_cl_cnt += 1;
+                } else if ph == "br" && dt >= 0.030 {
+                    real_br_cnt += 1;
+                }
+            }
+        }
+        let supports_cl = work_proj.language.to_lowercase() != "mandarin";
+        let need_cl = supports_cl && real_cl_cnt == 0;
+        let need_br = real_br_cnt == 0;
+
+        if real_cl_cnt > 0 || real_br_cnt > 0 {
+            log(format!(
+                "[{gname}] Verified real recorded segments: cl={real_cl_cnt}, br={real_br_cnt} (keeping pure recorded units)."
+            ));
+        }
+        if (need_cl || need_br) && cfg.synth_missing_cl_br {
+            let core_vowels: Vec<&str> = match work_proj.language.to_lowercase().as_str() {
+                "english" => vec!["aa", "ae", "ah", "ao", "eh", "ih", "iy", "ow", "uh", "uw"],
+                "mandarin" => vec!["a", "e", "i", "o", "u", "y"],
+                _ => vec!["a", "i", "u", "e", "o", "N"],
+            };
+            let mut added_syn = 0usize;
+            if need_cl {
+                let phs = vec!["sil".into(), "cl".into(), "sil".into()];
+                let bnds = vec![0.0, 0.06, 0.14, 0.22];
+                units.push(make_synthetic_cl_br_unit(&phs, &bnds, &tables, g_med, false));
+                added_syn += 1;
+                for &v in &core_vowels {
+                    let phs_v = vec!["sil".into(), "cl".into(), v.into(), "cl".into(), "sil".into()];
+                    let bnds_v = vec![0.0, 0.05, 0.11, 0.22, 0.28, 0.34];
+                    units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, false));
+                    added_syn += 1;
+                }
+            }
+            if need_br {
+                let phs = vec!["sil".into(), "br".into(), "sil".into()];
+                let bnds = vec![0.0, 0.06, 0.24, 0.32];
+                units.push(make_synthetic_cl_br_unit(&phs, &bnds, &tables, g_med, true));
+                added_syn += 1;
+                for &v in &core_vowels {
+                    let phs_v = vec!["sil".into(), "br".into(), v.into(), "br".into(), "sil".into()];
+                    let bnds_v = vec![0.0, 0.05, 0.20, 0.30, 0.45, 0.52];
+                    units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, true));
+                    added_syn += 1;
+                }
+            }
+            log(format!(
+                "[{gname}] Added {added_syn} fallback unit(s) for unrecorded {}{} (real recorded units untouched).",
+                if need_cl { "cl" } else { "" },
+                if need_cl && need_br { "/br" } else if need_br { "br" } else { "" }
+            ));
+        } else if need_cl || need_br {
+            log(format!(
+                "[{gname}] Note: no recorded {}{} found (optional auto-fill disabled).",
+                if need_cl { "cl" } else { "" },
+                if need_cl && need_br { "/br" } else if need_br { "br" } else { "" }
+            ));
+        }
+
         log(format!("[{gname}] Analyzed {} units -> auto-detected pitch '{}' ({g_med:.1} Hz)", units.len(), auto_p));
         built_groups.push((auto_p, g_med, units));
         let _ = tx.send(BuildEvent::Progress((gi + 1) as f32 / total_groups as f32 * 0.85));
     }
 
-    // Sort groups ascending by MIDI pitch and deduplicate names
+    // Merge duplicate auto-detected pitch layers (e.g. two folders both detecting as 'D4')
     built_groups.sort_by_key(|(p, _, _)| pitch_midi(p));
-    let mut used = HashSet::new();
+    let mut merged_groups: Vec<(String, f32, Vec<PackedUnit>)> = Vec::new();
+    for (p, hz, mut units) in built_groups {
+        if let Some(last) = merged_groups.last_mut() {
+            if last.0 == p {
+                let n0 = last.2.len().max(1) as f32;
+                let n1 = units.len().max(1) as f32;
+                last.1 = (last.1 * n0 + hz * n1) / (n0 + n1);
+                last.2.append(&mut units);
+                log(format!("[{p}] Merged duplicate auto-detected pitch layer into single '{p}' group."));
+                continue;
+            }
+        }
+        merged_groups.push((p, hz, units));
+    }
+    let mut built_groups = merged_groups;
+
+    // Nearest-neighbor cross-group diphone backfill (100% real recorded units only)
+    if built_groups.len() > 1 {
+        let mut all_diphones: HashSet<(String, String)> = HashSet::new();
+        let mut group_sets: Vec<HashSet<(String, String)>> = Vec::with_capacity(built_groups.len());
+        let mut group_midis: Vec<i32> = Vec::with_capacity(built_groups.len());
+        for (p, _, units) in &built_groups {
+            let mut set = HashSet::new();
+            for u in units {
+                for dp in &u.diphones {
+                    set.insert(dp.clone());
+                    all_diphones.insert(dp.clone());
+                }
+            }
+            group_sets.push(set);
+            group_midis.push(pitch_midi(p));
+        }
+
+        let mut borrowed_per_group: Vec<Vec<PackedUnit>> = vec![Vec::new(); built_groups.len()];
+        for i in 0..built_groups.len() {
+            let missing: Vec<(String, String)> = all_diphones
+                .iter()
+                .filter(|dp| !group_sets[i].contains(*dp))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            // Sort donor groups by strictly increasing semitone distance from group i
+            let mut neighbors: Vec<usize> = (0..built_groups.len()).filter(|&j| j != i).collect();
+            neighbors.sort_by_key(|&j| (group_midis[j] - group_midis[i]).abs());
+
+            let mut covered_now = group_sets[i].clone();
+            for dp in missing {
+                if covered_now.contains(&dp) {
+                    continue;
+                }
+                'find_donor: for &nb in &neighbors {
+                    if let Some(unit) = built_groups[nb].2.iter().find(|u| u.diphones.contains(&dp)) {
+                        for u_dp in &unit.diphones {
+                            covered_now.insert(u_dp.clone());
+                        }
+                        borrowed_per_group[i].push(unit.clone());
+                        break 'find_donor;
+                    }
+                }
+            }
+        }
+        for i in 0..built_groups.len() {
+            if !borrowed_per_group[i].is_empty() {
+                let n_b = borrowed_per_group[i].len();
+                let p_lbl = built_groups[i].0.clone();
+                built_groups[i].2.append(&mut borrowed_per_group[i]);
+                log(format!("[{p_lbl}] Nearest-neighbor backfill: borrowed {n_b} real unit(s) from closest pitch neighbor."));
+            }
+        }
+    }
+
     let mut group_names = Vec::new();
     let mut pitch_names = Vec::new();
     let mut group_f0s = Vec::new();
     for (p, hz, _) in &built_groups {
-        let mut gn = p.clone();
-        let mut k = 2;
-        while used.contains(&gn) {
-            gn = format!("{p}_{k}");
-            k += 1;
-        }
-        used.insert(gn.clone());
-        group_names.push(gn);
+        group_names.push(p.clone());
         pitch_names.push(p.clone());
         group_f0s.push(*hz);
     }
 
     // Serialize NOFS v10
     let mut writer = NofsWriter::new();
+    let use_enc_only = !cfg.store_llsm;
     let x91 = build_root_config_x91(
         &work_proj.language,
         &work_proj.phoneset,
@@ -749,6 +1149,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         &pitch_names,
         HOP_SAMPLES,
         SAMPLE_RATE,
+        use_enc_only,
     );
     writer.add_plaintext(b"\x91", x91, false);
     writer.add_plaintext(b".name", cfg.voice_name.as_bytes().to_vec(), false);
@@ -785,6 +1186,16 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         );
     }
     writer.add_plaintext(b"psdres.weights", build_res_generator_stream(), false);
+    if !use_enc_only {
+        let dir_blob = build_unitsynth_encoder_stream(inv.len());
+        writer.add_plaintext(b"dir_enc_fwd", dir_blob.clone(), true);
+        writer.add_plaintext(b"dir_enc_bwd", dir_blob, true);
+        let embd_zero = vec![0u8; 32 * 4];
+        for g_idx in 0..group_names.len() {
+            writer.add_plaintext(format!("embd_{g_idx}_0").as_bytes(), embd_zero.clone(), true);
+            writer.add_plaintext(format!("embd_{g_idx}_1").as_bytes(), embd_zero.clone(), true);
+        }
+    }
 
     let mut total_units = 0usize;
     let mut total_frames = 0usize;

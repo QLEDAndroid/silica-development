@@ -1,6 +1,7 @@
 use crate::addons::{discover_addons, run_addon_async, AddonEvent, DiscoveredAddon};
 use crate::audio::AudioPlayer;
-use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio};
+use crate::importer::{run_nofs_import_async, run_s5l_import_async, ImportEvent};
+use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio, PitchEstimatorMode};
 use crate::project::{
     compute_coverage, create_new_project, draft_sample_from_filename, evaluate_sample_health,
     import_wavs_into_group, is_silence, is_vowel, load_project, save_sample_annotation,
@@ -36,6 +37,13 @@ pub struct SilicaStudioApp {
     target_dbfs: f64,
     auto_sanitize: bool,
     export_sfpk: bool,
+    synth_missing_cl_br: bool,
+    pitch_mode: PitchEstimatorMode,
+    analysis_threads: usize,
+    show_pitch_curve: bool,
+    store_llsm: bool,
+    import_rx: Option<Receiver<ImportEvent>>,
+    is_importing: bool,
 
     // Background multi-threaded Rust build state
     build_rx: Option<Receiver<BuildEvent>>,
@@ -100,6 +108,13 @@ impl SilicaStudioApp {
             target_dbfs: -22.0,
             auto_sanitize: true,
             export_sfpk: true,
+            synth_missing_cl_br: true,
+            pitch_mode: PitchEstimatorMode::HarmonicRefined,
+            analysis_threads: 0,
+            show_pitch_curve: true,
+            store_llsm: false,
+            import_rx: None,
+            is_importing: false,
             build_rx: None,
             build_progress: 0.0,
             is_building: false,
@@ -240,6 +255,10 @@ impl SilicaStudioApp {
             auto_sanitize: self.auto_sanitize,
             export_sfpk: self.export_sfpk,
             selected_groups: self.build_selected_groups.iter().cloned().collect(),
+            synth_missing_cl_br: self.synth_missing_cl_br,
+            pitch_mode: self.pitch_mode,
+            analysis_threads: self.analysis_threads,
+            store_llsm: self.store_llsm,
         };
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
@@ -303,6 +322,37 @@ impl SilicaStudioApp {
         if addon_done {
             self.addon_running = false;
             self.addon_rx = None;
+        }
+
+        // Poll .nofs / .s5l background importer
+        let mut import_done_dir: Option<PathBuf> = None;
+        let mut import_finished = false;
+        let mut imp_events = Vec::new();
+        if let Some(rx) = &self.import_rx {
+            while let Ok(ev) = rx.try_recv() {
+                imp_events.push(ev);
+            }
+        }
+        for ev in imp_events {
+            match ev {
+                ImportEvent::Log(m) => self.log(m),
+                ImportEvent::Progress(p) => self.build_progress = p.clamp(0.0, 1.0),
+                ImportEvent::Finished(Ok(dir)) => {
+                    import_done_dir = Some(dir);
+                    import_finished = true;
+                }
+                ImportEvent::Finished(Err(err)) => {
+                    self.log(format!("IMPORT FAILED: {err}"));
+                    import_finished = true;
+                }
+            }
+        }
+        if import_finished {
+            self.is_importing = false;
+            self.import_rx = None;
+        }
+        if let Some(dir) = import_done_dir {
+            self.open_project_dir(dir);
         }
     }
 
@@ -566,7 +616,7 @@ fn phoneme_color(ph: &str) -> Color32 {
 impl eframe::App for SilicaStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_build_events();
-        if self.is_building || self.addon_running || self.audio_player.is_playing() {
+        if self.is_building || self.is_importing || self.addon_running || self.audio_player.is_playing() {
             ctx.request_repaint();
         }
 
@@ -753,12 +803,26 @@ impl eframe::App for SilicaStudioApp {
                     });
                     ui.menu_button("View", |ui| {
                         ui.checkbox(&mut self.show_spectrogram, "Show Spectrogram Lane");
+                        ui.checkbox(&mut self.show_pitch_curve, "Show Pitch Curve (F0)");
                         ui.checkbox(&mut self.show_inspector, "Show Inspector / Settings");
                         ui.checkbox(&mut self.show_console, "Show Build Console");
                         if ui.button("Fit Audio to View").clicked() {
                             self.fit_requested = true;
                             ui.close_menu();
                         }
+                    });
+                    ui.menu_button("Settings", |ui| {
+                        ui.menu_button("Pitch Estimator", |ui| {
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic Refined (High Accuracy)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "Native YIN (Fast)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 ONNX (models/f0_estimator.onnx)");
+                        });
+                        ui.menu_button("Analysis Threads", |ui| {
+                            ui.selectable_value(&mut self.analysis_threads, 0, "Auto (All Cores)");
+                            for n in [1usize, 2, 4, 8, 16] {
+                                ui.selectable_value(&mut self.analysis_threads, n, format!("{n} thread(s)"));
+                            }
+                        });
                     });
                     ui.menu_button("Addons", |ui| {
                         if ui.button("Open External Addons...").clicked() {
@@ -1108,6 +1172,8 @@ impl eframe::App for SilicaStudioApp {
                 ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Loudness (dB)"));
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
+                ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
+                ui.checkbox(&mut self.store_llsm, "High-detail acoustic mode (recommended for Mandarin)");
                 if let Some(proj) = &self.project {
                     if proj.groups_order.len() > 1 {
                         ui.add_space(4.0);
@@ -1248,6 +1314,32 @@ impl eframe::App for SilicaStudioApp {
                             if ui.add_sized([half_w, 34.0_f32], egui::Button::new("Open Existing...")).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.open_project_dir(dir);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!self.is_importing, egui::Button::new("Import .nofs...").min_size(Vec2::new(half_w, 34.0_f32))).clicked() {
+                                if let Some(nofs_f) = rfd::FileDialog::new().add_filter("Voicebank (.nofs)", &["nofs"]).pick_file() {
+                                    if let Some(dest) = rfd::FileDialog::new().pick_folder() {
+                                        let (tx, rx) = mpsc::channel();
+                                        self.import_rx = Some(rx);
+                                        self.is_importing = true;
+                                        self.show_console = true;
+                                        run_nofs_import_async(nofs_f, dest, tx);
+                                    }
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui.add_enabled(!self.is_importing, egui::Button::new("Import .s5l...").min_size(Vec2::new(half_w, 34.0_f32))).clicked() {
+                                if let Some(s5l_f) = rfd::FileDialog::new().add_filter("Voicebank (.s5l)", &["s5l"]).pick_file() {
+                                    if let Some(dest) = rfd::FileDialog::new().pick_folder() {
+                                        let (tx, rx) = mpsc::channel();
+                                        self.import_rx = Some(rx);
+                                        self.is_importing = true;
+                                        self.show_console = true;
+                                        run_s5l_import_async(s5l_f, dest, tx);
+                                    }
                                 }
                             }
                         });
@@ -1451,6 +1543,47 @@ impl eframe::App for SilicaStudioApp {
                         painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 1.0), y1)), 0.0_f32, col);
                     }
                 }
+                let max_spec_hz = (aud.sample_rate as f32 * 0.5) * (aud.spec_bins as f32 / 128.0);
+                for (hz, lbl) in [(500.0_f32, "500"), (1000.0_f32, "1k"), (2000.0_f32, "2k"), (4000.0_f32, "4k")] {
+                    if hz < max_spec_hz {
+                        let gy = srect.bottom() - (hz / max_spec_hz) * srect.height();
+                        painter.line_segment(
+                            [Pos2::new(srect.left(), gy), Pos2::new(srect.right(), gy)],
+                            Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(180, 180, 180, 35)),
+                        );
+                        painter.text(
+                            Pos2::new(srect.right() - 4.0_f32, gy - 1.0_f32),
+                            egui::Align2::RIGHT_BOTTOM,
+                            lbl,
+                            FontId::proportional(9.5_f32),
+                            Color32::from_rgba_unmultiplied(200, 200, 200, 130),
+                        );
+                    }
+                }
+                if self.show_pitch_curve && aud.f0_curve.len() == aud.spec_cols {
+                    let pitch_col = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+                    let mut prev_pt: Option<Pos2> = None;
+                    for c in 0..aud.spec_cols {
+                        let f = aud.f0_curve[c];
+                        if f > 65.0 && f < max_spec_hz {
+                            let cx = sec_to_x((c as f64 + 0.5) * col_dt);
+                            let cy = (srect.bottom() - (f / max_spec_hz) * srect.height()).clamp(srect.top(), srect.bottom());
+                            if cx >= srect.left() && cx <= srect.right() {
+                                let pt = Pos2::new(cx, cy);
+                                if let Some(p0) = prev_pt {
+                                    if (pt.x - p0.x) < 28.0_f32 && (pt.y - p0.y).abs() < 40.0_f32 {
+                                        painter.line_segment([p0, pt], Stroke::new(1.6_f32, pitch_col));
+                                    }
+                                }
+                                prev_pt = Some(pt);
+                            } else {
+                                prev_pt = None;
+                            }
+                        } else {
+                            prev_pt = None;
+                        }
+                    }
+                }
             }
 
             // Draw Phoneme Ribbons (sharp SynthV 1px-rounded blocks)
@@ -1555,6 +1688,10 @@ impl eframe::App for SilicaStudioApp {
                 }
                 if resp.clicked() {
                     let t = x_to_sec(pos.x);
+                    if pos.y <= ruler_rect.bottom() {
+                        let start_t = t.clamp(0.0, (aud.duration_sec - 0.05).max(0.0));
+                        self.audio_player.play_slice(&aud.samples, aud.sample_rate, start_t, aud.duration_sec);
+                    }
                     for i in 0..smp.phonemes.len() {
                         if t >= smp.boundaries[i] && t <= smp.boundaries[i + 1] {
                             self.selected_phoneme = Some(i);
