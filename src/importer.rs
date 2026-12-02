@@ -640,99 +640,95 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
     let raw = std::fs::read(nofs_path).map_err(|e| format!("Failed to read .nofs: {e}"))?;
     let entries = parse_nofs_entries(&raw)?;
 
-    let cfg_blob = entries
-        .get(b"config".as_slice())
-        .map(|e| lcg_xor_bytes(&e.data))
+    let cfg = entries
+        .get(&vec![0x91u8])
+        .map(|e| decode_feff_strings(&e.data))
         .unwrap_or_default();
-    let cfg_map = decode_feff_strings(&cfg_blob);
 
-    let voice_name = cfg_map
-        .get("name")
-        .and_then(|v| v.first())
-        .cloned()
+    let voice_name = entries
+        .get(b".name".as_slice())
+        .map(|e| String::from_utf8_lossy(&e.data).trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             nofs_path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Voicebank".into())
         });
-    let language = cfg_map
+    let language = cfg
         .get("language")
         .and_then(|v| v.first())
         .cloned()
         .unwrap_or_else(|| "japanese".into());
 
-    let mut group_names: Vec<String> = Vec::new();
-    for k in entries.keys() {
-        if let Some(pos) = k.iter().position(|&b| b == 0x01) {
-            if k.ends_with(b"entries") {
-                if let Ok(g) = std::str::from_utf8(&k[..pos]) {
-                    if !g.is_empty() && !group_names.contains(&g.to_string()) {
-                        group_names.push(g.to_string());
-                    }
-                }
-            }
-        }
-    }
-    group_names.sort();
+    let group_names: Vec<String> = cfg
+        .get("pt_group")
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            cfg.get("default_group")
+                .cloned()
+                .unwrap_or_else(|| vec!["C4".into()])
+        });
+
     if group_names.is_empty() {
         return Err("No voice groups found in .nofs archive.".into());
     }
 
     let mut groups_out = Vec::new();
+    let hop_sec = HOP_SAMPLES as f64 / SAMPLE_RATE as f64;
+
     for gname in group_names {
         let mut phones: HashMap<String, Vec<StudioNofsFrame>> = HashMap::new();
         let mut f0_sum = 0.0_f64;
         let mut f0_cnt = 0usize;
 
-        let g_entries_key = [gname.as_bytes(), &[0x01], b"entries"].concat();
-        let unit_names: Vec<String> = if let Some(ge) = entries.get(&g_entries_key) {
-            let dec = lcg_xor_bytes(&ge.data);
-            decode_feff_strings(&dec)
-                .into_values()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut cat_k = gname.as_bytes().to_vec();
+        cat_k.extend_from_slice(&[0x82, 0x93]);
+        let unit_names: Vec<String> = entries
+            .get(&cat_k)
+            .map(|e| decode_feff_strings(&e.data).remove("entries").unwrap_or_default())
+            .unwrap_or_default();
 
-        // Scan units and collect representative phoneme frames (capped at 140 frames/phone for fast loading)
         for uname in &unit_names {
-            let lcod_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"lcod"].concat();
-            let txt_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"txt"].concat();
-            let txtp_key = [gname.as_bytes(), &[0x01], b"a", &[0x01], uname.as_bytes(), &[0x91], b"txtp"].concat();
+            let mut k_txt = gname.as_bytes().to_vec();
+            k_txt.extend_from_slice(&[0x82, 0xA1, 0x82]);
+            k_txt.extend_from_slice(uname.as_bytes());
+            k_txt.extend_from_slice(&[0x81, b't', b'x', b't']);
 
-            let Some(lcod_ent) = entries.get(&lcod_key) else {
+            let mut k_lcod = gname.as_bytes().to_vec();
+            k_lcod.extend_from_slice(&[0x82, 0xA3, 0x82]);
+            k_lcod.extend_from_slice(uname.as_bytes());
+            k_lcod.extend_from_slice(&[0x81, b'l', b'c', b'o', b'd']);
+
+            let (Some(e_txt), Some(e_lcod)) = (entries.get(&k_txt), entries.get(&k_lcod)) else {
                 continue;
             };
-            let segs = if let Some(te) = entries.get(&txt_key).or_else(|| entries.get(&txtp_key)) {
-                decode_txt_segments(&te.data)
-            } else {
-                continue;
-            };
-            if segs.len() < 2 {
+            let segs = decode_txt_segments(&e_txt.data);
+            if segs.is_empty() {
                 continue;
             }
 
-            let offsets = &lcod_ent.table_item_offsets;
-            let hop_sec = HOP_SAMPLES as f64 / SAMPLE_RATE as f64;
+            let offsets = &e_lcod.table_item_offsets;
+            let mut t_start = 0.0_f64;
 
-            for si in 0..segs.len() - 1 {
-                let ph = segs[si].1.trim();
-                if ph.is_empty() || ph == "sil" || ph == "pau" {
+            for (t_end, ph_raw) in &segs {
+                let ph = ph_raw.trim();
+                let seg_a = t_start;
+                let seg_b = *t_end;
+                t_start = seg_b;
+                if ph.is_empty() || ph == "sil" || ph == "pau" || seg_b <= seg_a {
                     continue;
                 }
                 let entry_vec = phones.entry(ph.to_string()).or_default();
                 if entry_vec.len() >= 140 {
                     continue;
                 }
-                let f0_idx = ((segs[si].0 / hop_sec).round() as usize).min(offsets.len());
-                let f1_idx = ((segs[si + 1].0 / hop_sec).round() as usize).min(offsets.len());
+                let f0_idx = ((seg_a / hop_sec).round() as usize).min(offsets.len());
+                let f1_idx = ((seg_b / hop_sec).round() as usize).min(offsets.len());
                 if f1_idx <= f0_idx {
                     continue;
                 }
-                // Take middle slice of segment for cleanest steady-state timbre (or full short consonant)
                 let seg_len = f1_idx - f0_idx;
                 let (take_a, take_b) = if seg_len > 28 {
                     let mid = (f0_idx + f1_idx) / 2;

@@ -1902,7 +1902,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     if is_vowel:
         max_xf = 0.030
         frac = 0.60
-    elif shared_ph in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
+    elif shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
         max_xf = 0.006
         frac = 0.30
     else:
