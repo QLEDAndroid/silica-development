@@ -565,6 +565,7 @@ fn analyze_and_pack_unit(
     expected_f0_hz: Option<f64>,
     target_dbfs: f64,
     pitch_mode: PitchEstimatorMode,
+    neural_align: bool,
 ) -> Result<PackedUnit, String> {
     let raw_x = load_wav_mono_44k(&smp.wav_path)?;
     // Trim excessive leading/trailing silence (>0.20s) while shifting boundaries cleanly
@@ -884,7 +885,23 @@ fn analyze_and_pack_unit(
         thumb_items.push(item);
     }
 
-    let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &smp.boundaries);
+    let final_bnds = if neural_align && smp.phonemes.len() >= 2 {
+        let v_f32: Vec<f32> = v_mask.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+        crate::boundary_refiner::refine_boundaries_from_features(
+            &smp.phonemes,
+            &smp.boundaries,
+            &v_f32,
+            &spec64_all,
+            &bap5_all,
+            HOP_SEC,
+            0.032,
+            0.012,
+            2,
+        )
+    } else {
+        smp.boundaries.clone()
+    };
+    let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &final_bnds);
     Ok(PackedUnit {
         txt,
         txtp,
@@ -913,6 +930,7 @@ pub struct BuildConfig {
     pub pitch_mode: PitchEstimatorMode,
     pub analysis_threads: usize, // 0 = Auto
     pub store_llsm: bool,
+    pub neural_align: bool,
 }
 
 pub enum BuildEvent {
@@ -1012,7 +1030,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         let run_pack = || -> Vec<PackedUnit> {
             smps.par_iter()
                 .filter_map(|s| {
-                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode).ok()
+                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align).ok()
                 })
                 .collect()
         };

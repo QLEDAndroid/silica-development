@@ -46,6 +46,7 @@ pub struct SilicaStudioApp {
     analysis_threads: usize,
     show_pitch_curve: bool,
     store_llsm: bool,
+    neural_align: bool,
     import_rx: Option<Receiver<ImportEvent>>,
     is_importing: bool,
 
@@ -130,6 +131,7 @@ impl SilicaStudioApp {
             analysis_threads: 0,
             show_pitch_curve: true,
             store_llsm: false,
+            neural_align: true,
             import_rx: None,
             is_importing: false,
             build_rx: None,
@@ -421,6 +423,7 @@ impl SilicaStudioApp {
             pitch_mode: self.pitch_mode,
             analysis_threads: self.analysis_threads,
             store_llsm: self.store_llsm,
+            neural_align: self.neural_align,
         };
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
@@ -1609,6 +1612,7 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.store_llsm, "High-Detail Mode");
+                ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
                 if let Some(proj) = &self.project {
                     if proj.groups_order.len() > 1 {
                         ui.add_space(4.0);

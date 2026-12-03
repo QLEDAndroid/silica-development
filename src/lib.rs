@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod addons;
+pub mod boundary_refiner;
 pub mod dsp;
 pub mod importer;
 pub mod nofs;

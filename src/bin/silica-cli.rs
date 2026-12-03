@@ -471,6 +471,7 @@ struct BuildParams {
     pitch_mode: dsp::PitchEstimatorMode,
     analysis_threads: usize,
     store_llsm: bool,
+    neural_align: bool,
 }
 
 fn parse_pitch_mode(s: &str) -> Result<dsp::PitchEstimatorMode, String> {
@@ -502,6 +503,7 @@ fn op_build(params: BuildParams, stream_logs: bool) -> Result<Value, String> {
         pitch_mode: params.pitch_mode,
         analysis_threads: params.analysis_threads,
         store_llsm: params.store_llsm,
+        neural_align: params.neural_align,
     };
 
     let (tx, rx) = mpsc::channel();
@@ -910,6 +912,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         pitch_mode: pitch,
         analysis_threads: threads,
         store_llsm: has_flag(args, "--hq"),
+        neural_align: !has_flag(args, "--no-neural-align"),
     };
     op_build(params, stream_logs)
 }
@@ -1419,6 +1422,7 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 pitch_mode,
                 analysis_threads: args.get("threads").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 store_llsm: args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),
+                neural_align: args.get("neural_align").and_then(|v| v.as_bool()).unwrap_or(true),
             };
             op_build(params, false)
         }

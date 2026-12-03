@@ -319,24 +319,28 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
         for wp in wavs {
             let jp = wp.with_extension("json");
             let lp = wp.with_extension("lab");
-            let (ann_path, is_lab, phs, bnds) = if jp.is_file() {
+            let sample_id = wp
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "sample".to_string());
+            let (ann_path, is_lab, phs, bnds, is_dirty) = if jp.is_file() {
                 let raw = match fs::read_to_string(&jp) {
                     Ok(r) => r,
                     Err(_) => continue,
                 };
                 let Ok(sj) = serde_json::from_str::<SampleJson>(&raw) else { continue };
-                (jp, false, sj.phonemes, sj.boundaries)
+                (jp, false, sj.phonemes, sj.boundaries, false)
             } else if lp.is_file() {
                 let Ok((phs, bnds)) = parse_lab_file(&lp) else { continue };
-                (lp, true, phs, bnds)
+                (lp, true, phs, bnds, false)
             } else {
-                continue;
+                // Unlabelled .wav folder support: auto-draft phonemes from filename + snap via Neural Boundary Refiner!
+                let dur = wav_duration_sec(&wp);
+                let d_phs = draft_phonemes_from_stem(&sample_id);
+                let d_bnds = crate::boundary_refiner::refine_drafted_wav_boundaries(&wp, &d_phs, dur);
+                (lp, true, d_phs, d_bnds, true)
             };
             let health = evaluate_sample_health(&phs, &bnds);
-            let sample_id = wp
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "sample".to_string());
             samples_by_group.entry(gname.clone()).or_default().push(AnnotatedSample {
                 sample_id,
                 group: gname.clone(),
@@ -345,7 +349,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
                 is_lab,
                 phonemes: phs,
                 boundaries: bnds,
-                dirty: false,
+                dirty: is_dirty,
                 health,
             });
         }
@@ -632,23 +636,7 @@ pub fn draft_phonemes_from_stem(stem: &str) -> Vec<String> {
 pub fn draft_sample_from_filename(sample: &mut AnnotatedSample, duration_sec: f64) {
     let dur = duration_sec.max(0.20);
     let phones = draft_phonemes_from_stem(&sample.sample_id);
-    let n = phones.len();
-    let mut bounds = Vec::with_capacity(n + 1);
-    bounds.push(0.0);
-    if n <= 2 {
-        bounds.push(dur * 0.5);
-        bounds.push(dur);
-    } else {
-        let edge = (dur * 0.10).clamp(0.04, 0.18);
-        let inner_dur = (dur - 2.0 * edge).max(0.05);
-        let inner_cnt = (n - 2) as f64;
-        bounds.push(edge);
-        for i in 1..(n - 2) {
-            bounds.push(edge + inner_dur * (i as f64 / inner_cnt));
-        }
-        bounds.push(dur - edge);
-        bounds.push(dur);
-    }
+    let bounds = crate::boundary_refiner::refine_drafted_wav_boundaries(&sample.wav_path, &phones, dur);
     sample.phonemes = phones;
     sample.boundaries = bounds;
     sample.dirty = true;

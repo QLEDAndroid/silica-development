@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod addons;
+mod boundary_refiner;
 mod audio;
 mod dsp;
 mod importer;
