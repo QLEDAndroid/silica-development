@@ -1,7 +1,7 @@
 {
   "id": "silica-importers",
   "name": "Voicebank Importers",
-  "version": "1.2.4",
+  "version": "1.5.0",
   "description": "Import VOCALOID (.ddi) and UTAU (oto.ini) voicebanks across all 6 languages.",
   "runner": "python",
   "entry": "silica_exp_importers.py",

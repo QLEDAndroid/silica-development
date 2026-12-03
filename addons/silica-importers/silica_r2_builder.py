@@ -48,6 +48,10 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import r1_to_r2_std_converter as r2conv
+try:
+    import boundary_refiner as _boundary_refiner
+except Exception:
+    _boundary_refiner = None
 
 
 SAMPLE_RATE = 44100
@@ -264,7 +268,7 @@ def load_svdb_project(project_dir: Path) -> ProjectSpec:
 
 _HANN_2048 = np.hanning(N_FFT).astype(np.float32)
 _HANN_W2 = float(np.sum(_HANN_2048.astype(np.float64) ** 2))
-_VOCAL_BAP_FLOOR = np.array([0.015, 0.22, 0.58, 0.82, 0.95], dtype=np.float32)
+_VOCAL_BAP_FLOOR = np.array([0.015, 0.16, 0.52, 0.80, 0.95], dtype=np.float32)
 
 
 def _is_phone_voiced(phone: str, voiced_map: Dict[str, bool]) -> bool:
@@ -420,9 +424,10 @@ def analyze_wav_to_features(
     phonemes: Sequence[str],
     boundaries: Sequence[float],
     voiced_map: Dict[str, bool],
-    target_rms_dbfs: float = -16.0,
+    target_rms_dbfs: float = -22.0,
     return_spec_psd: bool = False,
     expected_f0_hz: Optional[float] = None,
+    ref_f0_hz: Optional[float] = None,
 ):
     """
     Directly analyzes a 44100 Hz mono WAV + phoneme boundaries into R2 STD frame arrays:
@@ -463,9 +468,11 @@ def analyze_wav_to_features(
                     voiced_gate[max(f0_i, f1_i - 2) : f1_i] = True
         elif _is_phone_voiced(ph, voiced_map):
             voiced_gate[f0_i:f1_i] = True
-            # Smooth 50ms (10-frame) release fade before trailing silence
-            if si + 1 < n_segs and phonemes[si + 1] in _DEFAULT_SILENCE_PHONES:
-                t_start = max(f0_i, f1_i - 10)
+            # Gentle 15ms (3-frame) anti-click tail before trailing silence ONLY for vowels
+            # (50ms / -17.4 dB created fake glottal-stop dips on legato transitions like "te i"!)
+            _is_vowel_taper = (ph in _DEFAULT_VOWELS) or (ph in _EN_ARPABET_VOWELS) or (ph in _ZH_XSAMPA_VOWELS)
+            if _is_vowel_taper and si + 1 < n_segs and phonemes[si + 1] in _DEFAULT_SILENCE_PHONES:
+                t_start = max(f0_i, f1_i - 3)
                 span = max(1, f1_i - t_start)
                 u = np.arange(1, f1_i - t_start + 1, dtype=np.float32) / float(span)
                 release_taper[t_start:f1_i] = 0.5 * (1.0 - np.cos(math.pi * u))
@@ -603,24 +610,15 @@ def analyze_wav_to_features(
         env_v = np.exp(np.clip(log_env, np.float32(-22.0), np.float32(10.0)))
         spec_psd[v_idx] = env_v
 
-        # Blended 5-band Spectral Flatness aperiodicity (2048-pt + 3*T0 pitch-adaptive window):
-        # preserves natural vocal airiness on breathy voices (e.g. Luka) without 2048-pt inter-harmonic valley buzz!
+        # Clean 2048-pt Hann 5-band Spectral Flatness aperiodicity (avoids 3*T0 mainlobe noise inflation in 4-8 kHz!)
         p_bands_hi = pwr_hi[v_idx, :1020].reshape(-1, 5, 204)
-        sfm_hi = np.clip(
+        sfm = np.clip(
             np.exp(np.mean(np.log(np.maximum(p_bands_hi, np.float32(1e-20))), axis=2))
             / np.maximum(np.mean(p_bands_hi, axis=2), np.float32(1e-20)),
             np.float32(0.0),
             np.float32(1.0),
         )
-        p_bands_v = pwr_v[:, :1020].reshape(-1, 5, 204)
-        sfm_v = np.clip(
-            np.exp(np.mean(np.log(np.maximum(p_bands_v, np.float32(1e-20))), axis=2))
-            / np.maximum(np.mean(p_bands_v, axis=2), np.float32(1e-20)),
-            np.float32(0.0),
-            np.float32(1.0),
-        )
-        sfm = np.float32(0.55) * sfm_hi + np.float32(0.45) * sfm_v
-        _vocal_bap_ceil = np.array([0.14, 0.52, 0.85, 0.95, 0.99], dtype=np.float32)
+        _vocal_bap_ceil = np.array([0.10, 0.40, 0.82, 0.94, 0.99], dtype=np.float32)
         bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
 
         # Vectorized glottal Rd in natural singing range [0.85, 1.15] across all registers
@@ -643,15 +641,38 @@ def analyze_wav_to_features(
 
     # Light 3-frame [0.2, 0.6, 0.2] temporal smoothing across contiguous voiced frames
     # eliminates single-frame STFT warble/glitches on spec64, bap5, and rd.
+    if n_frames >= 5:
+        v5 = v_mask[:-4] & v_mask[1:-3] & v_mask[2:-2] & v_mask[3:-1] & v_mask[4:]
+        if np.any(v5):
+            idx5 = np.flatnonzero(v5) + 2
+            sp_orig = spec64.copy()
+            bp_orig = bap5.copy()
+            rd_orig = rd.copy()
+            spec64[idx5] = (
+                np.float32(0.10) * sp_orig[idx5 - 2]
+                + np.float32(0.20) * sp_orig[idx5 - 1]
+                + np.float32(0.40) * sp_orig[idx5]
+                + np.float32(0.20) * sp_orig[idx5 + 1]
+                + np.float32(0.10) * sp_orig[idx5 + 2]
+            )
+            bap5[idx5] = (
+                np.float32(0.10) * bp_orig[idx5 - 2]
+                + np.float32(0.20) * bp_orig[idx5 - 1]
+                + np.float32(0.40) * bp_orig[idx5]
+                + np.float32(0.20) * bp_orig[idx5 + 1]
+                + np.float32(0.10) * bp_orig[idx5 + 2]
+            )
+            rd[idx5] = (
+                np.float32(0.10) * rd_orig[idx5 - 2]
+                + np.float32(0.20) * rd_orig[idx5 - 1]
+                + np.float32(0.40) * rd_orig[idx5]
+                + np.float32(0.20) * rd_orig[idx5 + 1]
+                + np.float32(0.10) * rd_orig[idx5 + 2]
+            )
     if n_frames >= 3:
         both_v = v_mask[:-2] & v_mask[1:-1] & v_mask[2:]
         if np.any(both_v):
             idx_s = np.flatnonzero(both_v) + 1
-            spec64[idx_s] = (
-                np.float32(0.20) * spec64[idx_s - 1]
-                + np.float32(0.60) * spec64[idx_s]
-                + np.float32(0.20) * spec64[idx_s + 1]
-            )
             bap5[idx_s] = (
                 np.float32(0.20) * bap5[idx_s - 1]
                 + np.float32(0.60) * bap5[idx_s]
@@ -671,8 +692,14 @@ def analyze_wav_to_features(
     #    -> -17.5 dBFS in SynthV Studio Flat) guarantees IDENTICAL loudness across EVERY voice,
     #    mic, and pitch register from G2 bass to C6 soprano!
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
-    # Exact libllsm2/coder.c line 215 output RMS in dBFS (-11.8 gives clean studio headroom without hot stop pops or C5-F5 strain)
-    target_hrms_db = -11.8 + (float(target_rms_dbfs) - (-16.0))
+    # Bank-adaptive register loudness compensation centered on the bank's own geometric-mean F0
+    # (zero net volume drop on ANY voice range: bass, alto, soprano, 1-pitch or multi-pitch!)
+    _ref_f0 = float(ref_f0_hz) if (ref_f0_hz is not None and 65.0 <= ref_f0_hz <= 1050.0) else float(med_f0)
+    _reg_oct = math.log2(max(80.0, float(med_f0)) / max(80.0, _ref_f0))
+    _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
+    # Official Dreamtonics R2 STD headroom baseline (-18.9 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
+    # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
+    target_hrms_db = -18.9 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -759,7 +786,7 @@ def analyze_wav_to_features(
             # Only lift muffled/soft plosives up toward -4.80 Np floor (never over-boosts already-crisp banks!)
             _p_idx = np.flatnonzero(_p_unv)
             _p_mean = np.mean(spec64[_p_idx], axis=1)
-            _p_lift = np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.75))
+            _p_lift = np.clip(np.float32(-5.55) - _p_mean, np.float32(0.0), np.float32(0.75))
             spec64[_p_idx] += _p_lift[:, None]
             frame_gain_np[_p_idx] += _p_lift
 
@@ -768,7 +795,7 @@ def analyze_wav_to_features(
             # Gently cap harsh f/th bursts above -5.30 Np + soft HF de-ess
             _f_idx = np.flatnonzero(_f_unv)
             _f_mean = np.mean(spec64[_f_idx], axis=1)
-            _f_cut = np.clip(np.float32(-5.30) - _f_mean, np.float32(-0.90), np.float32(0.0))
+            _f_cut = np.clip(np.float32(-6.05) - _f_mean, np.float32(-0.90), np.float32(0.0))
             _f_deess = np.linspace(0.0, -0.60, 64, dtype=np.float32)
             spec64[_f_idx] += _f_cut[:, None] + _f_deess[None, :]
             frame_gain_np[_f_idx] += _f_cut
@@ -778,13 +805,13 @@ def analyze_wav_to_features(
             # Gently cap sibilant s/sh blasts above -4.60 Np + mild HF de-ess
             _s_idx = np.flatnonzero(_s_unv)
             _s_mean = np.mean(spec64[_s_idx], axis=1)
-            _s_cut = np.clip(np.float32(-4.60) - _s_mean, np.float32(-0.70), np.float32(0.0))
+            _s_cut = np.clip(np.float32(-5.35) - _s_mean, np.float32(-0.70), np.float32(0.0))
             _s_deess = np.linspace(0.0, -0.40, 64, dtype=np.float32)
             spec64[_s_idx] += _s_cut[:, None] + _s_deess[None, :]
             frame_gain_np[_s_idx] += _s_cut
 
         _u_mean = np.mean(spec64[_unv_all], axis=1)
-        _u_knee = np.float32(-4.25)
+        _u_knee = np.float32(-5.00)
         _u_head = np.float32(0.40)
         _u_over = _u_mean > _u_knee
         if np.any(_u_over):
@@ -809,26 +836,26 @@ def analyze_wav_to_features(
             # Smooth local harmonic RMS over ~90ms (19 frames) within voiced frames so pitch/syllable
             # loudness drifts level out smoothly without pumping consonants
             _h_fill = np.where(_stab_mask, hrms_np_all, _target_hrms_np).astype(np.float32)
-            _w_s = np.ones(19, dtype=np.float32) / np.float32(19.0)
-            _h_sm = np.convolve(np.pad(_h_fill, 9, mode="edge"), _w_s, mode="valid").astype(np.float32)
+            _w_s = np.ones(31, dtype=np.float32) / np.float32(31.0)
+            _h_sm = np.convolve(np.pad(_h_fill, 15, mode="edge"), _w_s, mode="valid").astype(np.float32)
             # Only lift genuinely voiced audio (skip near-silent frames < target - 18 dB = -2.07 Np)
             _active_v = _stab_mask & (hrms_np_all > (_target_hrms_np - np.float32(2.07)))
-            # 78% bidirectional pull toward target_hrms_np, clamped to [-6.5 dB, +6.5 dB] ([-0.75, +0.75] Np)
+            # Gentle 55% bidirectional pull toward target_hrms_np, clamped to [-4.5 dB, +5.0 dB] ([-0.52, +0.58] Np)
             _raw_corr = np.where(
                 _active_v,
-                np.clip((_target_hrms_np - _h_sm) * np.float32(0.78), np.float32(-0.75), np.float32(0.75)),
+                np.clip((_target_hrms_np - _h_sm) * np.float32(0.55), np.float32(-0.52), np.float32(0.58)),
                 np.float32(0.0),
             ).astype(np.float32)
-            # Smooth gain curve across 55ms (11 frames) for zero step jumps
-            _corr_sm = np.convolve(np.pad(_raw_corr, 5, mode="edge"), np.ones(11, dtype=np.float32) / np.float32(11.0), mode="valid").astype(np.float32)
+            # Smooth gain curve across 75ms (15 frames) for zero vibrato pumping
+            _corr_sm = np.convolve(np.pad(_raw_corr, 7, mode="edge"), np.ones(15, dtype=np.float32) / np.float32(15.0), mode="valid").astype(np.float32)
             _corr_sm = np.where(_active_v, _corr_sm, np.float32(0.0))
             spec64 = spec64 + _corr_sm[:, None]
             hrms_np_all = hrms_np_all + _corr_sm
             frame_gain_np = frame_gain_np + _corr_sm
 
     # Final soft peak ceiling on voiced harmonic RMS (prevents any remaining transient/high-note spike)
-    _fmt_knee = np.float32(_target_hrms_np + 0.14)
-    _fmt_head = np.float32(0.14)
+    _fmt_knee = np.float32(_target_hrms_np + 0.10)
+    _fmt_head = np.float32(0.12)
     over_fmt = v_mask & (hrms_np_all > _fmt_knee)
     if np.any(over_fmt):
         limited_fmt = _fmt_knee + _fmt_head * np.tanh((hrms_np_all - _fmt_knee) / _fmt_head)
@@ -844,8 +871,8 @@ def analyze_wav_to_features(
         spec64[v_mask] += _hf_shelf[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
-    _bin_knee = np.float32(0.85)
-    _bin_head = np.float32(0.60)
+    _bin_knee = np.float32(-0.30)
+    _bin_head = np.float32(0.35)
     over_b = spec64 > _bin_knee
     if np.any(over_b):
         spec64 = np.where(over_b, _bin_knee + _bin_head * np.tanh((spec64 - _bin_knee) / _bin_head), spec64)
@@ -857,10 +884,10 @@ def analyze_wav_to_features(
                 _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
                 _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
                 release_taper[_fa:_fb] *= np.float32(0.35)
-    # Smooth release fade into trailing silence
+    # Gentle anti-click release fade (-6 dB = -0.70 Np over 15ms) into trailing silence
     if np.any(release_taper > 0.0):
-        spec64 = np.maximum(np.float32(-12.0), spec64 - (np.float32(2.0) * release_taper)[:, None])
-        frame_gain_np = frame_gain_np - np.float32(2.0) * release_taper
+        spec64 = np.maximum(np.float32(-12.0), spec64 - (np.float32(0.70) * release_taper)[:, None])
+        frame_gain_np = frame_gain_np - np.float32(0.70) * release_taper
         tm = (release_taper > 0.0) & v_mask
         if np.any(tm):
             b_sub = bap5[tm]
@@ -886,7 +913,7 @@ def pack_txt_from_boundaries(phonemes: Sequence[str], boundaries: Sequence[float
     segs: List[Tuple[float, int, str]] = []
     for i, ph in enumerate(phonemes):
         ep = float(boundaries[i + 1])
-        # Only merge consecutive silence labels — NEVER merge consecutive identical vowels
+        # Only merge consecutive silence labels - NEVER merge consecutive identical vowels
         # (a->a, i->i, u->u, e->e, o->o, N->N) or SynthV loses same-vowel diphones and inserts
         # random fallback consonants (e.g. "ne-BE", "da-BA", "mo-MO") on chopped-vowel SVPs!
         if segs and segs[-1][2] == ph and ph in _DEFAULT_SILENCE_PHONES:
@@ -1466,10 +1493,13 @@ def sanitize_project_annotations(
                     continue
 
                 # 2. Fix Japanese lowercase 'n' typo when NOT followed by a pure vowel (a/i/u/e/o)
+                # Only convert genuinely sustained moraic N (>= 90ms) so short VOCALOID V->n
+                # consonant transitions (25-75ms) are preserved intact for SynthV diphone selection!
                 for i, ph in enumerate(phs):
                     if ph == "n":
                         nxt = phs[i + 1] if i + 1 < len(phs) else "sil"
-                        if nxt not in _JP_PURE_VOWELS:
+                        dt_n = bnds[i + 1] - bnds[i]
+                        if nxt not in _JP_PURE_VOWELS and dt_n >= 0.090:
                             phs[i] = "N"
                             n_typo_fixed += 1
 
@@ -1544,9 +1574,10 @@ def build_r2_std_from_project(
     output_nofs_path: Union[str, Path],
     voice_name: Optional[str] = None,
     voice_version: str = "100",
+    voice_vendor: Optional[str] = None,
     donor_nofs_path: Optional[Union[str, Path]] = None,
     pitch_mode: str = "auto",
-    target_rms_dbfs: float = -16.0,
+    target_rms_dbfs: float = -22.0,
     max_samples: Optional[int] = None,
     voice_colors: Optional[Sequence[str]] = None,
     store_llsm: bool = False,
@@ -1581,33 +1612,30 @@ def build_r2_std_from_project(
 
     donor_cfg = donor_reader.parse_feff_config(b"\x91") if (donor_reader is not None and b"\x91" in donor_reader.entries_by_name) else None
 
+    # Auto-load optional lightweight neural boundary refiner (`boundary_refiner.npz`) if trained & present
+    neural_refiner = _boundary_refiner.load_default_refiner(_THIS_DIR) if _boundary_refiner is not None else None
+    if neural_refiner is not None:
+        _meta = neural_refiner.meta
+        _log(f"[NeuralAlign] Loaded boundary_refiner.npz (val_MAE={_meta.get('val_mae_ms', '?')} ms, banks={len(_meta.get('banks', []))}) - snapping phoneme boundaries.")
+
     # Pre-warm LLSM coder & DCT tables
     r2conv._get_llsm_coder_tables(F_NYQ)
     if store_llsm:
         r2conv._get_llsm_coder_tables(24000.0)
     r2conv._get_thumb32_dct_mat()
 
-    # Pass 1: Analyze all groups from WAV and auto-detect true pitch names if pitch_mode == "auto"
-    analyzed_groups: List[Tuple[str, str, List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]]]] = []
-    total_frames_all = 0
-
-    for raw_gname in project_spec.groups_order:
-        samples = project_spec.samples_by_group[raw_gname]
+    # Pass 0: Fast 15-WAV F0 probe across all groups to compute adaptive bank-wide reference F0
+    # (centers cross-layer loudness compensation on THIS bank's own vocal range automatically!)
+    probed_f0_by_group: Dict[str, Optional[float]] = {}
+    for _pgname in project_spec.groups_order:
+        _psmps = project_spec.samples_by_group[_pgname]
         if max_samples is not None and max_samples > 0:
-            samples = samples[:max_samples]
-        _log(f"[{raw_gname}] Analyzing {len(samples)} WAV files at native 44100 Hz / 220-hop ...")
-
-        group_units: List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]] = []
-        group_f0_samples: List[float] = []
-        present_phones: set = set()
-        phone_clips: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-
-        # Fast 15-WAV probe to lock the group's true median F0 and eliminate 0.5x/2.0x YIN octave errors
-        group_expected_f0: Optional[float] = None
-        if len(samples) >= 5:
-            probe_step = max(1, len(samples) // 15)
+            _psmps = _psmps[:max_samples]
+        _g_exp: Optional[float] = None
+        if len(_psmps) >= 5:
+            probe_step = max(1, len(_psmps) // 15)
             probe_f0s: List[float] = []
-            for p_smp in samples[::probe_step][:15]:
+            for p_smp in _psmps[::probe_step][:15]:
                 try:
                     px_raw, _ = load_wav_mono_44k(p_smp.wav_path)
                     px, p_phs, p_bnds = trim_excess_silence(px_raw, p_smp.phonemes, p_smp.boundaries, pad_sec=0.06)
@@ -1626,8 +1654,31 @@ def build_r2_std_from_project(
                 except Exception:
                     pass
             if len(probe_f0s) >= 3:
-                group_expected_f0 = float(np.median(probe_f0s))
-                _log(f"[{raw_gname}] Locked YIN pitch window around group median {group_expected_f0:.1f} Hz")
+                _g_exp = float(np.median(probe_f0s))
+        probed_f0_by_group[_pgname] = _g_exp
+    _valid_pf0s = [f for f in probed_f0_by_group.values() if f is not None and 65.0 <= f <= 1050.0]
+    bank_ref_f0_hz: Optional[float] = float(np.exp(np.mean(np.log(_valid_pf0s)))) if _valid_pf0s else None
+    if bank_ref_f0_hz is not None and len(_valid_pf0s) > 1:
+        _log(f"[Loudness] Adaptive bank pitch center = {bank_ref_f0_hz:.1f} Hz across {len(_valid_pf0s)} pitch layer(s).")
+
+    # Pass 1: Analyze all groups from WAV and auto-detect true pitch names if pitch_mode == "auto"
+    analyzed_groups: List[Tuple[str, str, List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]]]] = []
+    total_frames_all = 0
+
+    for raw_gname in project_spec.groups_order:
+        samples = project_spec.samples_by_group[raw_gname]
+        if max_samples is not None and max_samples > 0:
+            samples = samples[:max_samples]
+        _log(f"[{raw_gname}] Analyzing {len(samples)} WAV files at native 44100 Hz / 220-hop ...")
+
+        group_units: List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]] = []
+        group_f0_samples: List[float] = []
+        present_phones: set = set()
+        phone_clips: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+        group_expected_f0 = probed_f0_by_group.get(raw_gname)
+        if group_expected_f0 is not None:
+            _log(f"[{raw_gname}] Locked YIN pitch window around group median {group_expected_f0:.1f} Hz")
 
         for u_i, smp in enumerate(samples):
             if u_i > 0 and u_i % 50 == 0:
@@ -1636,11 +1687,11 @@ def build_r2_std_from_project(
             x, smp_phs, smp_bnds = trim_excess_silence(x_raw, smp.phonemes, smp.boundaries, pad_sec=0.10)
             if store_llsm:
                 v, f0, rd, sp64, bp5, cal_psd = analyze_wav_to_features(
-                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, return_spec_psd=True, expected_f0_hz=group_expected_f0
+                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, return_spec_psd=True, expected_f0_hz=group_expected_f0, ref_f0_hz=bank_ref_f0_hz
                 )
             else:
                 v, f0, rd, sp64, bp5 = analyze_wav_to_features(
-                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, expected_f0_hz=group_expected_f0
+                    x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, expected_f0_hz=group_expected_f0, ref_f0_hz=bank_ref_f0_hz
                 )
                 cal_psd = None
             total_frames_all += len(v)
@@ -1668,6 +1719,8 @@ def build_r2_std_from_project(
                         c1 = min(f_b, f_a + 28)
                         phone_clips[ph] = (v[f_a:c1], f0[f_a:c1], rd[f_a:c1], sp64[f_a:c1], bp5[f_a:c1])
 
+            if neural_refiner is not None and len(smp_phs) >= 2:
+                smp_bnds = neural_refiner.refine_boundaries(smp_phs, smp_bnds, v, sp64, bp5, hop_size=HOP_SIZE)
             txt_b = pack_txt_from_boundaries(smp_phs, smp_bnds)
             txtp_b = build_acoustic_txtp_from_wav(txt_b, x, SAMPLE_RATE)
             ld, li, td, ti = pack_lcod72_and_thumb_arrays(v, f0, rd, sp64, bp5)
@@ -1864,7 +1917,8 @@ def build_r2_std_from_project(
     writer.add_plaintext(b"\x91", x91_blob, encode_separators=False)
     writer.add_plaintext(b".name", final_name.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".version", final_version.encode("utf-8"), encode_separators=False)
-    writer.add_plaintext(b".vendor", b"Silica (Scratch->R2)", encode_separators=False)
+    final_vendor = (voice_vendor or "Silica Creator").strip() or "Silica Creator"
+    writer.add_plaintext(b".vendor", final_vendor.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".language", language.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".phoneset", phoneset.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".groups", ",".join(group_names).encode("utf-8"), encode_separators=False)
@@ -1921,6 +1975,8 @@ def build_r2_std_from_project(
                     med_d = max(0.058, min(med_d, 0.084))
                 elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh"):
                     med_d = max(0.052, min(med_d, 0.090))
+                elif pnm in ("m", "n", "my", "ny"):
+                    med_d = max(0.040, min(med_d, 0.058))
                 delta = max(-0.035, min(0.048, med_d - base_dur))
                 emb32[pi * 32] = delta
         w2[0] = 1.0
@@ -1967,7 +2023,7 @@ def build_r2_std_from_project(
 
     for g_idx, p_name in enumerate(pitch_names):
         g_f0_hz = _pitch_to_hz(p_name)
-        pt_blob = r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=g_f0_hz, nyquist_hz=F_NYQ)
+        pt_blob = r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
         writer.add_plaintext(f"pt_model_{g_idx}", pt_blob)
 
     # ALWAYS keep neutral zero-output residual generator (`psdres.weights`):
@@ -2054,9 +2110,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bld.add_argument("--output", required=True, help="Output .nofs path (e.g. voice.100.nofs)")
     p_bld.add_argument("--name", default=None, help="Override voicebank display name")
     p_bld.add_argument("--version", default="100", help="Voicebank version (default: 100)")
+    p_bld.add_argument("--vendor", default=None, help="Override voicebank vendor string (default: Silica Creator)")
+    p_bld.add_argument("--profile", default=None, help="Optional profile.png avatar image for .sfpk / voicebank folder")
+    p_bld.add_argument("--background", default=None, help="Optional background.png standing artwork for .sfpk / voicebank folder")
     p_bld.add_argument("--donor", default=None, help="Optional official R2 STD donor .nofs path")
     p_bld.add_argument("--pitch", default="auto", help="Pitch group naming: 'auto' (detect from WAV F0), 'keep' (folder name), or explicit note (e.g. D4, A4)")
-    p_bld.add_argument("--target-dbfs", type=float, default=-16.0, help="Target Parseval RMS loudness in dBFS (default: -16.0)")
+    p_bld.add_argument("--target-dbfs", type=float, default=-22.0, help="Target Parseval RMS loudness in dBFS (default: -22.0)")
     p_bld.add_argument("--max-samples", type=int, default=None, help="Optional cap on WAV files per group (for quick PoC tests)")
     p_bld.add_argument("--voice-colors", default=None, help="Comma-separated voice color group names or prefixes (e.g. 'SG_C4,W_D4' or 'SG,W,C'); non-N_ prefixed groups are auto-detected")
     p_bld.add_argument("--store-llsm", action="store_true", help="Build full LLSM voicebank (use_enc_only=0, storing <group>/\\xa2/<unit>.llsm + dir_enc_fwd/bwd)")
@@ -2084,6 +2143,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_nofs_path=args.output,
             voice_name=args.name,
             voice_version=args.version,
+            voice_vendor=args.vendor,
             donor_nofs_path=args.donor,
             pitch_mode=args.pitch,
             target_rms_dbfs=args.target_dbfs,
@@ -2097,6 +2157,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 import pack_sfpk as _psfpk
                 sfpk_res = _psfpk.pack_sfpk(
                     nofs_path=Path(args.output),
+                    profile_png=Path(args.profile) if args.profile else None,
+                    background_png=Path(args.background) if args.background else None,
                     assets_dir=Path(args.assets_dir) if args.assets_dir else Path(args.project),
                 )
                 res["sfpk_path"] = sfpk_res["sfpk_path"]

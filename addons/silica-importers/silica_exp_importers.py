@@ -263,12 +263,14 @@ def xsampa_to_r2_en(ph: str) -> Optional[str]:
     return None
 
 _EN_RC_DIPH_SPLIT: Dict[str, List[str]] = {
-    "I@": ["ih", "er"],
-    "e@": ["eh", "er"],
-    "U@": ["uh", "er"],
-    "O@": ["ao", "er"],
-    "Q@": ["aa", "er"],
-    "a@": ["aa", "er"],
+    # Map centering diphthongs to [V, ax] instead of [V, er] so non-rhotic UK V2 banks (e.g. Sonika)
+    # never pollute their real `@r -> er` inventory with schwa tails!
+    "I@": ["ih", "ax"],
+    "e@": ["eh", "ax"],
+    "U@": ["uh", "ax"],
+    "O@": ["ao", "ax"],
+    "Q@": ["aa", "ax"],
+    "a@": ["aa", "ax"],
 }
 
 
@@ -1513,16 +1515,25 @@ def _extract_part_info(part: _DDINode, ddi_version: int) -> Optional[dict]:
         }
     else:
         # V2 ARTp/ARTx OR any-version STAp
-        n = struct.unpack_from("<I", post, 4)[0]
+        hdr0, n = struct.unpack_from("<II", post, 0)
         o = 8 + 8 * n
         if o + 18 > len(post):
             return None
         _fs, _chf, _sid, snd_off = struct.unpack_from("<IHIQ", post, o)
         falign = []
-        if part.tag in (b"ARTp", b"ARTx") and o + 22 <= len(post):
-            v2_split = struct.unpack_from("<i", post, o + 18)[0]
-            if v2_split > 0:
-                falign.append({"v2_split": v2_split})
+        if part.tag in (b"ARTp", b"ARTx") and o + 34 <= len(post):
+            # V2 ARTp tail4i = (t0, t1, t2, t3): t0 is transition start (0 on all C->V),
+            # t1 = t3 - 1 (phone1 end), t2 = transition end, t3 == hdr0 is the EXACT
+            # phone1/phone2 boundary frame (in 256-sample EpR frames, symmetric 4-frame window pad).
+            _t0, _t1, _t2, t3 = struct.unpack_from("<4i", post, o + 18)
+            v2_split_fr = int(t3) if 0 < t3 < n else (int(hdr0) if 0 < hdr0 < n else 0)
+            if v2_split_fr > 0:
+                falign.append({
+                    "v2_split": v2_split_fr,
+                    "v2_n_frames": int(n),
+                    "v2_t0": int(_t0),
+                    "v2_t2": int(_t2),
+                })
         return {
             "pitch1": float(pitch1),
             "snd_offset": max(0, int(snd_off) - (0x12 if part.tag != b"STAp" else 0)),
@@ -1951,8 +1962,9 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     # entry) before crossfading into `b`'s C->V burst/onset so merged consonants stay crisp (45-70ms)!
     a_audio = a.audio
     a_bnds = list(a.boundaries)
-    if not is_vowel and dur_a_last > 0.024 and len(a.phonemes) >= 2:
-        keep_end_sec = a_bnds[-2] + 0.024
+    _c_tail_cap = 0.022 if shared in {"m", "n", "my", "ny", "ng"} else 0.028
+    if not is_vowel and dur_a_last > _c_tail_cap and len(a.phonemes) >= 2:
+        keep_end_sec = a_bnds[-2] + _c_tail_cap
         keep_n = max(64, min(len(a_audio), int(round(keep_end_sec * sr))))
         a_audio = a_audio[:keep_n]
         a_bnds[-1] = len(a_audio) / float(sr)
@@ -1960,14 +1972,14 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
 
     # Choose smooth crossfade duration (longer on vowels, tighter on consonants so stops stay crisp)
     if is_vowel:
-        max_xf = 0.030
-        frac = 0.60
+        max_xf = 0.045
+        frac = 0.65
     elif shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
         max_xf = 0.0035
         frac = 0.22
     else:
-        max_xf = 0.012
-        frac = 0.45
+        max_xf = 0.018
+        frac = 0.55
 
     min_xf = 0.0025 if shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"} else 0.006
     xf_sec = min(max_xf, frac * dur_a_last, frac * dur_b_first)
@@ -2069,12 +2081,17 @@ def _finalize_clip_to_wav(
     if np.any(over):
         x = np.where(over, np.sign(x) * (knee + head * np.tanh((ax - knee) / head)), x)
 
-    fn = min(int(round(fade_sec * sr)), len(x) // 6)
-    if fn > 2:
-        t_f = np.linspace(0.0, math.pi, fn, dtype=np.float32)
-        ramp = np.float32(0.5) * (np.float32(1.0) - np.cos(t_f))
-        x[:fn] *= ramp
-        x[-fn:] *= ramp[::-1]
+    _all_v = R2_JA_VOWELS | R2_EN_VOWELS | R2_ZH_VOWELS
+    _lead_fade_s = fade_sec if (clip.starts_from_sil or (clip.phonemes and clip.phonemes[0] in _all_v)) else min(fade_sec, 0.002)
+    _tail_fade_s = fade_sec if (clip.ends_with_sil or (clip.phonemes and clip.phonemes[-1] in _all_v)) else min(fade_sec, 0.002)
+    fn_l = min(int(round(_lead_fade_s * sr)), len(x) // 8)
+    fn_r = min(int(round(_tail_fade_s * sr)), len(x) // 8)
+    if fn_l > 2:
+        t_fl = np.linspace(0.0, math.pi, fn_l, dtype=np.float32)
+        x[:fn_l] *= np.float32(0.5) * (np.float32(1.0) - np.cos(t_fl))
+    if fn_r > 2:
+        t_fr = np.linspace(0.0, math.pi, fn_r, dtype=np.float32)
+        x[-fn_r:] *= (np.float32(0.5) * (np.float32(1.0) - np.cos(t_fr)))[::-1]
 
     pad_n = int(round(pad_sec * sr))
     padded = np.concatenate([np.zeros(pad_n, dtype=np.float32), x, np.zeros(pad_n, dtype=np.float32)])
@@ -2164,7 +2181,14 @@ def _build_exact_vcv_chains_for_group(
         cur = art_clips[seed_i]
         units_in_chain = 1
 
-        _no_splice_stops = {"p", "t", "k", "ch", "q", "cl", "ts", "ty", "ky", "py"}
+        # Never splice two separate takes across non-stationary transients (stops, taps, affricates, glides):
+        # splicing V->r + r->V bakes a double-tap/rolled "rr", and V->b/d/g/j + b/d/g/j->V doubles bursts!
+        _no_splice_stops = {
+            "p", "t", "k", "b", "d", "g",
+            "ch", "j", "jh", "ts", "dz", "q", "cl",
+            "r", "ry", "dx", "tr", "dr",
+            "ky", "py", "ty", "by", "dy", "gy",
+        }
         while units_in_chain < max_chain_units and not cur.ends_with_sil:
             want_ph = cur.phonemes[-1]
             if want_ph in _no_splice_stops:
@@ -2195,10 +2219,11 @@ def _build_exact_vcv_chains_for_group(
             if want_ph in _vset and want_ph not in _en_diphthongs and want_ph in sta_by_vowel:
                 dur_a_last = cur.boundaries[-1] - cur.boundaries[-2]
                 dur_b_first = nxt.boundaries[1] - nxt.boundaries[0]
-                # VOCALOID ARTp monophthongs are ~60% transition (verified in LUKA_V4X_ENG_Straight.ddi);
-                # insert a steady STA core whenever combined < 420ms (skip diphthongs to avoid double-gliding!)
-                if dur_a_last + dur_b_first < 0.420:
-                    sta_mid = _slice_sta_core(sta_by_vowel[want_ph], target_sec=0.140)
+                # Only insert STAu cushion when combined ARTu vowel is genuinely tiny (< 110ms):
+                # STAu has a different recording timbre than ARTu in VOCALOID4 (e.g. Luka/Rin),
+                # so chaining ARTu -> ARTu directly avoids mid-vowel ART->STA->ART timbre jumps!
+                if dur_a_last + dur_b_first < 0.110:
+                    sta_mid = _slice_sta_core(sta_by_vowel[want_ph], target_sec=0.110)
                     tmp = _join_two_clips(cur, sta_mid)
                     if tmp is not None:
                         joined = _join_two_clips(tmp, nxt)
@@ -2228,17 +2253,17 @@ def _build_exact_vcv_chains_for_group(
         _en_diph_edge = {"ay", "ey", "oy", "aw", "ow"}
         end_ph = cur.phonemes[-1]
         if end_ph in _vset and end_ph not in _en_diph_edge and not cur.ends_with_sil and end_ph in sta_by_vowel:
-            if (cur.boundaries[-1] - cur.boundaries[-2]) < 0.280:
-                sta_tail = _slice_sta_core(sta_by_vowel[end_ph], target_sec=0.160)
+            if (cur.boundaries[-1] - cur.boundaries[-2]) < 0.130:
+                sta_tail = _slice_sta_core(sta_by_vowel[end_ph], target_sec=0.120)
                 padded_end = _join_two_clips(cur, sta_tail)
                 if padded_end is not None:
                     cur = padded_end
 
-        # Ensure leading monophthong vowels have a clean steady STA lead cushion (< 260ms).
+        # Only pad leading monophthong vowels if genuinely tiny (< 120ms) to avoid STA timbre shifts.
         start_ph = cur.phonemes[0]
         if start_ph in _vset and start_ph not in _en_diph_edge and not cur.starts_from_sil and start_ph in sta_by_vowel:
-            if (cur.boundaries[1] - cur.boundaries[0]) < 0.260:
-                sta_lead = _slice_sta_core(sta_by_vowel[start_ph], target_sec=0.140)
+            if (cur.boundaries[1] - cur.boundaries[0]) < 0.120:
+                sta_lead = _slice_sta_core(sta_by_vowel[start_ph], target_sec=0.110)
                 padded_start = _join_two_clips(sta_lead, cur)
                 if padded_start is not None:
                     cur = padded_start
@@ -2401,10 +2426,14 @@ def _dump_ddb_for_reconstructor(
             if kind == "art":
                 chunk = _read_ddb_snd_chunk(ddb_fp, snd_off)
                 if chunk is None:
-                    alt = _stream_reverse_search(ddb_fp, b"SND ", snd_off + 0x40, 0x200)
+                    raw_off = snd_off
+                    alt = _stream_reverse_search(ddb_fp, b"SND ", raw_off + 0x40, 0x8000)
                     chunk = _read_ddb_snd_chunk(ddb_fp, alt) if alt >= 0 else None
                     if chunk is not None:
                         snd_off = alt
+                        if int(info.get("snd_start_offset", raw_off)) <= alt + 0x12:
+                            info = dict(info)
+                            info["snd_start_offset"] = raw_off
             else:
                 real_off = _stream_reverse_search(ddb_fp, b"SND ", snd_off + 0x20, 0x8000)
                 chunk = _read_ddb_snd_chunk(ddb_fp, real_off) if real_off >= 0 else None
@@ -2453,6 +2482,29 @@ def _dump_ddb_for_reconstructor(
                 end_t = int(round(total_sec * 1e7))
                 if end_t > last_t:
                     l_lines.append(f"{last_t} {end_t} sil")
+                w_out.with_suffix(".lab").write_text("\n".join(l_lines) + "\n", encoding="utf-8")
+            elif kind == "art" and falign and "v2_split" in falign[0] and len(raw_phs) == 2:
+                offset_bytes = max(0, int(info.get("snd_start_offset", snd_off)) - snd_off)
+                offset_sec = min(total_sec * 0.5, (offset_bytes / (2.0 * ch)) / float(sr))
+                raw_sp = float(falign[0]["v2_split"])
+                v2_nfr = int(falign[0].get("v2_n_frames", 0) or 0)
+                pad_fr = 0  # offset_sec already equals the 4-frame EpR head pad
+                active_end = min(total_sec, offset_sec + v2_nfr * 256.0 / float(sr)) if v2_nfr > 0 else total_sec
+                if active_end <= offset_sec + 0.010:
+                    active_end = total_sec
+                split_sec = offset_sec + (raw_sp + pad_fr) * 256.0 / float(sr)
+                split_sec = max(offset_sec + 0.005, min(active_end - 0.005, split_sec))
+                t_start = int(round(offset_sec * 1e7))
+                t_split = int(round(split_sec * 1e7))
+                t_end = int(round(active_end * 1e7))
+                t_total = int(round(total_sec * 1e7))
+                l_lines = []
+                if t_start > 0:
+                    l_lines.append(f"0 {t_start} sil")
+                l_lines.append(f"{t_start} {t_split} {raw_phs[0].lstrip('^')}")
+                l_lines.append(f"{t_split} {t_end} {raw_phs[1].lstrip('^')}")
+                if t_total > t_end + int(0.002 * 1e7):
+                    l_lines.append(f"{t_end} {t_total} sil")
                 w_out.with_suffix(".lab").write_text("\n".join(l_lines) + "\n", encoding="utf-8")
             dumped += 1
     print(f"[VOCALOID] Dumped {dumped} raw .ddb samples for reclist reconstruction.")
@@ -2801,6 +2853,17 @@ def load_vocaloid_ddb_project(
             if not ok_map or not r2_phs:
                 skipped += 1
                 continue
+            # VOCALOID Japanese (V2/V3/V4/V5) encodes i-row syllables as palatalized C'->i (k' i, m' i, J i, 4' i, C i, ...)
+            # with ZERO plain k-i/m-i/n-i/r-i/h-i entries, whereas SynthV R2 Japanese G2P always requests plain C->i
+            # (keeping ky/my/ny/ry/hy/by/py/gy only before a/u/e/o like byu/kya/ryo).
+            if not is_english and not is_mandarin and kind == "art" and len(r2_phs) == 2 and r2_phs[1] == "i":
+                _jp_pal_to_plain = {
+                    "ky": "k", "my": "m", "ny": "n", "ry": "r",
+                    "hy": "h", "by": "b", "py": "p", "gy": "g",
+                    "dy": "d", "ty": "t", "fy": "f",
+                }
+                if r2_phs[0] in _jp_pal_to_plain:
+                    r2_phs[0] = _jp_pal_to_plain[r2_phs[0]]
             # Skip redundant self-consonant C->C units (e.g. s->s, b->b) so consonants never double
             if kind == "art" and len(r2_phs) == 2 and r2_phs[0] == r2_phs[1] and r2_phs[0] not in _active_vowels and r2_phs[0] != "sil":
                 skipped += 1
@@ -2809,19 +2872,28 @@ def load_vocaloid_ddb_project(
             # (fixes Miku V4 English "love" slurring into "lerv" while preserving coda "all"/"fall"/"tell")
             if is_english and kind == "art" and len(raw_phs) >= 2 and len(r2_phs) >= 2:
                 _r0 = raw_phs[0].strip().lstrip("^")
+                _r1 = raw_phs[1].strip().lstrip("^")
                 if _r0 in ("l0", "5") and r2_phs[1] in R2_EN_VOWELS:
+                    skipped += 1
+                    continue
+                # Skip British palatalized bare t->j / d->j ("next year" -> "next cheer") since th->j / dh->j exists
+                if _r0 in ("t", "d") and _r1 == "j":
                     skipped += 1
                     continue
 
             if kind == "art":
-                snd_off = int(info["snd_offset"])
+                raw_snd_off = int(info["snd_offset"])
+                snd_off = raw_snd_off
                 chunk = _read_ddb_snd_chunk(ddb_fp, snd_off)
                 if chunk is None:
-                    # Fallback: reverse search SND header nearby (V2/V3 offset quirk)
-                    alt = _stream_reverse_search(ddb_fp, b"SND ", snd_off + 0x40, 0x200)
+                    # V2 ARTp points inside the SND PCM payload (up to 32KB after the 'SND ' header, just like STAp!)
+                    alt = _stream_reverse_search(ddb_fp, b"SND ", raw_snd_off + 0x40, 0x8000)
                     chunk = _read_ddb_snd_chunk(ddb_fp, alt) if alt >= 0 else None
                     if chunk is not None:
                         snd_off = alt
+                        if ddi_version <= 2 and raw_snd_off > alt + 0x12:
+                            info = dict(info)
+                            info["snd_start_offset"] = raw_snd_off
                 if chunk is None:
                     skipped += 1
                     continue
@@ -2854,10 +2926,60 @@ def load_vocaloid_ddb_project(
                     else:
                         pts = [offset_sec + (total_sec - offset_sec) * k / len(r2_phs) for k in range(len(r2_phs) + 1)]
                 elif falign and "v2_split" in falign[0] and len(r2_phs) == 2:
-                    split_t = offset_sec + falign[0]["v2_split"] * 256.0 / float(sr)
-                    if split_t <= offset_sec + 0.005 or split_t >= total_sec - 0.01:
-                        split_t = offset_sec + 0.5 * (total_sec - offset_sec)
-                    pts = [offset_sec, split_t, max(split_t + 0.015, total_sec - 0.015)]
+                    raw_sp = float(falign[0]["v2_split"])
+                    v2_nfr = int(falign[0].get("v2_n_frames", 0) or 0)
+                    pad_fr = 0  # offset_sec already equals the 4-frame EpR head pad
+                    active_end = min(total_sec, offset_sec + v2_nfr * 256.0 / float(sr)) if v2_nfr > 0 else total_sec
+                    if active_end <= offset_sec + 0.010:
+                        active_end = total_sec
+                    split_t = offset_sec + (raw_sp + pad_fr) * 256.0 / float(sr)
+                    split_t = max(offset_sec + 0.005, min(active_end - 0.005, split_t))
+                    _c0, _c1 = _r2_pclass(r2_phs[0]), _r2_pclass(r2_phs[1])
+                    _need_refine = _c0 == "vowel" and (
+                        _c1 in ("vcons", "vplos", "uplos", "ufric") or _c1 == "vowel"
+                    )
+                    if _need_refine:
+                        if _c1 == "vowel":
+                            _v2_t2 = int(falign[0].get("v2_t2", 0) or 0)
+                            _hi_ref = offset_sec + _v2_t2 * 256.0 / float(sr) if _v2_t2 > 0 else active_end - 0.010
+                        else:
+                            _hi_ref = split_t + (0.035 if is_english else 0.055)
+                        _hi_ref = min(active_end - 0.010, _hi_ref)
+                        if _hi_ref > split_t + 0.003:
+                            try:
+                                _x_v2 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                                if ch > 1:
+                                    _x_v2 = _x_v2.reshape(-1, ch).mean(axis=1)
+                                _ft_v2 = _HenkanFeatures(_x_v2, sr)
+                                _ref_t, _ = _henkan_find_boundary(
+                                    _ft_v2, _c0, _c1,
+                                    hint=0.5 * (split_t + _hi_ref),
+                                    lo=split_t,
+                                    hi=_hi_ref,
+                                    y_ph=r2_phs[1],
+                                )
+                                split_t = max(split_t, min(_hi_ref, _ref_t))
+                            except Exception:
+                                pass
+                    elif split_t <= offset_sec + 0.005 or split_t >= active_end - 0.010:
+                        try:
+                            _x_v2 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                            if ch > 1:
+                                _x_v2 = _x_v2.reshape(-1, ch).mean(axis=1)
+                            _ft_v2 = _HenkanFeatures(_x_v2, sr)
+                            _hint_v2 = offset_sec + (0.055 if (_c0 != "vowel" and _c1 == "vowel") else 0.5 * (active_end - offset_sec))
+                            _hint_v2 = max(offset_sec + 0.015, min(active_end - 0.025, _hint_v2))
+                            split_t, _ = _henkan_find_boundary(
+                                _ft_v2, _c0, _c1,
+                                hint=_hint_v2,
+                                lo=offset_sec + 0.010,
+                                hi=max(offset_sec + 0.020, active_end - 0.020),
+                                y_ph=r2_phs[1],
+                            )
+                        except Exception:
+                            split_t = offset_sec + (0.055 if r2_phs[0] not in _active_vowels else 0.5 * (active_end - offset_sec))
+                        split_t = max(offset_sec + 0.005, min(active_end - 0.005, split_t))
+                    pts = [offset_sec, split_t, max(split_t + 0.010, active_end)]
                 else:
                     pts = [offset_sec + (total_sec - offset_sec) * k / len(r2_phs) for k in range(len(r2_phs) + 1)]
 
@@ -4384,6 +4506,9 @@ def _add_common_build_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", "-o", required=True, help="Output R2 STD .nofs path")
     p.add_argument("--name", default=None, help="Voicebank display name")
     p.add_argument("--version", default="100", help="Voicebank version string (default: 100)")
+    p.add_argument("--vendor", default=None, help="Voicebank vendor name (default: Silica Creator)")
+    p.add_argument("--profile", default=None, help="Optional profile.png avatar image for .sfpk / voicebank folder")
+    p.add_argument("--background", default=None, help="Optional background.png standing artwork for .sfpk / voicebank folder")
     p.add_argument("--donor", default=None, help="Optional official R2 STD .nofs donor")
     p.add_argument("--pitch-mode", choices=("auto", "project"), default="auto", help="Pitch group detection mode")
     p.add_argument("--target-dbfs", type=float, default=None, help="Target vocal loudness in dBFS (default: -26.0 for vocaloid, -22.0 for utau)")
@@ -4550,6 +4675,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_nofs_path=Path(args.output),
             voice_name=args.name or proj.name,
             voice_version=args.version,
+            voice_vendor=args.vendor,
             donor_nofs_path=Path(args.donor) if args.donor else None,
             pitch_mode=args.pitch_mode,
             target_rms_dbfs=(args.target_dbfs if args.target_dbfs is not None else (-23.0 if args.mode == "vocaloid" else -22.0)),
@@ -4566,6 +4692,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sfpk_info = pack_sfpk.pack_sfpk(
                 nofs_path=out_nofs,
                 output_sfpk=sfpk_path,
+                profile_png=Path(args.profile) if args.profile else None,
+                background_png=Path(args.background) if args.background else None,
                 name_override=args.name or proj.name,
                 version_override=args.version,
             )

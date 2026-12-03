@@ -460,6 +460,9 @@ struct BuildParams {
     output_nofs: PathBuf,
     voice_name: Option<String>,
     voice_version: String,
+    voice_vendor: String,
+    profile_png: Option<PathBuf>,
+    background_png: Option<PathBuf>,
     target_dbfs: f64,
     auto_sanitize: bool,
     export_sfpk: bool,
@@ -488,6 +491,9 @@ fn op_build(params: BuildParams, stream_logs: bool) -> Result<Value, String> {
         output_nofs: out_nofs.clone(),
         voice_name: voice_name.clone(),
         voice_version: params.voice_version,
+        voice_vendor: params.voice_vendor,
+        profile_png: params.profile_png,
+        background_png: params.background_png,
         target_dbfs: params.target_dbfs,
         auto_sanitize: params.auto_sanitize,
         export_sfpk: params.export_sfpk,
@@ -721,6 +727,9 @@ fn op_run_addon(
     input_path: PathBuf,
     output_nofs: PathBuf,
     voice_name: String,
+    vendor: String,
+    profile_png: String,
+    background_png: String,
     language: String,
     export_sfpk: bool,
     store_llsm: bool,
@@ -751,6 +760,9 @@ fn op_run_addon(
         input_path,
         output_nofs.clone(),
         voice_name,
+        vendor,
+        profile_png,
+        background_png,
         language,
         temp_dir,
         export_sfpk,
@@ -877,7 +889,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         .unwrap_or(0);
     let target_dbfs = flag_val(args, "--target-dbfs")
         .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(-16.0);
+        .unwrap_or(-22.0);
     let selected_groups: Vec<String> = flag_val(args, "--groups")
         .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
@@ -887,6 +899,9 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         output_nofs: PathBuf::from(out),
         voice_name: flag_val(args, "--name"),
         voice_version: flag_val(args, "--version").unwrap_or_else(|| "100".into()),
+        voice_vendor: flag_val(args, "--vendor").unwrap_or_else(|| "Silica Creator".into()),
+        profile_png: flag_val(args, "--profile").map(PathBuf::from),
+        background_png: flag_val(args, "--background").map(PathBuf::from),
         target_dbfs,
         auto_sanitize: !has_flag(args, "--no-sanitize"),
         export_sfpk: !has_flag(args, "--no-sfpk"),
@@ -925,13 +940,16 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
     match sub {
         "list" => Ok(op_list_addons()),
         "run" => {
-            let pos = positional_args(rest, &["--input", "--out", "--name", "--language"]);
+            let pos = positional_args(rest, &["--input", "--out", "--name", "--vendor", "--profile", "--background", "--language"]);
             if pos.len() < 2 {
                 return Err("Usage: silica-cli addons run <addon_id> <mode_id> --input <path> --out <output.nofs> --name <str>".into());
             }
             let input = flag_val(rest, "--input").ok_or("Missing --input")?;
             let out = flag_val(rest, "--out").ok_or("Missing --out")?;
             let name = flag_val(rest, "--name").ok_or("Missing --name")?;
+            let vendor = flag_val(rest, "--vendor").unwrap_or_else(|| "Silica Creator".into());
+            let profile = flag_val(rest, "--profile").unwrap_or_default();
+            let bg = flag_val(rest, "--background").unwrap_or_default();
             let lang = flag_val(rest, "--language").unwrap_or_else(|| "japanese".into());
             op_run_addon(
                 &pos[0],
@@ -939,6 +957,9 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
                 PathBuf::from(input),
                 PathBuf::from(out),
                 name,
+                vendor,
+                profile,
+                bg,
                 lang,
                 !has_flag(rest, "--no-sfpk"),
                 has_flag(rest, "--hq"),
@@ -1380,7 +1401,14 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("100")
                     .to_string(),
-                target_dbfs: args.get("target_dbfs").and_then(|v| v.as_f64()).unwrap_or(-16.0),
+                voice_vendor: args
+                    .get("vendor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Silica Creator")
+                    .to_string(),
+                profile_png: args.get("profile_png").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from),
+                background_png: args.get("background_png").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from),
+                target_dbfs: args.get("target_dbfs").and_then(|v| v.as_f64()).unwrap_or(-22.0),
                 auto_sanitize: args.get("auto_sanitize").and_then(|v| v.as_bool()).unwrap_or(true),
                 export_sfpk: args.get("export_sfpk").and_then(|v| v.as_bool()).unwrap_or(true),
                 selected_groups,
@@ -1412,6 +1440,9 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
             PathBuf::from(req_str(args, "input_path")?),
             PathBuf::from(req_str(args, "output_nofs")?),
             req_str(args, "voice_name")?.to_string(),
+            args.get("vendor").and_then(|v| v.as_str()).unwrap_or("Silica Creator").to_string(),
+            args.get("profile_png").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            args.get("background_png").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             args.get("language")
                 .and_then(|v| v.as_str())
                 .unwrap_or("japanese")

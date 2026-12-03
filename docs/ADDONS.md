@@ -76,3 +76,14 @@ Existing v1 manifests remain 100% compatible; all v2 fields (`ui_buttons`, `them
 ## Cross-Platform Binary Resolution
 
 For `"runner": "exe"`, omit `.exe` in `"entry"` (e.g., `"entry": "silica-cli"`). Silica Creator automatically checks `<addon_dir>/silica-cli.exe` on Windows and falls back to a sibling binary next to `Silica-Creator.exe`.
+
+## Standard Import Mode Arguments (v1.5.0)
+
+When a user runs an addon mode via the **Addons** modal, Silica Creator passes:
+- `<subcommand> <input_flag> <input_path> --output <output.nofs>`
+- `--name <voice_name>` (when non-empty)
+- `--vendor <vendor>` (when non-empty)
+- `--profile <path/to/profile.png>` (when selected)
+- `--background <path/to/background.png>` (when selected)
+- `--language <language>` (when non-empty)
+- `--export-sfpk` / `--store-llsm` / `--export-project-only` (when checked)

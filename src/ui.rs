@@ -35,6 +35,9 @@ pub struct SilicaStudioApp {
     // Right-panel build settings
     voice_name: String,
     voice_version: String,
+    voice_vendor: String,
+    profile_png_path: String,
+    background_png_path: String,
     target_dbfs: f64,
     auto_sanitize: bool,
     export_sfpk: bool,
@@ -61,6 +64,9 @@ pub struct SilicaStudioApp {
     addon_input_path: String,
     addon_output_path: String,
     addon_voice_name: String,
+    addon_vendor: String,
+    addon_profile_png: String,
+    addon_background_png: String,
     addon_language: String,
     addon_temp_dir: String,
     addon_export_sfpk: bool,
@@ -113,6 +119,9 @@ impl SilicaStudioApp {
             show_spectrogram: true,
             voice_name: "Silica Voice STD".to_string(),
             voice_version: "100".to_string(),
+            voice_vendor: "Silica Creator".to_string(),
+            profile_png_path: String::new(),
+            background_png_path: String::new(),
             target_dbfs: -22.0,
             auto_sanitize: true,
             export_sfpk: true,
@@ -137,6 +146,9 @@ impl SilicaStudioApp {
             addon_input_path: String::new(),
             addon_output_path: String::new(),
             addon_voice_name: "Silica Addon Voice STD".to_string(),
+            addon_vendor: "Silica Creator".to_string(),
+            addon_profile_png: String::new(),
+            addon_background_png: String::new(),
             addon_language: "auto".to_string(),
             addon_temp_dir: String::new(),
             addon_export_sfpk: true,
@@ -398,6 +410,9 @@ impl SilicaStudioApp {
             output_nofs: out_nofs,
             voice_name: self.voice_name.trim().to_string(),
             voice_version: self.voice_version.trim().to_string(),
+            voice_vendor: self.voice_vendor.trim().to_string(),
+            profile_png: (!self.profile_png_path.trim().is_empty()).then(|| PathBuf::from(self.profile_png_path.trim())),
+            background_png: (!self.background_png_path.trim().is_empty()).then(|| PathBuf::from(self.background_png_path.trim())),
             target_dbfs: self.target_dbfs,
             auto_sanitize: self.auto_sanitize,
             export_sfpk: self.export_sfpk,
@@ -727,6 +742,46 @@ impl SilicaStudioApp {
                 });
 
                 ui.horizontal(|ui| {
+                    ui.label("Vendor:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.addon_vendor)
+                            .hint_text("Silica Creator")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Profile PNG:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.addon_profile_png)
+                            .hint_text("Optional profile.png avatar")
+                            .desired_width(220.0),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PNG Image", &["png"]).pick_file() {
+                            self.addon_profile_png = p.display().to_string();
+                        }
+                    }
+                    if !self.addon_profile_png.is_empty() && ui.button("Clear").clicked() {
+                        self.addon_profile_png.clear();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Background PNG:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.addon_background_png)
+                            .hint_text("Optional background.png artwork")
+                            .desired_width(200.0),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PNG Image", &["png"]).pick_file() {
+                            self.addon_background_png = p.display().to_string();
+                        }
+                    }
+                    if !self.addon_background_png.is_empty() && ui.button("Clear").clicked() {
+                        self.addon_background_png.clear();
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("Temp Dir (opt):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.addon_temp_dir)
@@ -772,6 +827,9 @@ impl SilicaStudioApp {
                         PathBuf::from(self.addon_input_path.trim()),
                         PathBuf::from(self.addon_output_path.trim()),
                         self.addon_voice_name.clone(),
+                        self.addon_vendor.clone(),
+                        self.addon_profile_png.clone(),
+                        self.addon_background_png.clone(),
                         self.addon_language.clone(),
                         self.addon_temp_dir.clone(),
                         self.addon_export_sfpk,
@@ -1301,38 +1359,37 @@ impl eframe::App for SilicaStudioApp {
             });
 
         if self.show_console {
-            egui::TopBottomPanel::bottom("bottom_console")
+            egui::SidePanel::right("right_build_log")
                 .resizable(true)
-                .default_height(130.0)
-                .min_height(70.0)
+                .default_width(340.0)
+                .min_width(220.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Build Log").strong().size(12.0));
+                        ui.label(RichText::new("Build Log").strong().size(12.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Hide").clicked() {
                                 self.show_console = false;
                             }
-                            if ui.small_button("Copy All").clicked() {
-                                let all_logs = self.console_logs.join("\n");
-                                ui.output_mut(|o| o.copied_text = all_logs);
-                                self.status_banner = "Copied full Build Log to clipboard".to_string();
+                            if ui.small_button("Clear Log").clicked() {
+                                self.console_logs.clear();
+                                self.status_banner = "Build Log cleared".to_string();
                             }
                         });
                     });
                     ui.separator();
+                    let log_buf = self.console_logs.join("\n");
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for line in &self.console_logs {
-                                let color = if line.contains("FAILED") || line.contains("Error") || line.contains("[Addon:err]") {
-                                    Color32::from_rgb(0xd9, 0x4a, 0x4a)
-                                } else if line.contains("SUCCEEDED") || line.contains("Finished cleanly") {
-                                    Color32::from_rgb(0x90, 0xEE, 0x91)
-                                } else {
-                                    Color32::from_gray(205)
-                                };
-                                ui.label(RichText::new(line).monospace().size(11.5).color(color));
-                            }
+                            let mut log_ref: &str = log_buf.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut log_ref)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(24)
+                                    .frame(false),
+                            );
                         });
                 });
         }
@@ -1521,6 +1578,32 @@ impl eframe::App for SilicaStudioApp {
                 ui.text_edit_singleline(&mut self.voice_name);
                 ui.label("Version");
                 ui.text_edit_singleline(&mut self.voice_version);
+                ui.label("Vendor");
+                ui.text_edit_singleline(&mut self.voice_vendor);
+                ui.label("Profile Image (profile.png)");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.profile_png_path).hint_text("Optional avatar PNG").desired_width(135.0));
+                    if ui.button("...").on_hover_text("Browse profile.png").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PNG Image", &["png"]).pick_file() {
+                            self.profile_png_path = p.display().to_string();
+                        }
+                    }
+                    if !self.profile_png_path.is_empty() && ui.button("X").clicked() {
+                        self.profile_png_path.clear();
+                    }
+                });
+                ui.label("Background Image (background.png)");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.background_png_path).hint_text("Optional standing PNG").desired_width(135.0));
+                    if ui.button("...").on_hover_text("Browse background.png").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PNG Image", &["png"]).pick_file() {
+                            self.background_png_path = p.display().to_string();
+                        }
+                    }
+                    if !self.background_png_path.is_empty() && ui.button("X").clicked() {
+                        self.background_png_path.clear();
+                    }
+                });
                 ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Loudness (dB)"));
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");

@@ -10,12 +10,21 @@ pub fn pack_sfpk(
     out_sfpk_path: &Path,
     voice_name: &str,
     voice_version: &str,
+    profile_png: Option<&Path>,
+    background_png: Option<&Path>,
 ) -> Result<usize, String> {
+    let profile_bytes = profile_png
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(p).ok());
+    let bg_bytes = background_png
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(p).ok());
+
     let cfg = json!({
         "name": voice_name,
         "version": voice_version,
-        "profile": false,
-        "background": false,
+        "profile": profile_bytes.is_some(),
+        "background": bg_bytes.is_some(),
         "model_types": [],
         "models": [],
         "phonesets": [],
@@ -32,6 +41,15 @@ pub fn pack_sfpk(
 
     zw.start_file("voice.nofs", opts).map_err(|e| e.to_string())?;
     zw.write_all(nofs_bytes).map_err(|e| e.to_string())?;
+
+    if let Some(pb) = profile_bytes {
+        zw.start_file("profile.png", opts).map_err(|e| e.to_string())?;
+        zw.write_all(&pb).map_err(|e| e.to_string())?;
+    }
+    if let Some(bb) = bg_bytes {
+        zw.start_file("background.png", opts).map_err(|e| e.to_string())?;
+        zw.write_all(&bb).map_err(|e| e.to_string())?;
+    }
 
     zw.finish().map_err(|e| e.to_string())?;
     let sz = std::fs::metadata(out_sfpk_path).map(|m| m.len() as usize).unwrap_or(0);

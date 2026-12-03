@@ -336,6 +336,9 @@ pub fn run_addon_async(
     input_path: PathBuf,
     output_nofs: PathBuf,
     voice_name: String,
+    vendor: String,
+    profile_png: String,
+    background_png: String,
     language: String,
     temp_dir: String,
     export_sfpk: bool,
@@ -354,6 +357,15 @@ pub fn run_addon_async(
 
         if !voice_name.trim().is_empty() {
             cmd.arg("--name").arg(voice_name.trim());
+        }
+        if !vendor.trim().is_empty() {
+            cmd.arg("--vendor").arg(vendor.trim());
+        }
+        if !profile_png.trim().is_empty() {
+            cmd.arg("--profile").arg(profile_png.trim());
+        }
+        if !background_png.trim().is_empty() {
+            cmd.arg("--background").arg(background_png.trim());
         }
         if !language.trim().is_empty() {
             cmd.arg("--language").arg(language.trim());

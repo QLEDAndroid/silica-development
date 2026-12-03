@@ -767,7 +767,7 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -16.0 + (target_dbfs - (-22.0));
+        let target_hdb = -22.5 + (target_dbfs - (-22.0));
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
         for fi in 0..n_frames {
@@ -902,6 +902,9 @@ pub struct BuildConfig {
     pub output_nofs: PathBuf,
     pub voice_name: String,
     pub voice_version: String,
+    pub voice_vendor: String,
+    pub profile_png: Option<PathBuf>,
+    pub background_png: Option<PathBuf>,
     pub target_dbfs: f64,
     pub auto_sanitize: bool,
     pub export_sfpk: bool,
@@ -1213,7 +1216,8 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     writer.add_plaintext(b"\x91", x91, false);
     writer.add_plaintext(b".name", cfg.voice_name.as_bytes().to_vec(), false);
     writer.add_plaintext(b".version", cfg.voice_version.as_bytes().to_vec(), false);
-    writer.add_plaintext(b".vendor", b"Silica Creator".to_vec(), false);
+    let vendor_str = if cfg.voice_vendor.trim().is_empty() { "Silica Creator" } else { cfg.voice_vendor.trim() };
+    writer.add_plaintext(b".vendor", vendor_str.as_bytes().to_vec(), false);
     writer.add_plaintext(b".language", work_proj.language.as_bytes().to_vec(), false);
     writer.add_plaintext(b".phoneset", work_proj.phoneset.as_bytes().to_vec(), false);
     writer.add_plaintext(b".groups", group_names.join(",").into_bytes(), false);
@@ -1308,7 +1312,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     if cfg.export_sfpk {
         let stem = cfg.output_nofs.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "voice".into());
         let sfpk_path = cfg.output_nofs.with_file_name(format!("{stem}_v{}.sfpk", cfg.voice_version));
-        match pack_sfpk(&nofs_bytes, &sfpk_path, &cfg.voice_name, &cfg.voice_version) {
+        match pack_sfpk(&nofs_bytes, &sfpk_path, &cfg.voice_name, &cfg.voice_version, cfg.profile_png.as_deref(), cfg.background_png.as_deref()) {
             Ok(sz) => summary.push_str(&format!("\nExported package: {} ({:.2} MB)", sfpk_path.display(), sz as f64 / 1_048_576.0)),
             Err(e) => log(format!("Warning: .sfpk export failed: {e}")),
         }
