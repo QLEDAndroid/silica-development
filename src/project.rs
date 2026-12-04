@@ -468,7 +468,8 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                 for i in 0..phs.len() {
                     if project.language.eq_ignore_ascii_case("japanese") && phs[i] == "n" {
                         let nxt = phs.get(i + 1).map(|s| s.as_str()).unwrap_or("sil");
-                        if !is_pure_vowel(nxt) {
+                        let dt = bnds.get(i + 1).copied().unwrap_or(0.0) - bnds.get(i).copied().unwrap_or(0.0);
+                        if !is_pure_vowel(nxt) && dt >= 0.090 {
                             phs[i] = "N".to_string();
                             rep.typos_fixed += 1;
                         }

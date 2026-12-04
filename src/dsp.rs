@@ -746,31 +746,74 @@ fn analyze_and_pack_unit(
         spec64_all[fi] = sp;
     }
 
-    // Light 3-frame [0.20, 0.60, 0.20] temporal smoothing across contiguous voiced frames
+    // Phoneme-boundary-preserving interior temporal smoothing (3-frame + 7-frame Gaussian)
+    // matching Python 11-bank official R2 STD calibration (zero blur across phoneme boundaries!)
+    let mut seg_id = vec![-1i32; n_frames];
+    for si in 0..phonemes.len() {
+        let fa = ((boundaries[si] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
+        let fb = ((boundaries[si + 1] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
+        for fi in fa..fb {
+            seg_id[fi] = si as i32;
+        }
+    }
     if n_frames >= 3 {
         let orig_sp = spec64_all.clone();
         let orig_bp = bap5_all.clone();
         let orig_rd = rd_all.clone();
         for fi in 1..(n_frames - 1) {
-            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1] {
+            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1]
+                && seg_id[fi] >= 0 && seg_id[fi - 1] == seg_id[fi] && seg_id[fi + 1] == seg_id[fi]
+            {
                 for k in 0..64 {
-                    spec64_all[fi][k] = 0.20 * orig_sp[fi - 1][k] + 0.60 * orig_sp[fi][k] + 0.20 * orig_sp[fi + 1][k];
+                    spec64_all[fi][k] = 0.25 * orig_sp[fi - 1][k] + 0.50 * orig_sp[fi][k] + 0.25 * orig_sp[fi + 1][k];
                 }
                 for b in 0..5 {
-                    bap5_all[fi][b] = 0.20 * orig_bp[fi - 1][b] + 0.60 * orig_bp[fi][b] + 0.20 * orig_bp[fi + 1][b];
+                    bap5_all[fi][b] = 0.25 * orig_bp[fi - 1][b] + 0.50 * orig_bp[fi][b] + 0.25 * orig_bp[fi + 1][b];
                 }
-                rd_all[fi] = 0.20 * orig_rd[fi - 1] + 0.60 * orig_rd[fi] + 0.20 * orig_rd[fi + 1];
+                rd_all[fi] = 0.25 * orig_rd[fi - 1] + 0.50 * orig_rd[fi] + 0.25 * orig_rd[fi + 1];
+            }
+        }
+    }
+    if n_frames >= 7 {
+        let orig_sp = spec64_all.clone();
+        let orig_bp = bap5_all.clone();
+        for fi in 3..(n_frames - 3) {
+            if seg_id[fi] >= 0
+                && seg_id[fi - 3] == seg_id[fi]
+                && seg_id[fi + 3] == seg_id[fi]
+                && v_mask[fi - 3] && v_mask[fi - 2] && v_mask[fi - 1]
+                && v_mask[fi]
+                && v_mask[fi + 1] && v_mask[fi + 2] && v_mask[fi + 3]
+            {
+                for k in 0..64 {
+                    spec64_all[fi][k] = 0.06 * orig_sp[fi - 3][k]
+                        + 0.11 * orig_sp[fi - 2][k]
+                        + 0.18 * orig_sp[fi - 1][k]
+                        + 0.30 * orig_sp[fi][k]
+                        + 0.18 * orig_sp[fi + 1][k]
+                        + 0.11 * orig_sp[fi + 2][k]
+                        + 0.06 * orig_sp[fi + 3][k];
+                }
+                for b in 0..5 {
+                    bap5_all[fi][b] = 0.06 * orig_bp[fi - 3][b]
+                        + 0.11 * orig_bp[fi - 2][b]
+                        + 0.18 * orig_bp[fi - 1][b]
+                        + 0.30 * orig_bp[fi][b]
+                        + 0.18 * orig_bp[fi + 1][b]
+                        + 0.11 * orig_bp[fi + 2][b]
+                        + 0.06 * orig_bp[fi + 3][b];
+                }
             }
         }
     }
 
-    // Calibrate harmonic RMS to exact Python sweet spot (-18.5 dB default) + soft unvoiced ceiling (-3.60 Np)
+    // Calibrate harmonic RMS to 11-bank official R2 STD parity (-17.8 dB default) + clean unvoiced ceiling (-5.60 Np)
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -22.5 + (target_dbfs - (-22.0));
+        let target_hdb = -17.8 + (target_dbfs - (-22.0));
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
+        let u_delta = (delta_np * 0.55 - 1.35).clamp(-3.5, 1.5);
         for fi in 0..n_frames {
             if sil_mask[fi] {
                 continue;
@@ -779,9 +822,20 @@ fn analyze_and_pack_unit(
                 for v in &mut spec64_all[fi] {
                     *v += delta_np;
                 }
+                // Adaptive 8-22 kHz studio air restoration (official 11-bank R2 STD = -49.4 dB rel 0-1 kHz)
+                let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
+                let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
+                let air_need = ((v_low - 5.75) - v_air).clamp(0.0, 1.85);
+                if air_need > 0.0 {
+                    for k in 42..64 {
+                        let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
+                        spec64_all[fi][k] += air_need * w;
+                    }
+                }
             } else {
                 for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    *v = (*v + u_delta).min(-3.60);
+                    let hf_deess = -0.45 * (k as f32 / 63.0);
+                    *v = (*v + u_delta + hf_deess).min(-5.60);
                     if h_mask[fi] {
                         let tilt = -1.10 * (k as f32 / 63.0);
                         *v += -0.95 + tilt;

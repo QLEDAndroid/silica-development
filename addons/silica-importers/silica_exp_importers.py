@@ -2008,7 +2008,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     # entry) before crossfading into `b`'s C->V burst/onset so merged consonants stay crisp (45-70ms)!
     a_audio = a.audio
     a_bnds = list(a.boundaries)
-    _c_tail_cap = 0.022 if shared in {"m", "n", "my", "ny", "ng"} else 0.028
+    _c_tail_cap = 0.012 if shared in {"r", "ry", "dx", "p", "t", "k", "b", "d", "g", "ky", "py", "ty", "by", "dy", "gy"} else (0.022 if shared in {"m", "n", "my", "ny", "ng"} else 0.028)
     if not is_vowel and dur_a_last > _c_tail_cap and len(a.phonemes) >= 2:
         keep_end_sec = a_bnds[-2] + _c_tail_cap
         keep_n = max(64, min(len(a_audio), int(round(keep_end_sec * sr))))
@@ -2016,18 +2016,29 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
         a_bnds[-1] = len(a_audio) / float(sr)
         dur_a_last = a_bnds[-1] - a_bnds[-2]
 
-    # Choose smooth crossfade duration (longer on vowels, tighter on consonants so stops stay crisp)
+    # Choose smooth crossfade duration:
+    # - Vowels: 45ms phase-aligned Hann fade
+    # - Voiceless stops: 3.5ms micro-fade inside quiet closure
+    # - Voiced stops/taps/affricates: 10ms phase-aligned Hann fade (prevents phase-step snapping!)
+    _vless_stops = {"p", "t", "k", "py", "ty", "ky", "ch", "ts", "q", "cl"}
+    _voiced_stops = {"b", "d", "g", "by", "dy", "gy", "r", "ry", "dx", "j", "jh", "dz", "tr", "dr"}
     if is_vowel:
         max_xf = 0.045
         frac = 0.65
-    elif shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"}:
+        min_xf = 0.008
+    elif shared in _vless_stops:
         max_xf = 0.0035
-        frac = 0.22
+        frac = 0.25
+        min_xf = 0.0025
+    elif shared in _voiced_stops:
+        max_xf = 0.010
+        frac = 0.45
+        min_xf = 0.005
     else:
         max_xf = 0.018
         frac = 0.55
+        min_xf = 0.006
 
-    min_xf = 0.0025 if shared in {"p", "t", "k", "b", "d", "g", "ch", "jh", "tr", "dr", "dx", "q", "ts"} else 0.006
     xf_sec = min(max_xf, frac * dur_a_last, frac * dur_b_first)
     xf_n = int(round(max(min_xf, xf_sec) * sr))
     xf_n = max(64, min(xf_n, len(a_audio) // 3, len(b.audio) // 3))
@@ -2035,7 +2046,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     # Phase-align voiced overlaps via normalized cross-correlation over ~1.5 pitch periods
     lag = 0
     if is_voiced and xf_n >= 64:
-        max_lag = min(int(0.006 * sr), max(0, int(0.30 * dur_b_first * sr) - xf_n))
+        max_lag = min(int(0.006 * sr), max(0, len(b.audio) - xf_n - 64))
         if max_lag >= 8 and xf_n + max_lag < len(b.audio):
             tail_a = a_audio[-xf_n:].astype(np.float64)
             na = float(np.linalg.norm(tail_a)) + 1e-12
@@ -2067,7 +2078,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     rms_ta = float(np.sqrt(np.mean(x_a[-xf_n:] ** 2) + 1e-12))
     rms_hb = float(np.sqrt(np.mean(x_b[:xf_n] ** 2) + 1e-12))
     if rms_ta > 1e-4 and rms_hb > 1e-4:
-        g_seam = max(0.55, min(1.80, rms_ta / rms_hb))
+        g_seam = max(0.70, min(1.40, rms_ta / rms_hb))
         # Apply gentle gain ramp over the first 25% of x_b to avoid step jumps
         x_b_adj = x_b.copy()
         ramp_n = min(len(x_b_adj), max(xf_n * 2, int(0.035 * sr)))
@@ -2098,7 +2109,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
         boundaries=merged_bnds,
         kind="art",
         pitch_val=a.pitch_val,
-        f0_hz=a.f0_hz or b.f0_hz,
+        f0_hz=(b.f0_hz if (65.0 <= b.f0_hz <= 1000.0) else a.f0_hz),
         starts_from_sil=a.starts_from_sil,
         ends_with_sil=b.ends_with_sil,
     )
@@ -2179,6 +2190,9 @@ def _build_exact_vcv_chains_for_group(
     for c in clips:
         if c.kind == "sta" and len(c.phonemes) == 1 and c.phonemes[0] in _vset:
             sta_cands.setdefault(c.phonemes[0], []).append(c)
+        elif len(c.phonemes) == 2 and c.phonemes[0] == c.phonemes[1] and c.phonemes[0] in _vset:
+            # Skip redundant self-vowel V->V units (clean STAp sustained vowels already cover held vowels)
+            continue
         else:
             art_clips.append(c)
 
@@ -2257,16 +2271,14 @@ def _build_exact_vcv_chains_for_group(
             continue
         used[seed_i] = True
         cur = art_clips[seed_i]
+        chain_anchor_f0 = float(cur.f0_hz) if (65.0 <= float(cur.f0_hz) <= 1000.0) else group_med_f0
         units_in_chain = 1
 
         # Never splice two separate takes across non-stationary transients (stops, taps, affricates, glides):
         # splicing V->r + r->V bakes a double-tap/rolled "rr", and V->b/d/g/j + b/d/g/j->V doubles bursts!
-        _no_splice_stops = {
-            "p", "t", "k", "b", "d", "g",
-            "ch", "j", "jh", "ts", "dz", "q", "cl",
-            "r", "ry", "dx", "tr", "dr",
-            "ky", "py", "ty", "by", "dy", "gy",
-        }
+        # Only glottal/pause markers block chaining; stops/taps now use tight 3.5ms closure-seam V-C-V joins
+        # so zero dangling V->C->sil stubs or <15ms clipped stop fragments are left behind!
+        _no_splice_stops = {"q", "cl"}
         while units_in_chain < max_chain_units and not cur.ends_with_sil:
             want_ph = cur.phonemes[-1]
             if want_ph in _no_splice_stops:
@@ -2280,7 +2292,10 @@ def _build_exact_vcv_chains_for_group(
             for ci in cands:
                 if used[ci]:
                     continue
-                if _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) > 2.5:
+                _cand_f0 = float(art_clips[ci].f0_hz)
+                if _pitch_diff_st(float(cur.f0_hz), _cand_f0) > 1.1 or _pitch_diff_st(chain_anchor_f0, _cand_f0) > 1.2:
+                    continue
+                if len(art_clips[ci].phonemes) >= 2 and art_clips[ci].phonemes[1] == want_ph:
                     continue
                 if prefer_end and art_clips[ci].ends_with_sil:
                     pick_i = ci
@@ -2322,7 +2337,7 @@ def _build_exact_vcv_chains_for_group(
             last_c = cur.phonemes[-1]
             c_cands = by_first.get(last_c) or []
             for ci in c_cands:
-                if art_clips[ci].phonemes[-1] in _vset and not art_clips[ci].starts_from_sil and _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) <= 2.5:
+                if art_clips[ci].phonemes[-1] in _vset and not art_clips[ci].starts_from_sil and _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) <= 1.2 and _pitch_diff_st(chain_anchor_f0, float(art_clips[ci].f0_hz)) <= 1.2:
                     joined_close = _join_two_clips(cur, art_clips[ci])
                     if joined_close is not None:
                         cur = joined_close
@@ -3206,6 +3221,36 @@ def load_vocaloid_ddb_project(
                 clips_by_group = {g: lst for g, lst in new_by_g.items() if lst}
                 groups_order = [g for g in new_order if g in clips_by_group]
                 print(f"[VOCALOID] Acoustic F0 auto-detected {len(groups_order)} pitch layer(s) (span={f0_span:.1f} st): centers_Hz={hz_centers} counts={[len(clips_by_group[g]) for g in groups_order]}")
+
+    # Keep pitch groups strictly sorted from lowest to highest musical pitch!
+    if _cluster_labels:
+        groups_order = [g for g in _cluster_labels if g in clips_by_group] + [g for g in groups_order if g not in _cluster_labels]
+
+    # Re-assign any clip whose true acoustic F0 belongs to a different pitch layer (fixes VOCALOID
+    # metadata pitch1 drift where e.g. an F4=352Hz take was misfiled inside Ds4=311Hz!)
+    if len(groups_order) > 1:
+        _g_med_st: Dict[str, float] = {}
+        for _g in groups_order:
+            _f0s = [12.0 * math.log2(c.f0_hz / 440.0) + 69.0 for c in clips_by_group[_g] if 65.0 <= c.f0_hz <= 1000.0]
+            if _f0s:
+                _g_med_st[_g] = float(np.median(_f0s))
+        if len(_g_med_st) == len(groups_order):
+            _reassigned = {g: [] for g in groups_order}
+            _moved = 0
+            for _g in groups_order:
+                for _c in clips_by_group[_g]:
+                    if 65.0 <= _c.f0_hz <= 1000.0:
+                        _cst = 12.0 * math.log2(_c.f0_hz / 440.0) + 69.0
+                        _best_g = min(groups_order, key=lambda gg: abs(_cst - _g_med_st[gg]))
+                        if _best_g != _g and abs(_cst - _g_med_st[_best_g]) + 0.5 < abs(_cst - _g_med_st[_g]):
+                            _reassigned[_best_g].append(_c)
+                            _moved += 1
+                            continue
+                    _reassigned[_g].append(_c)
+            if _moved > 0:
+                clips_by_group = {g: lst for g, lst in _reassigned.items() if lst}
+                groups_order = [g for g in groups_order if g in clips_by_group]
+                print(f"[VOCALOID/F0-Sync] Re-assigned {_moved} pitch-drifted unit(s) to their true acoustic pitch layer.")
 
     # Build final samples: either exact-boundary VCV chains (default) or raw individual clips (--no-chain)
     total_written = 0
