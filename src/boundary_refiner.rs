@@ -100,9 +100,9 @@ pub fn phone_to_universal_class(ph: &str) -> usize {
         "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
         | "ph" | "th" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts`" | "ts`h" => 2,
         "b" | "d" | "g" | "jh" | "dr" | "dx" | "by" | "dy" | "gy" | "gw" | "dz" | "j" => 3,
-        "s" | "sh" | "f" | "h" | "hh" | "hy" | "x" | "s\\" | "s`" => 4,
-        "z" | "zh" | "v" | "dh" | "vy" | "z`" => 5,
-        "m" | "n" | "ng" | "N" | "my" | "ny" | ":n" => 6,
+        "s" | "sh" | "f" | "h" | "hh" | "hy" | "x" | "s\\" | "s`" | "C" => 4,
+        "z" | "zh" | "v" | "dh" | "vy" | "z`" | "B" | "D" => 5,
+        "m" | "n" | "ng" | "N" | "my" | "ny" | ":n" | "J" => 6,
         "l" | "r" | "w" | "y" | "ry" | "r\\`" => 7,
         _ => 1,
     }

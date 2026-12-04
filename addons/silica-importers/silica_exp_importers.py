@@ -240,6 +240,8 @@ R2_EN_VOWELS = {"aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey", "ih"
 _VOC_EN_MARKER_PHONES = {"T", "D", "{", "V", "@", "@r", "eI", "aI", "OI", "@U", "aU", "i:", "u:", "l0", "I", "U", "Q", "O:"}
 _VOC_JA_MARKER_PHONES = {"M", "4", "4'", "p\\", "h\\", "N\\", "k'", "t'", "p'", "b'", "d'", "g'", "m'", "n'", "ts", "dz", "J"}
 _VOC_ZH_MARKER_PHONES = {"7", "i\\", "ts\\", "s\\", "i`", "ts`", "s`", "z`", "@N", "iE_n", "y{_n", "AN", "AU", "u@N", "iAN", "ts\\_h", "ts`_h"}
+# Strictly Spanish VOCALOID markers (alveolar trill rr, bilabial/velar spirants B/G, palatal lateral L, voiced palatal fricative j\)
+_VOC_ES_MARKER_PHONES = {"rr", "B", "G", "L", "j\\"}
 
 _EN_ARPABET_VOICED_MAP: Dict[str, bool] = {
     "aa": True, "ae": True, "ah": True, "ao": True, "aw": True, "ax": True, "ay": True,
@@ -564,6 +566,50 @@ _ZH_XSAMPA_VOICED_MAP: Dict[str, bool] = {
     "x": False, "f": False, "s": False, "s`": False, "ts\\h": False, "s\\": False,
     "sil": False, "pau": False, "cl": False, "br": False,
 }
+
+
+# VOCALOID Spanish (V3/V4: MAIKA, Bruno, Clara, etc.) X-SAMPA -> SynthV Studio R2 Spanish (`spanish` / `xsampa`)
+# Note: VOCALOID splits rising glides (`j`/`w`, C->glide->V) from falling off-glides (`I`/`U`, V->glide->C),
+# whereas SynthV Studio Spanish unifies both into semivowels `I` and `U` — mapping both gives 100% complementary coverage!
+XSAMPA_TO_R2_ES: Dict[str, str] = {
+    "Sil": "sil", "sil": "sil", "pau": "pau", "br": "br", "#": "sil", "-": "sil",
+    # 5 pure Spanish vowels
+    "a": "a", "e": "e", "i": "i", "o": "o", "u": "u",
+    # 4 Spanish semivowels / glides
+    "j": "I", "I": "I",
+    "w": "U", "U": "U",
+    "j\\": "y", "jj": "y", "y": "y",
+    "L": "ll", "ll": "ll",
+    # 21 Spanish consonants (note SynthV Spanish uses C=theta, ch=tS, sh=S, g for both g/G)
+    "b": "b", "B": "B",
+    "d": "d", "D": "D",
+    "g": "g", "G": "g",
+    "k": "k", "p": "p", "t": "t",
+    "l": "l", "r": "r", "rr": "rr", "4": "r",
+    "m": "m", "n": "n", "N": "N", "J": "J",
+    "f": "f", "s": "s", "T": "C", "C": "C",
+    "S": "sh", "sh": "sh",
+    "tS": "ch", "ch": "ch",
+    "x": "x",
+}
+R2_ES_VOWELS = {"a", "e", "i", "o", "u"}
+_ES_XSAMPA_VOICED_MAP: Dict[str, bool] = {
+    "a": True, "e": True, "i": True, "o": True, "u": True,
+    "I": True, "U": True, "y": True, "ll": True,
+    "b": True, "B": True, "d": True, "D": True, "g": True,
+    "l": True, "r": True, "rr": True,
+    "m": True, "n": True, "N": True, "J": True,
+    "p": False, "t": False, "k": False,
+    "f": False, "s": False, "C": False, "sh": False, "ch": False, "x": False,
+    "sil": False, "pau": False, "cl": False, "br": False,
+}
+
+
+def xsampa_to_r2_es(ph: str) -> Optional[str]:
+    s = ph.strip().lstrip("^")
+    if not s:
+        return None
+    return XSAMPA_TO_R2_ES.get(s)
 
 
 def xsampa_to_r2_zh(ph: str) -> Optional[List[str]]:
@@ -1952,7 +1998,7 @@ def _join_two_clips(a: _RawDDBClip, b: _RawDDBClip) -> Optional[_RawDDBClip]:
     sr = a.sr
     shared = a.phonemes[-1]
     is_vowel = (shared in R2_JA_VOWELS) or (shared in R2_EN_VOWELS) or (shared in R2_ZH_VOWELS)
-    is_voiced = is_vowel or (shared in _VOICED_CONSONANTS_R2) or bool(_EN_ARPABET_VOICED_MAP.get(shared, False)) or bool(_ZH_XSAMPA_VOICED_MAP.get(shared, False))
+    is_voiced = is_vowel or (shared in _VOICED_CONSONANTS_R2) or bool(_EN_ARPABET_VOICED_MAP.get(shared, False)) or bool(_ZH_XSAMPA_VOICED_MAP.get(shared, False)) or bool(_ES_XSAMPA_VOICED_MAP.get(shared, False))
 
     dur_a_last = a.boundaries[-1] - a.boundaries[-2]
     dur_b_first = b.boundaries[1] - b.boundaries[0]
@@ -2800,12 +2846,18 @@ def load_vocaloid_ddb_project(
         en_hits = sum(1 for (rphs, _, _, _) in raw_units for rp in rphs if rp.strip().lstrip("^") in _VOC_EN_MARKER_PHONES)
         ja_hits = sum(1 for (rphs, _, _, _) in raw_units for rp in rphs if rp.strip().lstrip("^") in _VOC_JA_MARKER_PHONES)
         zh_hits = sum(1 for (rphs, _, _, _) in raw_units for rp in rphs if rp.strip().lstrip("^") in _VOC_ZH_MARKER_PHONES)
-        if zh_hits >= 15 and zh_hits >= en_hits and zh_hits >= ja_hits:
+        es_hits = sum(1 for (rphs, _, _, _) in raw_units for rp in rphs if rp.strip().lstrip("^") in _VOC_ES_MARKER_PHONES)
+        es_rr_hits = sum(1 for (rphs, _, _, _) in raw_units for rp in rphs if rp.strip().lstrip("^") == "rr")
+        if es_hits >= 30 and es_rr_hits >= 5:
+            resolved_lang = "spanish"
+        elif zh_hits >= 15 and zh_hits >= en_hits and zh_hits >= ja_hits:
             resolved_lang = "mandarin"
         elif en_hits >= 15 and en_hits > ja_hits:
             resolved_lang = "english"
         elif ja_hits >= 10:
             resolved_lang = "japanese"
+        elif "esp" in ddi_path.stem.lower() or "spa" in ddi_path.stem.lower() or "spanish" in ddi_path.stem.lower() or "maika" in ddi_path.stem.lower():
+            resolved_lang = "spanish"
         elif "chn" in ddi_path.stem.lower() or "chi" in ddi_path.stem.lower() or "mandarin" in ddi_path.stem.lower():
             resolved_lang = "mandarin"
         elif "eng" in ddi_path.stem.lower() and en_hits >= 2:
@@ -2813,13 +2865,14 @@ def load_vocaloid_ddb_project(
         else:
             resolved_lang = "japanese"
     else:
-        resolved_lang = req_lang if req_lang in ("japanese", "english", "mandarin") else "japanese"
+        resolved_lang = req_lang if req_lang in ("japanese", "english", "mandarin", "spanish") else "japanese"
 
     is_english = (resolved_lang == "english")
     is_mandarin = (resolved_lang == "mandarin")
-    resolved_phoneset = "arpabet" if is_english else ("xsampa" if is_mandarin else "romaji")
-    _ph_mapper = xsampa_to_r2_en if is_english else xsampa_to_r2_ja
-    _active_vowels = R2_EN_VOWELS if is_english else (R2_ZH_VOWELS if is_mandarin else R2_JA_VOWELS)
+    is_spanish = (resolved_lang == "spanish")
+    resolved_phoneset = "arpabet" if is_english else ("xsampa" if (is_mandarin or is_spanish) else "romaji")
+    _ph_mapper = xsampa_to_r2_en if is_english else (xsampa_to_r2_es if is_spanish else xsampa_to_r2_ja)
+    _active_vowels = R2_EN_VOWELS if is_english else (R2_ZH_VOWELS if is_mandarin else (R2_ES_VOWELS if is_spanish else R2_JA_VOWELS))
     print(f"[VOCALOID] Target language: {resolved_lang} ({resolved_phoneset})")
 
     with open(ddb_path, "rb") as ddb_fp:
@@ -2856,7 +2909,7 @@ def load_vocaloid_ddb_project(
             # VOCALOID Japanese (V2/V3/V4/V5) encodes i-row syllables as palatalized C'->i (k' i, m' i, J i, 4' i, C i, ...)
             # with ZERO plain k-i/m-i/n-i/r-i/h-i entries, whereas SynthV R2 Japanese G2P always requests plain C->i
             # (keeping ky/my/ny/ry/hy/by/py/gy only before a/u/e/o like byu/kya/ryo).
-            if not is_english and not is_mandarin and kind == "art" and len(r2_phs) == 2 and r2_phs[1] == "i":
+            if not is_english and not is_mandarin and not is_spanish and kind == "art" and len(r2_phs) == 2 and r2_phs[1] == "i":
                 _jp_pal_to_plain = {
                     "ky": "k", "my": "m", "ny": "n", "ry": "r",
                     "hy": "h", "by": "b", "py": "p", "gy": "g",
@@ -3143,7 +3196,7 @@ def load_vocaloid_ddb_project(
         name=voice_name or ddi_path.stem,
         language=resolved_lang,
         phoneset=resolved_phoneset,
-        voiced_map=_EN_ARPABET_VOICED_MAP if is_english else (_ZH_XSAMPA_VOICED_MAP if is_mandarin else {
+        voiced_map=_EN_ARPABET_VOICED_MAP if is_english else (_ZH_XSAMPA_VOICED_MAP if is_mandarin else (_ES_XSAMPA_VOICED_MAP if is_spanish else {
             "a": True, "i": True, "u": True, "e": True, "o": True, "N": True,
             "b": True, "by": True, "d": True, "dy": True, "g": True, "gy": True,
             "j": True, "m": True, "my": True, "n": True, "ny": True, "r": True,
@@ -3152,7 +3205,7 @@ def load_vocaloid_ddb_project(
             "k": False, "ky": False, "p": False, "py": False, "s": False,
             "sh": False, "t": False, "ts": False, "ty": False,
             "sil": False, "pau": False, "cl": False, "br": False,
-        }),
+        })),
         category_map={},
         groups_order=groups_order,
         samples_by_group=samples_by_group,
@@ -3187,7 +3240,7 @@ def _r2_pclass(ph: str) -> str:
         return "vowel"
     if ph in _R2_UNV_PLOSIVE or ph in ("ph", "th", "kh", "q"):
         return "uplos"
-    if ph in _R2_UNV_FRIC or ph in _R2_UNV_AFFR or ph in ("ts\\", "ts\\h", "ts`", "ts`h", "tsh", "x", "s\\", "s`", "hh", "tr"):
+    if ph in _R2_UNV_FRIC or ph in _R2_UNV_AFFR or ph in ("ts\\", "ts\\h", "ts`", "ts`h", "tsh", "x", "s\\", "s`", "hh", "tr", "C"):
         return "ufric"
     if ph in _R2_V_PLOSIVE or ph in ("dx", "dr", "jh"):
         return "vplos"
@@ -4692,8 +4745,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sfpk_info = pack_sfpk.pack_sfpk(
                 nofs_path=out_nofs,
                 output_sfpk=sfpk_path,
-                profile_png=Path(args.profile) if args.profile else None,
-                background_png=Path(args.background) if args.background else None,
+                profile_path=Path(args.profile) if args.profile else None,
+                background_path=Path(args.background) if args.background else None,
                 name_override=args.name or proj.name,
                 version_override=args.version,
             )

@@ -37,10 +37,10 @@ V2_FRAME_FEAT_DIM = 21           # 1 voiced + 16 mel + 1 mean_e + 1 dE + 1 flux 
 _SIL_SET = frozenset({"sil", "pau", "sp", "br", "cl", "Sil", "R", "-"})
 _STOP_VLESS = frozenset({"p", "t", "k", "ch", "ts", "tr", "py", "ty", "ky", "kw", "q", "ph", "th", "kh", "tsh", "ts\\", "ts\\h", "ts`", "ts`h"})
 _STOP_VOICED = frozenset({"b", "d", "g", "jh", "dr", "dx", "by", "dy", "gy", "gw", "dz", "j"})
-_FRIC_VLESS = frozenset({"s", "sh", "f", "h", "hh", "hy", "x", "s\\", "s`"})
-_FRIC_VOICED = frozenset({"z", "zh", "v", "dh", "vy", "z`"})
-_NASAL = frozenset({"m", "n", "ng", "N", "my", "ny", ":n"})
-_LIQUID_GLIDE = frozenset({"l", "r", "w", "y", "ry", "r\\`", "j"})
+_FRIC_VLESS = frozenset({"s", "sh", "f", "h", "hh", "hy", "x", "s\\", "s`", "C"})
+_FRIC_VOICED = frozenset({"z", "zh", "v", "dh", "vy", "z`", "B", "D"})
+_NASAL = frozenset({"m", "n", "ng", "N", "my", "ny", ":n", "J"})
+_LIQUID_GLIDE = frozenset({"l", "r", "rr", "ll", "w", "y", "ry", "r\\`", "j", "I", "U"})
 
 
 def phone_to_universal_class(ph: str) -> int:

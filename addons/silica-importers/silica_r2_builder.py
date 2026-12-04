@@ -63,7 +63,7 @@ F_NYQ = float(SAMPLE_RATE) * 0.5  # 22050.0 Hz
 # Default Japanese romaji voiced/unvoiced categories when no phone_table is supplied
 _DEFAULT_UNVOICED_PHONES = frozenset({
     "sil", "pau", "br", "cl", "sp", "p", "t", "k", "s", "sh", "h", "f",
-    "ts", "ch", "py", "ty", "ky", "hy", "kw",
+    "ts", "ch", "py", "ty", "ky", "hy", "kw", "C", "x",
 })
 _DEFAULT_SILENCE_PHONES = frozenset({"sil", "pau", "sp"})
 _VOICED_OBSTRUENTS = frozenset({"b", "d", "g", "z", "j", "v", "by", "dy", "gy", "gw", "dz"})
@@ -81,6 +81,11 @@ _ZH_XSAMPA_VOWELS = (
 _ZH_XSAMPA_CONSONANTS = (
     "p", "ph", "t", "th", "k", "kh", "ts\\", "ts", "tsh", "ts`", "ts`h",
     "x", "f", "s", "s`", "ts\\h", "s\\", "m", "n", "l", "z`", "w", "j",
+)
+_ES_XSAMPA_VOWELS = ("a", "e", "i", "o", "u")
+_ES_XSAMPA_CONSONANTS = (
+    "I", "U", "y", "ll", "b", "B", "d", "D", "g", "k", "p", "t",
+    "l", "rr", "r", "m", "n", "N", "J", "f", "s", "C", "sh", "ch", "x",
 )
 _DEFAULT_CONSONANTS = (
     "t", "d", "k", "g", "p", "b", "s", "sh", "z", "j",
@@ -1702,8 +1707,8 @@ def build_r2_std_from_project(
             # Collect representative short clips for synthetic cl/br diphone coverage
             for si, ph in enumerate(smp_phs):
                 present_phones.add(ph)
-                _act_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else _DEFAULT_VOWELS)
-                _act_c = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else _DEFAULT_CONSONANTS)
+                _act_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
+                _act_c = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))
                 if ph not in phone_clips and (ph in _act_v or ph in _act_c):
                     f_a = max(0, int(round(smp_bnds[si] / HOP_SIZE)))
                     f_b = min(len(v), int(round(smp_bnds[si + 1] / HOP_SIZE)))
@@ -1730,8 +1735,8 @@ def build_r2_std_from_project(
         med_g_f0 = float(np.median(group_f0_samples)) if group_f0_samples else 261.63
 
         # Add complete synthetic cl/br diphone units if missing from the recordings
-        _act_v_cl = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else _DEFAULT_VOWELS)
-        _act_c_cl = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else _DEFAULT_CONSONANTS)
+        _act_v_cl = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
+        _act_c_cl = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))
         extra_units = [] if language.lower() == "mandarin" else build_complete_cl_br_units(present_phones, phone_clips, med_g_f0, start_unit_idx=len(group_units), store_llsm=store_llsm, vowels=_act_v_cl, consonants=_act_c_cl)
         if extra_units:
             _log(f"[{raw_gname}] Added {len(extra_units)} synthetic cl/br units (full vowel + consonant diphone coverage).")
@@ -1936,7 +1941,7 @@ def build_r2_std_from_project(
                 if 0.01 <= d <= 0.60:
                     ph_durs.setdefault(ph, []).append(d)
 
-    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else _DEFAULT_VOWELS)
+    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
     cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES for d in ds]
     # Use responsive 40th-percentile consonant duration (clamped 40-58 ms) so fast 29-59 ms
     # chopped notes (VOCALOID-style SVPs) articulate crisply without over-stretching consonants.
@@ -1973,9 +1978,9 @@ def build_r2_std_from_project(
                     med_d = max(0.046, min(med_d, 0.068))
                 elif pnm in ("ts", "ch", "jh", "tr", "dr"):
                     med_d = max(0.058, min(med_d, 0.084))
-                elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh"):
+                elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh", "C", "x"):
                     med_d = max(0.052, min(med_d, 0.090))
-                elif pnm in ("m", "n", "my", "ny"):
+                elif pnm in ("m", "n", "my", "ny", "J"):
                     med_d = max(0.040, min(med_d, 0.058))
                 delta = max(-0.035, min(0.048, med_d - base_dur))
                 emb32[pi * 32] = delta
@@ -2157,8 +2162,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 import pack_sfpk as _psfpk
                 sfpk_res = _psfpk.pack_sfpk(
                     nofs_path=Path(args.output),
-                    profile_png=Path(args.profile) if args.profile else None,
-                    background_png=Path(args.background) if args.background else None,
+                    profile_path=Path(args.profile) if args.profile else None,
+                    background_path=Path(args.background) if args.background else None,
                     assets_dir=Path(args.assets_dir) if args.assets_dir else Path(args.project),
                 )
                 res["sfpk_path"] = sfpk_res["sfpk_path"]
