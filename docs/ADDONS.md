@@ -78,12 +78,15 @@ Existing v1 manifests remain 100% compatible; all v2 fields (`ui_buttons`, `them
 For `"runner": "exe"`, omit `.exe` in `"entry"` (e.g., `"entry": "silica-cli"`). Silica Creator automatically checks `<addon_dir>/silica-cli.exe` on Windows and falls back to a sibling binary next to `Silica-Creator.exe`.
 
 ## Standard Import Mode Arguments (v1.5.0)
-
-When a user runs an addon mode via the **Addons** modal, Silica Creator passes:
-- `<subcommand> <input_flag> <input_path> --output <output.nofs>`
-- `--name <voice_name>` (when non-empty)
-- `--vendor <vendor>` (when non-empty)
-- `--profile <path/to/profile.png>` (when selected)
-- `--background <path/to/background.png>` (when selected)
-- `--language <language>` (when non-empty)
-- `--export-sfpk` / `--store-llsm` / `--export-project-only` (when checked)
+When Silica Creator launches an importer addon (from the **Addons** modal or `silica-cli addons run` / MCP `run_addon`), it passes:
+- `--input <path>` (or mode-specific `input_flag` such as `--ddi` / `--bank`)
+- `--output <output.nofs>`
+- `--name <voice_name>`
+- `--version <str>` (default `100`, editable in the Addons modal, CLI, and MCP)
+- `--vendor <str>` (default `Silica Creator`)
+- `--profile <path/to/profile.png>` (optional)
+- `--background <path/to/background.png>` (optional)
+- `--language <auto|japanese|english|mandarin|cantonese|spanish|korean>`
+- `--export-sfpk` (optional; wraps `.nofs` + `profile.png` + `background.png` + `config.json` with `version` & `vendor`)
+- `--store-llsm` (optional High-Detail Mode)
+- `--export-project-only` (optional **Create Project**: exports an editable `<VoiceName>.sldb` + `wav/<Pitch>/` project instead of compiling `.nofs`)

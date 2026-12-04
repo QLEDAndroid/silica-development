@@ -1,33 +1,26 @@
 # Silica Creator (v1.5.0)
 
-Native Rust desktop editor, donor-free voicebank compiler, and extensible addon platform for **Synthesizer V Studio R2 Standard (`.nofs` v10 + `.sfpk`)** voicebanks.
-
-> **Repository Note:** This private repository (`silica-development`) hosts both the core desktop application and private companion addons during active development. Public releases will ship strictly the core editor and open addon SDK.
+Native, cross-platform Rust (`eframe 0.29`) desktop voicebank editor, **100% donor-free Synthesizer V Studio R2 Standard (`.nofs` v10 + `.sfpk`)** compiler across 6 languages (`japanese`, `english`, `mandarin`, `cantonese`, `spanish`, `korean`), and **Addon Platform v2** host.
 
 ## Key Features
+- **Native Rust R2 STD Compiler (`src/dsp.rs`, `src/nofs.rs`, `src/sfpk.rs`)**: Compiles `.wav` + `.lab`/`.json` (or unlabelled `.wav`-only folders) directly into valid R2 STD `.nofs` v10 + `.sfpk` voicebanks with zero donor files required.
+- **Embedded Pure-Rust v2 1D-CNN Neural Boundary Refiner (`src/boundary_refiner.rs` + `models/boundary_refiner.bin`)**: 154 KB `SBR2` weights (`5.02 ms` val MAE across 11 official R2 STD banks) fused with unlabelled `.wav` auto-drafting and full 6-language phoneme classification (including all 30 Spanish phonemes).
+- **Silica `.sldb` Project Format (`silica-sldb-v1`)**: Clean JSON project manifest (`<VoiceName>.sldb` + `wav/<Pitch>/` + reclist filenames) storing `version`, `vendor`, `profile_png`, `background_png`, `phone_table`, and `sub_libraries` (`pitch`, `is_default`, `is_vocal_mode`), fully backward-compatible with SVDBCreator `.s5db` and legacy `project.json`.
+- **Voicebank Metadata & Artwork Editor**: Edit **Name**, **Version**, **Vendor**, **Profile PNG**, and **Background PNG** across Native mode, Addons modal, CLI, and MCP.
+- **Official 11-Bank R2 STD Calibration & Benchmark CLI (`python/tools/benchmark_r2_std.py`)**: Calibrated against 11 official Dreamtonics R2 STD banks (`BAP5`, interior `spec64` smoothness, 8–22 kHz air, consonant-to-vowel balance, `concat_reg_fade`), with a standalone `.nofs` / `.svpk` / `.sfpk` + `.wav` parity benchmark CLI.
+- **Resizable Right-Side Build Log**: Full-height selectable monospace log (`Ctrl+A` / drag-select / copy) with **Clear Log** and **Hide**.
+- **Addon Platform v2**: Dynamically discovers external plugins from `./addons/<name>/addon.json`.
 
-- **6 Supported Languages:** Japanese (`romaji`, 41/42), English (`arpabet`, 47/48), Mandarin (`xsampa`, 57/59), Cantonese (`xsampa`, 115), Spanish (`xsampa`, 145), and Korean (`xsampa`, 33).
-- **100% Donor-Free Native Rust & Python Compilers:** Multi-threaded (Rayon) acoustic analysis, built-in **SwiftF0 Neural ONNX** pitch estimator (`Harmonic Refined` and `Native YIN` also selectable), automatic leading/trailing silence trimming with label alignment, voice-color prefix isolation (e.g., `SG_C4` stays separate from `C4`), nearest-neighbor diphone backfill, and **official Dreamtonics R2 STD headroom calibration** (`-22.0 dBFS` default, `+10..+12 dB` Loudness & `+1.0` Tension safe without clipping).
-- **Vendor & Voicebank Artwork Editor (All Modes):** Edit `.vendor` metadata and bundle `profile.png` (avatar) and `background.png` (standing artwork) into `.sfpk` installers directly from Native Voicebank Settings, the Addons modal, and `silica-cli` / MCP.
-- **Annotation Editor & Right-Side Selectable Build Log:** Split waveform/spectrogram timeline, F0 pitch curve overlay, CJK system font fallback, Undo/Redo, coverage checker, batch filename label drafting, native `.nofs` (compressed & uncompressed) and `.s5l` importers, and a resizable right-side **Build Log** with full manual text selection, `Ctrl+A` Select All, and **Clear Log**.
-- **Addon Platform v2 (`addons/*/addon.json`):** Isolated subprocess addons can natively inject toolbar/menu/File-Import/Startup-Wizard buttons, runtime UI themes (**Settings -> Theme**), and lifecycle hooks (`on_build_complete`) while keeping core Silica Creator safe.
-
-## Companion Addons (Private Dev)
-
-| Addon | Folder | Highlights |
-|---|---|---|
-| **Voicebank Importers (v1.5.0)** | `addons/silica-importers/` | Direct VOCALOID V2/V3/V4/V5 (`.ddi`/`.ddb`) & UTAU (`oto.ini`) import across all 6 languages, exact V2 `4+n+4` `t3` boundary decoding, JP `i`-row palatal mapping, pure-NumPy **v2 1D-CNN Neural Boundary Refiner** (`5.02 ms` MAE), and editable project export (`Create Project`). |
-| **Headless CLI & MCP** | `addons/silica-cli-mcp/` | Standalone `silica-cli` console binary + 15-tool JSON-RPC 2.0 `stdio` MCP server for AI agents (Codex CLI, Claude Desktop, Cursor, Gemini CLI) with `--vendor`, `--profile`, and `--background` support. |
-| **Silica Studio (`.SVP` Preview)** | `addons/silica-preview/` | Native Rust SynthV-style `.svp` piano-roll workspace tab with diphone coarticulation + exact `libllsm2` minimum-phase `.nofs` vocoder + audio QA metrics. |
+## Companion Addons (External — Not Built Into Core)
+1. **`addons/silica-importers/` (v1.5.0)**: External VOCALOID V2–V5 (`.ddi`/`.ddb`, including Japanese, English, Mandarin, and Spanish) and UTAU (`oto.ini`) direct importer addon with musical pitch grouping (`G3`, `D4`, `G4`, `B4`), `±2.5 st` pitch-coherent VCV chaining, reclist filenames, and `.sldb` project export.
+2. **`addons/silica-preview/`**: Native Rust SynthV-style `.svp` piano-roll workspace tab (`Silica Studio`).
+3. **`addons/silica-cli-mcp/` (`src/bin/silica-cli.rs`)**: Standalone headless CLI (`silica-cli`) and 15-tool JSON-RPC 2.0 `stdio` MCP server.
 
 ## Building from Source
-
 ```bash
 # Build Desktop GUI
-cargo build --release --bin silica-creator
+cargo build --release --bin silica-studio
 
 # Build Headless CLI & MCP Server
 cargo build --release --bin silica-cli
 ```
-
-See `docs/ARCHITECTURE.md`, `docs/DSP_AND_TUNING.md`, `docs/ADDONS.md`, and `AGENTS.md` for full technical documentation.

@@ -560,18 +560,39 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
     std::fs::create_dir_all(dir.join(&default_group))
         .map_err(|e| format!("Failed to create default pitch group folder: {e}"))?;
 
+    let _ = fs::create_dir_all(dir.join("wav").join(&default_group));
+    let safe_stem: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let sldb_name = if safe_stem.trim_matches('_').is_empty() {
+        "project.sldb".to_string()
+    } else {
+        format!("{}.sldb", safe_stem.trim_matches('_'))
+    };
     let meta = serde_json::json!({
+        "format": "silica-sldb-v1",
         "name": name,
         "version": "100",
+        "vendor": "Silica Creator",
         "language": language,
         "phoneset": phoneset,
-        "default_group": default_group,
+        "profile_png": "",
+        "background_png": "",
+        "sub_libraries": [
+            {
+                "name": default_group,
+                "pitch": default_group,
+                "is_default": true,
+                "is_vocal_mode": false
+            }
+        ]
     });
     std::fs::write(
-        dir.join("project.json"),
+        dir.join(&sldb_name),
         serde_json::to_string_pretty(&meta).unwrap_or_default(),
     )
-    .map_err(|e| format!("Failed to write project.json: {e}"))?;
+    .map_err(|e| format!("Failed to write {sldb_name}: {e}"))?;
 
     let mut samples_by_group = BTreeMap::new();
     samples_by_group.insert(default_group.clone(), Vec::new());

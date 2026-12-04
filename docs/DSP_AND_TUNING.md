@@ -1,40 +1,27 @@
 # Calibrated DSP, Alignment & Anti-Artifact Constants (v1.5.0)
 
-Every constant below was empirically tuned and verified against live **Synthesizer V Studio** and **RynthV** renders across Japanese, English, and Mandarin voicebanks (UTAU, VOCALOID V2/V3/V4/V5, and Native projects). Do not alter these without A/B waveform + spectrogram listening tests.
+## 1. Official 11-Bank R2 STD Calibration (`silica_r2_builder.py` / `src/dsp.rs` / `src/nofs.rs`)
+Calibrated directly against 11 official Dreamtonics R2 STD voicebanks (`AIKO`, `CANGQIONG`, `CHIYU`, `ELEANOR FORTE`, `GENBU`, `HAIYI`, `KOHARU RIKKA`, `KOTONOHA`, `KYOMACHI SEIKA`, `TSURUMAKI MAKI ENG`, `YAMINE RENRI`) via `python/tools/benchmark_r2_std.py`:
+- **True `libllsm2` Channel-Aligned 5-Band Aperiodicity (`bap5`)**: Computed over exact `voc_chanfreq` edges `[0–3, 3–6, 6–10, 10–16, 16–22 kHz]` (FFT bins `[1..140, 140..279, 279..465, 465..743, 743..1024]`), with voiced floor `[0.05, 0.38, 0.68, 0.84, 0.93]` and ceiling `[0.18, 0.65, 0.86, 0.93, 0.98]` matching the 11-bank official medians (`[0.10, 0.53, 0.78, 0.88]`).
+- **Interior-Only Phoneme-Preserving Smoothing**: 3-frame `[0.25, 0.50, 0.25]` + 7-frame Gaussian `[0.06, 0.11, 0.18, 0.30, 0.18, 0.11, 0.06]` applied strictly inside same-phoneme voiced interiors (zero blur across phoneme boundaries), reducing interior `spec64` L2 flux from `~2.9` toward official `0.77 ± 0.17`.
+- **Adaptive 8–22 kHz Studio Air Restoration**: Gently lifts dark high-frequency rolloff in Mel bins `42..63` toward the official `-49.4 ± 4.4 dB` air floor relative to 0–1 kHz without over-brightening modern studio mics.
+- **Parameter Headroom & Consonant-to-Vowel Balance**: `target_hrms_db = -16.4` (adaptive bank pitch center `ref_f0_hz`), `_bin_knee = -0.30`, unvoiced ceilings `_p_lift = -6.40`, `_f_cut = -6.80`, `_s_cut = -6.20`, `_u_knee = -5.90`, `concat_reg_fade = 0.30`, open `pf_eq_voiced = [0, 0, 8000, 0, 12000, -1.5, 24000, -1.5]`.
+- **Anti-Click Release Taper**: Vowel-only `15 ms / -6.0 dB` (`-0.70 Np`) into trailing silence (never applied to voiced consonants or Spanish spirants `B`/`D`).
+- **Spanish R2 STD Inventory (`r1_to_r2_std_converter.py` / `src/project.rs`)**: Full 145-symbol `("spanish", "xsampa")` engine table (`144` UDE phones), with `B`/`D` kept smoothly voiced (not stop-gated) and `C`/`x` unvoiced.
 
-## 1. Acoustic Envelope, Headroom & Glottal Parameters (`silica_r2_builder.py` / `src/dsp.rs`)
-- **Official R2 STD Parameter Headroom (`target_hrms_db`)**:
-  - Unified default `--target-dbfs -22.0` across Native Rust (`target_hdb = -22.5`), Native Python, UTAU, and VOCALOID (`target_hrms_db = -18.9 + _reg_comp_db + (target_rms_dbfs + 16.0)`).
-  - Leaves `+10..+12 dB` clean headroom at `0 dB` Loudness so heavily tuned SVPs (`Loudness = +10 dB`, `Tension = +1.0`, growl pitch bends) never brickwall-clip or spike abnormally.
-- **Bank-Adaptive Pitch-Center Loudness Compensation**:
-  - Pre-probes every pitch layer's median F0 and centers `_reg_comp_db` (`-1.2 dB/oct`, clamped `[-1.5, +1.5] dB`) on the bank's own geometric-mean pitch (`ref_f0_hz`). Guarantees zero net volume drop on any voice range (bass, alto, soprano, 1-pitch or multi-pitch).
-- **Per-Frame CheapTrick Lifter**: Vectorized per-frame `f0[v_idx]` with strict `q * f0 < 0.75` cutoff, eliminating source-pitch harmonic comb leakage on vibrato/glides.
-- **Neutral Pitch-Transform Model (`pt_model`)**: Always emit neutral 0-delta pass-through (`native_f0_hz=None`) to prevent mid-note timbre warping.
-- **5-Band Aperiodicity (`bap5`)**: Clean 2048-pt Hann Spectral Flatness clamped to floor `[0.015, 0.16, 0.52, 0.80, 0.95]` and ceiling `[0.10, 0.40, 0.82, 0.94, 0.99]`.
-- **Temporal Smoothing**: 5-frame (`25 ms`) `[0.10, 0.20, 0.40, 0.20, 0.10]` smoothing across contiguous voiced `spec64`, `bap5`, and `rd` frames.
-- **Glottal Tension (`rd`)**: Clamped to `[0.85, 1.15]` with gentle low-F0 warmth bias.
-- **Vowel-Only Trailing Anti-Click Taper (`release_taper`)**: `15 ms` (`3` frames) x `-0.70 Np` (`-6.0 dB`) applied **only to trailing vowels** before `sil` (never to trailing voiced consonants `r/b/d/g/j/w/y/m/n`, and never `50 ms / -17.4 dB` which caused fake glottal-stop gaps on legato V->V transitions like `"te i"`).
-- **High-Detail LLSM Mode (`--store-llsm` / `use_enc_only = 0`)**: Synchronized `build_llsm_table_from_features()` to `24000.0 Hz` (`voc_fnyq`), uses full 1025-bin CheapTrick `spec_psd_1025`, and sets `noise_dc = [1, 1, 1, 1]` on active frames.
-- **UDE Consonant Duration Clamps**: Stops `46–68 ms`, affricates `58–84 ms`, fricatives `52–90 ms`, nasals (`m/n/my/ny`) `40–58 ms`.
-- **Nearest-Neighbor Cross-Group Diphone Backfill**: Missing diphones borrow strictly from the closest neighboring pitch layer within the same voice-color family.
+## 2. v2 1D-CNN Neural Boundary Refiner (`src/boundary_refiner.rs` + `boundary_refiner.py`)
+- Trained on `473,418` windows across 11 official R2 STD banks (`val_MAE = 5.02 ms`, `87.4% <= 10 ms`, `68.9% <= 5 ms`).
+- Universal 8-class phoneme encoding covers all 6 languages including Spanish (`B`/`D` → voiced fricative, `C` → voiceless fricative, `J` → nasal, `rr`/`ll`/`I`/`U` → liquid/glide).
+- Embedded in Native Rust (`models/boundary_refiner.bin`, `154 KB` `SBR2` float32) and fused with unlabelled `.wav`-only folder auto-drafting (3-pass coarse-to-fine snapping).
 
-## 2. Pure-NumPy v2 1D-CNN Neural Boundary Refiner (`boundary_refiner.py` / `train_boundary_refiner.py`)
-- **Architecture**: 3-layer shift-equivariant 1D-CNN (`Conv1d k=5 -> k=5 -> k=3`) over a 21-frame (`+/-50 ms`) x 21-channel window (`voiced + 16 Mel + mean_e + signed dE + flux + bap_mean`) conditioned on universal 8-class left/right phoneme embeddings, with 2-pass coarse-to-fine snapping (`<1 ms/unit`, pure NumPy).
-- **Trained Weights (`boundary_refiner.npz`, `143.6 KB`)**: Trained on `473,418` windows from 11 official R2 STD banks (`.nofs` + `.svpk` archives directly), cutting raw boundary jitter MAE from `11.90 ms` -> **`5.02 ms`** (`87.4% <= 10 ms`, `68.9% <= 5 ms`).
+## 3. External VOCALOID V2/V3/V4/V5 Addon (`addons/silica-importers/silica_exp_importers.py`)
+- Exact V2 `ARTp` `4 + n + 4` EpR frame decoding (`offset_sec = 23.220 ms`, `t3` at `post[o+30:o+34]`) + V3/V4/V5 `DBSe` support.
+- Full Japanese, English, Mandarin, and **Spanish** (`XSAMPA_TO_R2_ES`, complementary `j/I -> I`, `w/U -> U`, `T -> C`, `tS -> ch`, `S -> sh`, `j\ -> y`, `L -> ll`, `G -> g`) auto-detection and mapping.
+- **Musical Pitch Grouping & `±2.5 st` Pitch-Coherent Chaining**: Clusters map directly to musical note labels (`G3`, `D4`, `G4`, `B4`); `sta_by_vowel` picks only `STAp` takes within `±2.5 st` of the group median F0; VCV chains reject cross-pitch splices (`> 2.5 st`).
+- **Reclist Naming & `.sldb` Export**: Takes are named from their phoneme sequences (e.g., `s_a_B_e_s.wav`); **Create Project** exports `<VoiceName>.sldb` + `wav/<Pitch>/` (`.wav` + `.json` + `.lab`).
 
-## 3. VOCALOID V2/V3/V4/V5 Native `.ddi` + `.ddb` Importer (`silica_exp_importers.py`)
-- **VOCALOID2 (`format_ver=2`) Exact Binary Layout**:
-  - Reverse-searches `SND ` headers up to `32 KB` (`0x8000`) for `ARTp` / `STAp`.
-  - Every V2 `ARTp` unit has private `4 + n + 4` EpR frame geometry (`offset_sec = 23.220 ms` = 4-frame head pad; `active_end = offset_sec + n * 256 / sr`).
-  - Extracts exact phone-1/phone-2 split frame `t3` (at `post[o+30:o+34]`, matching `hdr0` on `99.5–100%` of units) with `pad_fr = 0` (no double-counting `offset_sec`), plus `_henkan_find_boundary` refinement on V->C and V->V transitions.
-- **Japanese Palatalized `i`-Row Restoration (V2–V5)**: Maps VOCALOID `[ky/my/ny/ry/hy/by/py/gy/dy/ty/fy, i]` -> plain SynthV `[k/m/n/r/h/b/p/g/d/t/f, i]` (restoring all 11 `i`-row CV diphones while preserving all 32 `Cya/Cyu/Cyo` diphones).
-- **VCV Chaining & Anti-Doubling**:
-  - `_no_splice_stops` blocks splicing across stops, taps, and affricates (`p, t, k, b, d, g, ch, j, jh, ts, dz, r, ry, dx, tr, dr, ...`) while allowing smooth vowel (`45 ms` Hann) and glide (`w, y`) / continuant (`22–28 ms` tail) chaining.
-  - Restricts `STA` vowel cushions to tiny vowels (`< 110 ms` interior, `< 120–130 ms` edge) and skips `STA` cushions on English diphthongs (`ay/ey/oy/aw/ow`) to prevent mid-vowel `ART->STA->ART` timbre shifts.
-- **English Phoneme Rules**:
-  - Skips dark-L (`l0`/`5`) onset overwrites, skips British palatalized bare `t->j`/`d->j` (keeping clean `th->j`/`dh->j`), maps non-rhotic centering diphthongs (`I@/e@/U@/O@/Q@/a@`) to `[V, ax]` so real `@r -> er` stays pure, and synthesizes `dx/tr/dr` aliases.
+## 4. External UTAU Addon (`addons/silica-importers/silica_exp_importers.py`)
+- Supports `oto.ini` + `prefix.map` multi-pitch and voice-color folder detection (`is_vocal_mode` in `.sldb` export) with Henkan acoustic + v2 1D-CNN boundary snapping.
 
-## 4. UTAU Importer (`silica_exp_importers.py`)
-- **Aligner Modes**: `--aligner hybrid | henkan | utar1`.
-- **Clean Vowel Releases**: Skips standalone UTAU vowel-release/breath aliases (`a R`, `o R`, `o -`) in Path B and trims decayed trailing silence on vowel slices.
-- **Sustained `n -> N` Guard**: Only converts lowercase `n -> N` when sustained (`>= 90 ms`), preserving short `25–75 ms` `V -> n` transitions.
+## 5. Official R2 STD Parity Benchmark (`python/tools/benchmark_r2_std.py`)
+- Compares any target `.nofs`/`.svpk`/`.sfpk` against official R2 STD reference banks (`0–100` Parity Score) plus optional `.wav` render QA (peak, clipping, active RMS, 5-band tilt, mid-phrase sharp dips).

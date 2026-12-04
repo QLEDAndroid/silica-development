@@ -4781,9 +4781,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if getattr(args, "export_project_only", False):
                 out_p = Path(args.output)
                 base_p = out_p.with_suffix("") if out_p.suffix.lower() == ".nofs" else out_p
-                proj_export_dir = base_p.parent / f"{base_p.name}_Project"
-                proj_export_dir.mkdir(parents=True, exist_ok=True)
-            eff_export_lab = proj_export_dir if proj_export_dir is not None else (Path(args.export_lab) if args.export_lab else None)
+                utau_title = (args.name or base_p.name).strip()
+                safe_utau = re.sub(r"[^A-Za-z0-9_\-]+", "_", utau_title).strip("_") or "SilicaVoice"
+                proj_export_dir = base_p.parent / f"{safe_utau}_Project"
+                (proj_export_dir / "wav").mkdir(parents=True, exist_ok=True)
+            eff_export_lab = (proj_export_dir / "wav") if proj_export_dir is not None else (Path(args.export_lab) if args.export_lab else None)
             proj, detected_vcolors = load_utau_bank_project(
                 bank_root=Path(args.bank),
                 stage_dir=stage_dir,
@@ -4796,17 +4798,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 aligner=args.aligner,
             )
             if proj_export_dir is not None:
-                meta = {
-                    "name": args.name or proj.name,
-                    "version": args.version,
+                voice_title = (args.name or proj.name or "SilicaVoice").strip()
+                safe_title = re.sub(r"[^A-Za-z0-9_\-]+", "_", voice_title).strip("_") or "SilicaVoice"
+                vc_set = {str(v).strip().upper() for v in (detected_vcolors or []) if str(v).strip()}
+                phones_json = []
+                for pnm, is_v in sorted(proj.voiced_map.items()):
+                    cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in ("a","e","i","o","u","N") else "consonant")
+                    phones_json.append({"name": pnm, "category": cat, "voiced": bool(is_v)})
+                def_idx = len(proj.groups_order) // 2 if proj.groups_order else 0
+                sldb_manifest = {
+                    "format": "silica-sldb-v1",
+                    "name": voice_title,
+                    "version": str(args.version or "100"),
+                    "vendor": str(args.vendor or "Silica Creator"),
                     "language": proj.language,
                     "phoneset": proj.phoneset,
-                    "default_group": proj.groups_order[0] if proj.groups_order else "C4",
+                    "profile_png": str(args.profile or ""),
+                    "background_png": str(args.background or ""),
+                    "phone_table": {
+                        "language": proj.language,
+                        "phoneset": proj.phoneset,
+                        "phones": phones_json,
+                    },
+                    "sub_libraries": [
+                        {
+                            "name": g,
+                            "pitch": g,
+                            "is_default": (gi == def_idx),
+                            "is_vocal_mode": (g.strip().upper() in vc_set),
+                        }
+                        for gi, g in enumerate(proj.groups_order)
+                    ],
                 }
-                (proj_export_dir / "project.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                (proj_export_dir / f"{safe_title}.sldb").write_text(json.dumps(sldb_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
                 total_smps = sum(len(v) for v in proj.samples_by_group.values())
-                print(f"[UTAU] Exported editable Silica Creator project ({len(proj.groups_order)} groups, {total_smps} takes) -> {proj_export_dir}")
-                print("[UTAU] Open this folder via File -> Open Project... in Silica Creator to adjust boundaries manually!")
+                print(f"[UTAU] Exported Silica .sldb project ({len(proj.groups_order)} groups, {total_smps} takes) -> {proj_export_dir}")
                 return 0
 
         res = srb.build_r2_std_from_project(
