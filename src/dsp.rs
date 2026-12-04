@@ -655,8 +655,8 @@ fn analyze_and_pack_unit(
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![1.12f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.015f32, 0.22, 0.58, 0.82, 0.95];
-    let bap_ceil = [0.12f32, 0.55, 0.86, 0.95, 0.99];
+    let bap_floor = [0.050f32, 0.38, 0.68, 0.84, 0.93];
+    let bap_ceil = [0.18f32, 0.65, 0.86, 0.93, 0.98];
 
     let mut hrms_dbs = Vec::new();
     let df = SAMPLE_RATE as f64 / N_FFT as f64;
@@ -839,6 +839,48 @@ fn analyze_and_pack_unit(
                     if h_mask[fi] {
                         let tilt = -1.10 * (k as f32 / 63.0);
                         *v += -0.95 + tilt;
+                    }
+                }
+            }
+        }
+    }
+
+    // Smooth per-bin soft ceiling (-0.30 Np knee / 0.35 Np head) for heavy-parameter R2 headroom
+    let bin_knee = -0.30f32;
+    let bin_head = 0.35f32;
+    for fi in 0..n_frames {
+        if sil_mask[fi] {
+            continue;
+        }
+        for v in &mut spec64_all[fi] {
+            if *v > bin_knee {
+                *v = bin_knee + bin_head * ((*v - bin_knee) / bin_head).tanh();
+            }
+        }
+    }
+
+    // Vowel-only 15 ms / -6.0 dB (-0.70 Np) anti-click release taper into trailing silence
+    for si in 0..phonemes.len() {
+        let ph = phonemes[si].as_str();
+        let nxt_sil = si + 1 < phonemes.len() && is_silence(&phonemes[si + 1]);
+        if nxt_sil && is_vowel(ph) {
+            let f0_i = ((boundaries[si] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
+            let f1_i = ((boundaries[si + 1] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
+            let taper_n = ((0.015 / HOP_SIZE).round() as usize).max(1).min(f1_i.saturating_sub(f0_i));
+            if taper_n > 0 && f1_i > f0_i {
+                let t_start = f1_i - taper_n;
+                for fi in t_start..f1_i {
+                    let u = (fi - t_start + 1) as f32 / taper_n as f32;
+                    let t_val = 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+                    for v in &mut spec64_all[fi] {
+                        *v = (*v - 0.70 * t_val).max(-12.0);
+                    }
+                    if v_mask[fi] {
+                        for b in 0..5 {
+                            if bap5_all[fi][b] < 0.65 {
+                                bap5_all[fi][b] = (bap5_all[fi][b] + (0.65 - bap5_all[fi][b]) * 0.5 * t_val).min(1.0);
+                            }
+                        }
                     }
                 }
             }

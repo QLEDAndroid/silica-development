@@ -197,8 +197,17 @@ impl SilicaStudioApp {
         match load_project(&dir) {
             Ok(proj) => {
                 let first_g = proj.groups_order.first().cloned().unwrap_or_default();
-                self.voice_name = format!("{} STD", proj.name);
+                self.voice_name = if proj.name.ends_with("STD") { proj.name.clone() } else { format!("{} STD", proj.name) };
                 self.voice_version = proj.version.clone();
+                if !proj.vendor.trim().is_empty() {
+                    self.voice_vendor = proj.vendor.clone();
+                }
+                if !proj.profile_png.trim().is_empty() {
+                    self.profile_png_path = proj.profile_png.clone();
+                }
+                if !proj.background_png.trim().is_empty() {
+                    self.background_png_path = proj.background_png.clone();
+                }
                 let total: usize = proj.samples_by_group.values().map(|v| v.len()).sum();
                 let warns: usize = proj
                     .samples_by_group

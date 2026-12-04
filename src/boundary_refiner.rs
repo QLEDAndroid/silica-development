@@ -103,7 +103,7 @@ pub fn phone_to_universal_class(ph: &str) -> usize {
         "s" | "sh" | "f" | "h" | "hh" | "hy" | "x" | "s\\" | "s`" | "C" => 4,
         "z" | "zh" | "v" | "dh" | "vy" | "z`" | "B" | "D" => 5,
         "m" | "n" | "ng" | "N" | "my" | "ny" | ":n" | "J" => 6,
-        "l" | "r" | "w" | "y" | "ry" | "r\\`" => 7,
+        "l" | "r" | "rr" | "ll" | "w" | "y" | "ry" | "r\\`" | "I" | "U" => 7,
         _ => 1,
     }
 }

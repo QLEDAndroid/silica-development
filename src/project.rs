@@ -78,6 +78,9 @@ pub struct VoiceProject {
     pub root_dir: PathBuf,
     pub name: String,
     pub version: String,
+    pub vendor: String,
+    pub profile_png: String,
+    pub background_png: String,
     pub language: String,
     pub phoneset: String,
     pub voiced_map: HashMap<String, bool>,
@@ -273,6 +276,9 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     }
 
     let mut manifest_version: Option<String> = None;
+    let mut manifest_vendor: Option<String> = None;
+    let mut manifest_profile: Option<String> = None;
+    let mut manifest_bg: Option<String> = None;
     if let Some(mp) = s5db_path {
         let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read project manifest: {e}"))?;
         if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
@@ -282,6 +288,21 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
             if let Some(v) = man.version {
                 if !v.trim().is_empty() {
                     manifest_version = Some(v);
+                }
+            }
+            if let Some(v) = man.vendor {
+                if !v.trim().is_empty() {
+                    manifest_vendor = Some(v);
+                }
+            }
+            if let Some(v) = man.profile_png {
+                if !v.trim().is_empty() {
+                    manifest_profile = Some(v);
+                }
+            }
+            if let Some(v) = man.background_png {
+                if !v.trim().is_empty() {
+                    manifest_bg = Some(v);
                 }
             }
             if let Some(pt) = man.phone_table {
@@ -385,6 +406,9 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
         root_dir: dir.to_path_buf(),
         name,
         version: manifest_version.unwrap_or_else(|| "100".to_string()),
+        vendor: manifest_vendor.unwrap_or_else(|| "Silica Creator".to_string()),
+        profile_png: manifest_profile.unwrap_or_default(),
+        background_png: manifest_bg.unwrap_or_default(),
         language,
         phoneset,
         voiced_map,
@@ -602,6 +626,9 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         root_dir: dir.to_path_buf(),
         name: name.to_string(),
         version: "100".to_string(),
+        vendor: "Silica Creator".to_string(),
+        profile_png: String::new(),
+        background_png: String::new(),
         language,
         phoneset,
         voiced_map: default_jp_voiced_map(),
