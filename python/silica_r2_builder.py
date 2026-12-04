@@ -726,7 +726,7 @@ def analyze_wav_to_features(
     _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
     # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
-    target_hrms_db = -20.0 + _reg_comp_db + (float(target_rms_dbfs) - (-22.0))
+    target_hrms_db = -18.9 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -813,7 +813,7 @@ def analyze_wav_to_features(
             # Only lift muffled/soft plosives up toward -4.80 Np floor (never over-boosts already-crisp banks!)
             _p_idx = np.flatnonzero(_p_unv)
             _p_mean = np.mean(spec64[_p_idx], axis=1)
-            _p_lift = np.clip(np.float32(-6.40) - _p_mean, np.float32(0.0), np.float32(0.50))
+            _p_lift = np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.50))
             spec64[_p_idx] += _p_lift[:, None]
             frame_gain_np[_p_idx] += _p_lift
 
@@ -822,7 +822,7 @@ def analyze_wav_to_features(
             # Gently cap harsh f/th bursts above -5.30 Np + soft HF de-ess
             _f_idx = np.flatnonzero(_f_unv)
             _f_mean = np.mean(spec64[_f_idx], axis=1)
-            _f_cut = np.clip(np.float32(-6.80) - _f_mean, np.float32(-1.40), np.float32(0.0))
+            _f_cut = np.clip(np.float32(-5.30) - _f_mean, np.float32(-1.40), np.float32(0.0))
             _f_deess = np.linspace(0.0, -0.60, 64, dtype=np.float32)
             spec64[_f_idx] += _f_cut[:, None] + _f_deess[None, :]
             frame_gain_np[_f_idx] += _f_cut
@@ -832,13 +832,13 @@ def analyze_wav_to_features(
             # Gently cap sibilant s/sh blasts above -4.60 Np + mild HF de-ess
             _s_idx = np.flatnonzero(_s_unv)
             _s_mean = np.mean(spec64[_s_idx], axis=1)
-            _s_cut = np.clip(np.float32(-6.20) - _s_mean, np.float32(-1.20), np.float32(0.0))
+            _s_cut = np.clip(np.float32(-4.60) - _s_mean, np.float32(-1.20), np.float32(0.0))
             _s_deess = np.linspace(0.0, -0.40, 64, dtype=np.float32)
             spec64[_s_idx] += _s_cut[:, None] + _s_deess[None, :]
             frame_gain_np[_s_idx] += _s_cut
 
         _u_mean = np.mean(spec64[_unv_all], axis=1)
-        _u_knee = np.float32(-5.90)
+        _u_knee = np.float32(-4.50)
         _u_head = np.float32(0.40)
         _u_over = _u_mean > _u_knee
         if np.any(_u_over):
@@ -896,7 +896,7 @@ def analyze_wav_to_features(
     if np.any(v_mask):
         _v_low = np.mean(spec64[v_mask, 0:16], axis=1)
         _v_air = np.mean(spec64[v_mask, 48:64], axis=1)
-        _air_need = np.clip((_v_low - np.float32(5.75)) - _v_air, np.float32(0.0), np.float32(1.85))
+        _air_need = np.clip((_v_low - np.float32(6.35)) - _v_air, np.float32(0.0), np.float32(0.70))
         _air_ramp = np.zeros(64, dtype=np.float32)
         _air_ramp[42:52] = np.linspace(0.0, 1.0, 10, dtype=np.float32)
         _air_ramp[52:] = np.float32(1.0)

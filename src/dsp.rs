@@ -824,6 +824,17 @@ fn analyze_and_pack_unit(
         }
     }
     let df = SAMPLE_RATE as f64 / N_FFT as f64;
+    // Pitch-adaptive 3.0 * T0 Hann window for voiced spectral envelope (matches Python L575: prevents 3-6 kHz FM smearing)
+    let mut win_len_v = ((3.0 * SAMPLE_RATE as f64 / (med_f0 as f64).max(75.0)).round() as usize).clamp(256, 1536);
+    if win_len_v % 2 != 0 {
+        win_len_v += 1;
+    }
+    let hw_v = win_len_v / 2;
+    let win_v: Vec<f32> = (0..win_len_v)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (win_len_v - 1) as f32).cos())
+        .collect();
+    let win_v_e: f32 = win_v.iter().map(|w| w * w).sum::<f32>().max(1e-6);
+    let mut buf_v = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
 
     for fi in 0..n_frames {
         if sil_mask[fi] {
@@ -842,25 +853,39 @@ fn analyze_and_pack_unit(
             pwr[i] = (buf[i].norm_sqr() / win_e).max(1e-12);
         }
 
-        // Smooth PSD by f0 width for voiced frames
+        // Smooth PSD by f0 width for voiced frames using pitch-adaptive 3.0 * T0 window
         let mut sm = pwr.clone();
         if v_mask[fi] {
-            let f = f0[fi].max(med_f0).max(65.0) as f64;
+            for b in &mut buf_v {
+                *b = Complex::new(0.0, 0.0);
+            }
+            for i in 0..win_len_v {
+                let idx = center as isize + i as isize - hw_v as isize;
+                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
+                buf_v[i] = Complex::new(s * win_v[i], 0.0);
+            }
+            fft.process(&mut buf_v);
+            let mut pwr_v = vec![1e-12f32; 1025];
+            for i in 0..1025 {
+                pwr_v[i] = (buf_v[i].norm_sqr() / win_v_e).max(1e-12);
+            }
+            let f = f0[fi].max(65.0) as f64;
             let hw = ((f / df) * 0.5).round().max(1.0) as usize;
             let mut cs = vec![0.0f64; 1026];
             for i in 0..1025 {
-                cs[i + 1] = cs[i] + pwr[i] as f64;
+                cs[i + 1] = cs[i] + pwr_v[i] as f64;
             }
             for i in 0usize..1025 {
                 let a = i.saturating_sub(hw);
                 let b = (i + hw + 1).min(1025);
                 sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;
             }
-            // Fill sub-F0 bins (0..f0) with H1 envelope level so low notes keep full bass warmth
+            // Gently taper sub-F0 bins (0..f0) toward H1 envelope level without booming sub-bass mud
             let f0_b = ((f / df).round() as usize).clamp(1, 1024);
             let h1_lvl = sm[f0_b];
             for i in 0..f0_b {
-                sm[i] = h1_lvl;
+                let frac = i as f32 / f0_b as f32;
+                sm[i] = (h1_lvl * (0.45 + 0.55 * frac)).max(1e-12);
             }
             // Stage 2: Per-frame WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09, q*f0 < 0.75)
             // Removes source-pitch harmonic comb ripples so pitch-shifted notes never sound metallic/buzzy!
@@ -1020,7 +1045,7 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -20.6 + reg_comp_db + (target_dbfs - (-22.0));
+        let target_hdb = -21.9 + reg_comp_db + (target_dbfs - (-22.0));
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.15).clamp(-3.5, 1.5);
@@ -1041,30 +1066,30 @@ fn analyze_and_pack_unit(
                 let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
                 match u_class[fi] {
                     1 => {
-                        // Plosives: gently lift muffled bursts toward -6.40 Np (max +0.50 Np)
-                        let lift = (-6.40 - u_mean).clamp(0.0, 0.50);
+                        // Plosives: gently lift muffled bursts toward -4.80 Np (max +0.50 Np)
+                        let lift = (-4.80 - u_mean).clamp(0.0, 0.50);
                         for v in &mut spec64_all[fi] { *v += lift; }
                     }
                     2 => {
-                        // Soft fricatives (f, th, h, C, x): cap harsh bursts below -6.80 Np + HF de-ess
-                        let cut = (-6.80 - u_mean).clamp(-1.40, 0.0);
+                        // Soft fricatives (f, th, h, C, x): cap harsh bursts below -5.30 Np + HF de-ess
+                        let cut = (-5.30 - u_mean).clamp(-1.40, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
                             *v += cut - 0.60 * (k as f32 / 63.0);
                         }
                     }
                     3 => {
-                        // Sibilants (s, sh): cap blasts below -6.20 Np + mild HF de-ess
-                        let cut = (-6.20 - u_mean).clamp(-1.20, 0.0);
+                        // Sibilants (s, sh): cap blasts below -4.60 Np + mild HF de-ess
+                        let cut = (-4.60 - u_mean).clamp(-1.20, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
                             *v += cut - 0.40 * (k as f32 / 63.0);
                         }
                     }
                     _ => {}
                 }
-                // Soft unvoiced knee (-5.90 Np)
+                // Soft unvoiced knee (-4.50 Np)
                 let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-                if u_mean2 > -5.90 {
-                    let u_lim = -5.90 + 0.40 * ((u_mean2 + 5.90) / 0.40).tanh();
+                if u_mean2 > -4.50 {
+                    let u_lim = -4.50 + 0.40 * ((u_mean2 + 4.50) / 0.40).tanh();
                     let u_att = u_lim - u_mean2;
                     for v in &mut spec64_all[fi] { *v += u_att; }
                 }
@@ -1112,7 +1137,7 @@ fn analyze_and_pack_unit(
                 }
                 let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
                 let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
-                let air_need = ((v_low - 5.75) - v_air).clamp(0.0, 1.85);
+                let air_need = ((v_low - 6.35) - v_air).clamp(0.0, 0.70);
                 if air_need > 0.0 {
                     for k in 42..64 {
                         let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
