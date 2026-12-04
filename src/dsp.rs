@@ -671,9 +671,9 @@ fn analyze_and_pack_unit(
         let p = ph.as_str();
         let uc: u8 = match p {
             "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
-            | "ph" | "th" | "kh" | "tsh" | "ts\" | "ts\h" | "ts`" | "ts`h" => 1,
+            | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts`" | "ts`h" => 1,
             "f" | "fy" | "th" | "h" | "hh" | "hy" | "C" | "x" => 2,
-            "s" | "sh" | "s\" | "s`" => 3,
+            "s" | "sh" | "s\\" | "s`" => 3,
             _ => 0,
         };
         let is_vob = matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz");
@@ -1327,13 +1327,31 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             ));
         }
         if (need_cl || need_br) && cfg.synth_missing_cl_br {
-            let core_vowels: Vec<&str> = match work_proj.language.to_lowercase().as_str() {
-                "english" => vec!["aa", "ae", "ah", "ao", "eh", "ih", "iy", "ow", "uh", "uw"],
-                "mandarin" => vec!["a", "e", "i", "o", "u", "y"],
-                "cantonese" => vec!["a", "6", "E", "i", "O", "u", "y"],
-                "spanish" => vec!["a", "e", "i", "o", "u"],
-                "korean" => vec!["6", "e_o", "i", "o", "u", "M"],
-                _ => vec!["a", "i", "u", "e", "o", "N"],
+            let (core_vowels, core_consonants): (Vec<&str>, Vec<&str>) = match work_proj.language.to_lowercase().as_str() {
+                "english" => (
+                    vec!["aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw"],
+                    vec!["b", "ch", "d", "dx", "dr", "dh", "f", "g", "hh", "jh", "k", "l", "m", "n", "ng", "p", "r", "s", "sh", "t", "tr", "th", "v", "w", "y", "z", "zh"],
+                ),
+                "mandarin" => (
+                    vec!["a", "e", "i", "o", "u", "y"],
+                    vec!["p", "ph", "t", "th", "k", "kh", "ts", "tsh", "x", "f", "s", "m", "n", "l", "w", "j"],
+                ),
+                "cantonese" => (
+                    vec!["a", "6", "E", "i", "O", "u", "y"],
+                    vec!["p", "ph", "b", "t", "th", "d", "k", "kh", "g", "f", "s", "h", "m", "n", "N", "l", "w", "j"],
+                ),
+                "spanish" => (
+                    vec!["a", "e", "i", "o", "u"],
+                    vec!["I", "U", "y", "ll", "b", "B", "d", "D", "g", "k", "p", "t", "l", "rr", "r", "m", "n", "N", "J", "f", "s", "C", "sh", "ch", "x"],
+                ),
+                "korean" => (
+                    vec!["6", "e_o", "i", "o", "u", "M"],
+                    vec!["b", "d", "g", "h", "j", "k", "l", "m", "n", "N", "p", "s", "t", "w"],
+                ),
+                _ => (
+                    vec!["a", "i", "u", "e", "o", "N"],
+                    vec!["t", "d", "k", "g", "p", "b", "s", "sh", "z", "j", "ts", "ch", "h", "f", "m", "n", "r", "w", "y"],
+                ),
             };
             let mut added_syn = 0usize;
             if need_cl {
@@ -1347,6 +1365,12 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, false));
                     added_syn += 1;
                 }
+                for &c in &core_consonants {
+                    let phs_c = vec!["sil".into(), "cl".into(), c.into(), "sil".into()];
+                    let bnds_c = vec![0.0, 0.05, 0.11, 0.19, 0.25];
+                    units.push(make_synthetic_cl_br_unit(&phs_c, &bnds_c, &tables, g_med, false));
+                    added_syn += 1;
+                }
             }
             if need_br {
                 let phs = vec!["sil".into(), "br".into(), "sil".into()];
@@ -1357,6 +1381,12 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     let phs_v = vec!["sil".into(), "br".into(), v.into(), "br".into(), "sil".into()];
                     let bnds_v = vec![0.0, 0.05, 0.20, 0.30, 0.45, 0.52];
                     units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, true));
+                    added_syn += 1;
+                }
+                for &c in &core_consonants {
+                    let phs_c = vec!["sil".into(), "br".into(), c.into(), "sil".into()];
+                    let bnds_c = vec![0.0, 0.05, 0.20, 0.28, 0.34];
+                    units.push(make_synthetic_cl_br_unit(&phs_c, &bnds_c, &tables, g_med, true));
                     added_syn += 1;
                 }
             }
