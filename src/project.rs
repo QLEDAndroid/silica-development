@@ -806,7 +806,7 @@ pub fn rename_project_group(
     }
     if let Some(mut smps) = project.samples_by_group.remove(old_t) {
         for s in &mut smps {
-            s.group_name = new_t.to_string();
+            s.group = new_t.to_string();
             if let Some(fnm) = s.wav_path.file_name() {
                 s.wav_path = new_dir.join(fnm);
             }

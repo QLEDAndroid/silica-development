@@ -3645,9 +3645,79 @@ def _henkan_split_label(label: str) -> Tuple[str, str]:
     return pitch, color
 
 
+_JP_UTAU_COLOR_MAP: Tuple[Tuple[str, str], ...] = (
+    # Multi-char terms first so longer matches win over single kanji
+    ("ささやき", "Whisper"), ("ウィスパー", "Whisper"), ("囁き", "Whisper"), ("囁", "Whisper"),
+    ("ファルセット", "Falsetto"), ("裏声", "Falsetto"), ("うらごえ", "Falsetto"),
+    ("シャウト", "Shout"), ("叫び", "Shout"), ("叫", "Shout"),
+    ("グロウル", "Growl"), ("デスボ", "Growl"), ("がなり", "Growl"), ("怒鳴り", "Growl"),
+    ("エッジ", "Edge"), ("力み", "Edge"), ("りきみ", "Edge"), ("キレ", "Kire"), ("切れ", "Kire"),
+    ("パワー", "Power"), ("強音源", "Power"), ("強", "Strong"), ("つよ", "Strong"),
+    ("ソフト", "Soft"), ("弱音源", "Soft"), ("弱", "Soft"), ("よわ", "Soft"), ("優", "Soft"),
+    ("スイート", "Sweet"), ("甘", "Sweet"), ("あま", "Sweet"), ("可愛", "Cute"), ("幼", "Cute"),
+    ("ダーク", "Dark"), ("暗", "Dark"), ("病", "Dark"), ("低音", "Dark"),
+    ("ブライト", "Bright"), ("クリア", "Clear"), ("明", "Clear"), ("爽", "Clear"),
+    ("ノーマル", "Main"), ("通常", "Main"), ("普通", "Main"), ("基本", "Main"),
+    ("大人", "Adult"), ("艶", "Tsuya"), ("元気", "Genki"), ("泣き", "Cry"), ("泣", "Cry"),
+    ("笑い", "Smile"), ("笑", "Smile"), ("硬", "Hard"), ("柔", "Gentle"), ("濃", "Deep"), ("淡", "Light"),
+    ("男", "Male"), ("女", "Female"), ("中性", "Neutral"), ("少年", "Boy"), ("少女", "Girl"),
+)
+
+_KANA_SIMPLE_MAP = {
+    "あ":"a","い":"i","う":"u","え":"e","お":"o",
+    "か":"ka","き":"ki","く":"ku","け":"ke","こ":"ko",
+    "さ":"sa","し":"shi","す":"su","せ":"se","そ":"so",
+    "た":"ta","ち":"chi","つ":"tsu","て":"te","と":"to",
+    "な":"na","に":"ni","ぬ":"nu","ね":"ne","の":"no",
+    "は":"ha","ひ":"hi","ふ":"fu","へ":"he","ほ":"ho",
+    "ま":"ma","み":"mi","む":"mu","め":"me","も":"mo",
+    "や":"ya","ゆ":"yu","よ":"yo",
+    "ら":"ra","り":"ri","る":"ru","れ":"re","ろ":"ro",
+    "わ":"wa","を":"wo","ん":"n",
+    "が":"ga","ぎ":"gi","ぐ":"gu","げ":"ge","ご":"go",
+    "ざ":"za","じ":"ji","ず":"zu","ぜ":"ze","ぞ":"zo",
+    "だ":"da","ぢ":"ji","づ":"zu","で":"de","ど":"do",
+    "ば":"ba","び":"bi","ぶ":"bu","べ":"be","ぼ":"bo",
+    "ぱ":"pa","ぴ":"pi","ぷ":"pu","ぺ":"pe","ぽ":"po",
+    "ゃ":"ya","ゅ":"yu","ょ":"yo","っ":"t","ー":"",
+}
+
+
+def _romanize_non_ascii_label(raw: str) -> str:
+    """Converts Japanese kanji/kana or arbitrary Unicode UTAU color names into clean ASCII labels."""
+    s = raw.strip()
+    if not s:
+        return ""
+    # Replace known Japanese UTAU voice-color terms first
+    for jp, en in _JP_UTAU_COLOR_MAP:
+        if jp in s:
+            s = s.replace(jp, f"_{en}_")
+    # Romanize any remaining hiragana/katakana characters
+    hira = katakana_to_hiragana(s)
+    out_chars: List[str] = []
+    has_unmapped_non_ascii = False
+    for ch in hira:
+        if ch.isascii():
+            out_chars.append(ch)
+        elif ch in _KANA_SIMPLE_MAP:
+            out_chars.append(_KANA_SIMPLE_MAP[ch])
+        else:
+            has_unmapped_non_ascii = True
+    res = "".join(out_chars)
+    res = res.replace("#", "s").replace("/", "_").replace(" ", "_")
+    res = re.sub(r"[^A-Za-z0-9_]", "", res)
+    res = re.sub(r"_+", "_", res).strip("_")
+    if res:
+        return res
+    if has_unmapped_non_ascii:
+        import hashlib
+        h4 = hashlib.md5(raw.strip().encode("utf-8")).hexdigest()[:4].upper()
+        return f"Color_{h4}"
+    return ""
+
+
 def _sanitize_group_label(raw_label: str) -> str:
-    clean = raw_label.replace("#", "s").replace("/", "_").replace(" ", "_")
-    clean = re.sub(r"[^A-Za-z0-9_]", "", clean).strip("_")
+    clean = _romanize_non_ascii_label(raw_label)
     return clean or "Main"
 
 
