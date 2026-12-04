@@ -749,9 +749,9 @@ fn analyze_and_pack_unit(
     // Phoneme-boundary-preserving interior temporal smoothing (3-frame + 7-frame Gaussian)
     // matching Python 11-bank official R2 STD calibration (zero blur across phoneme boundaries!)
     let mut seg_id = vec![-1i32; n_frames];
-    for si in 0..phonemes.len() {
-        let fa = ((boundaries[si] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
-        let fb = ((boundaries[si + 1] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
+    for si in 0..smp.phonemes.len() {
+        let fa = ((smp.boundaries[si] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
+        let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
         for fi in fa..fb {
             seg_id[fi] = si as i32;
         }
@@ -860,13 +860,13 @@ fn analyze_and_pack_unit(
     }
 
     // Vowel-only 15 ms / -6.0 dB (-0.70 Np) anti-click release taper into trailing silence
-    for si in 0..phonemes.len() {
-        let ph = phonemes[si].as_str();
-        let nxt_sil = si + 1 < phonemes.len() && is_silence(&phonemes[si + 1]);
+    for si in 0..smp.phonemes.len() {
+        let ph = smp.phonemes[si].as_str();
+        let nxt_sil = si + 1 < smp.phonemes.len() && is_silence(&smp.phonemes[si + 1]);
         if nxt_sil && is_vowel(ph) {
-            let f0_i = ((boundaries[si] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
-            let f1_i = ((boundaries[si + 1] / HOP_SIZE).round() as isize).clamp(0, n_frames as isize) as usize;
-            let taper_n = ((0.015 / HOP_SIZE).round() as usize).max(1).min(f1_i.saturating_sub(f0_i));
+            let f0_i = ((smp.boundaries[si] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
+            let f1_i = ((smp.boundaries[si + 1] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
+            let taper_n = ((0.015f64 / HOP_SEC).round() as usize).max(1).min(f1_i.saturating_sub(f0_i));
             if taper_n > 0 && f1_i > f0_i {
                 let t_start = f1_i - taper_n;
                 for fi in t_start..f1_i {
