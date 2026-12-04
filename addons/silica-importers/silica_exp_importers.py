@@ -2174,25 +2174,57 @@ def _build_exact_vcv_chains_for_group(
       - Shields every interior phoneme from SynthV R2's trailing-silence release taper (-17.4 dB).
       - Pads short interior vowels (< 135 ms) & phrase-edge vowels with pitch-matched STA vowels.
     """
-    sta_by_vowel: Dict[str, _RawDDBClip] = {}
+    sta_cands: Dict[str, List[_RawDDBClip]] = {}
     art_clips: List[_RawDDBClip] = []
     for c in clips:
         if c.kind == "sta" and len(c.phonemes) == 1 and c.phonemes[0] in _vset:
-            v = c.phonemes[0]
-            if v not in sta_by_vowel or len(c.audio) > len(sta_by_vowel[v].audio):
-                sta_by_vowel[v] = c
+            sta_cands.setdefault(c.phonemes[0], []).append(c)
         else:
             art_clips.append(c)
 
+    # Compute true group median acoustic F0 so outlier-pitch STAp / ARTp units (e.g. D3 in a G3 layer)
+    # are NEVER spliced onto a different pitch!
+    _art_f0s = [float(c.f0_hz) for c in art_clips if 65.0 <= float(c.f0_hz) <= 1000.0]
+    group_med_f0 = float(np.median(_art_f0s)) if _art_f0s else 0.0
+
+    def _pitch_diff_st(f1: float, f2: float) -> float:
+        if not (65.0 <= f1 <= 1000.0 and 65.0 <= f2 <= 1000.0):
+            return 0.0
+        return abs(12.0 * math.log2(f1 / f2))
+
+    sta_by_vowel: Dict[str, _RawDDBClip] = {}
+    for v, c_list in sta_cands.items():
+        if group_med_f0 > 0.0:
+            # Pick the STAp closest in pitch to group_med_f0 (strictly within +/-2.5 semitones!)
+            in_range = [c for c in c_list if _pitch_diff_st(float(c.f0_hz), group_med_f0) <= 2.5]
+            if not in_range:
+                continue
+            in_range.sort(key=lambda c: (_pitch_diff_st(float(c.f0_hz), group_med_f0), -len(c.audio)))
+            sta_by_vowel[v] = in_range[0]
+        else:
+            c_list.sort(key=lambda c: -len(c.audio))
+            sta_by_vowel[v] = c_list[0]
+
+    used_stems: Dict[str, int] = {}
+
+    def _reclist_wav_name(phs: Sequence[str], fallback: str) -> str:
+        core = [p for p in phs if p not in ("sil", "pau", "sp")]
+        raw_stem = "_".join(core) if core else fallback
+        # Windows-safe filename sanitization while keeping phoneme identity readable
+        safe = raw_stem.replace("\\", "bs").replace("/", "_").replace(":", "c").replace("*", "x").replace("?", "q").replace('"', "").replace("<", "").replace(">", "").replace("|", "_")
+        safe = re.sub(r"[^A-Za-z0-9_\-`~@']+", "_", safe).strip("_")[:64] or fallback
+        cnt = used_stems.get(safe.lower(), 0) + 1
+        used_stems[safe.lower()] = cnt
+        return f"{safe}.wav" if cnt == 1 else f"{safe}_{cnt}.wav"
+
     out_samples: List[srb.AnnotatedSample] = []
 
-    # 1. Emit 1 clean long STA sustained vowel per vowel in this pitch layer (for held notes!)
+    # 1. Emit 1 clean pitch-matched STA sustained vowel per vowel in this pitch layer (for held notes!)
     for v_ph, sta_c in sorted(sta_by_vowel.items()):
-        # Keep up to 0.45s cleanest core
         sta_long = _slice_sta_core(sta_c, target_sec=min(0.45, len(sta_c.audio) / float(sta_c.sr)))
         smp = _finalize_clip_to_wav(
             sta_long,
-            stage_dir / group_name / f"sta_{v_ph}.wav",
+            stage_dir / group_name / _reclist_wav_name([v_ph], f"sta_{v_ph}"),
             group_name,
             target_dbfs=target_dbfs,
         )
@@ -2248,6 +2280,8 @@ def _build_exact_vcv_chains_for_group(
             for ci in cands:
                 if used[ci]:
                     continue
+                if _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) > 2.5:
+                    continue
                 if prefer_end and art_clips[ci].ends_with_sil:
                     pick_i = ci
                     break
@@ -2288,7 +2322,7 @@ def _build_exact_vcv_chains_for_group(
             last_c = cur.phonemes[-1]
             c_cands = by_first.get(last_c) or []
             for ci in c_cands:
-                if art_clips[ci].phonemes[-1] in _vset and not art_clips[ci].starts_from_sil:
+                if art_clips[ci].phonemes[-1] in _vset and not art_clips[ci].starts_from_sil and _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) <= 2.5:
                     joined_close = _join_two_clips(cur, art_clips[ci])
                     if joined_close is not None:
                         cur = joined_close
@@ -2298,7 +2332,7 @@ def _build_exact_vcv_chains_for_group(
         # and ensure edge vowels have a clean steady STA tail so held notes never stretch the onset transition.
         _en_diph_edge = {"ay", "ey", "oy", "aw", "ow"}
         end_ph = cur.phonemes[-1]
-        if end_ph in _vset and end_ph not in _en_diph_edge and not cur.ends_with_sil and end_ph in sta_by_vowel:
+        if end_ph in _vset and end_ph not in _en_diph_edge and not cur.ends_with_sil and end_ph in sta_by_vowel and _pitch_diff_st(float(cur.f0_hz), float(sta_by_vowel[end_ph].f0_hz)) <= 2.5:
             if (cur.boundaries[-1] - cur.boundaries[-2]) < 0.130:
                 sta_tail = _slice_sta_core(sta_by_vowel[end_ph], target_sec=0.120)
                 padded_end = _join_two_clips(cur, sta_tail)
@@ -2307,14 +2341,14 @@ def _build_exact_vcv_chains_for_group(
 
         # Only pad leading monophthong vowels if genuinely tiny (< 120ms) to avoid STA timbre shifts.
         start_ph = cur.phonemes[0]
-        if start_ph in _vset and start_ph not in _en_diph_edge and not cur.starts_from_sil and start_ph in sta_by_vowel:
+        if start_ph in _vset and start_ph not in _en_diph_edge and not cur.starts_from_sil and start_ph in sta_by_vowel and _pitch_diff_st(float(cur.f0_hz), float(sta_by_vowel[start_ph].f0_hz)) <= 2.5:
             if (cur.boundaries[1] - cur.boundaries[0]) < 0.120:
                 sta_lead = _slice_sta_core(sta_by_vowel[start_ph], target_sec=0.110)
                 padded_start = _join_two_clips(sta_lead, cur)
                 if padded_start is not None:
                     cur = padded_start
 
-        wav_out = stage_dir / group_name / f"vcv_{chain_idx:04d}.wav"
+        wav_out = stage_dir / group_name / _reclist_wav_name(cur.phonemes, f"vcv_{chain_idx:04d}")
         smp = _finalize_clip_to_wav(cur, wav_out, group_name, target_dbfs=target_dbfs)
         if smp is not None:
             out_samples.append(smp)
@@ -2824,14 +2858,29 @@ def load_vocaloid_ddb_project(
         else:
             print(f"[VOCALOID] Single pitch layer (pitch1 span={st_span:.1f} st).")
 
+    _NOTE_NAMES_SAFE = ("C", "Cs", "D", "Ds", "E", "F", "Fs", "G", "Gs", "A", "As", "B")
+
+    def _midi_to_note_label(midi_f: float) -> str:
+        m = int(round(midi_f))
+        return f"{_NOTE_NAMES_SAFE[m % 12]}{(m // 12) - 1}"
+
+    _cluster_labels: List[str] = []
+    if len(cluster_centers) > 1:
+        _seen_lbl: Dict[str, int] = {}
+        for _ci, _mc in enumerate(cluster_centers):
+            base_lbl = _midi_to_note_label(_mc) if (24.0 <= _mc <= 108.0) else f"Pitch{_ci + 1}"
+            _cnt = _seen_lbl.get(base_lbl, 0) + 1
+            _seen_lbl[base_lbl] = _cnt
+            _cluster_labels.append(base_lbl if _cnt == 1 else f"{base_lbl}_{_cnt}")
+
     def _cluster_name(p_val: float) -> str:
         if len(cluster_centers) <= 1:
-            return "Main"
+            return _midi_to_note_label(float(np.median(st_all))) if len(st_all) >= 5 else "C4"
         st = _to_semitones(p_val)
         if not math.isfinite(st):
-            return f"Pitch{len(cluster_centers) // 2 + 1}"
+            return _cluster_labels[len(_cluster_labels) // 2]
         best_i = min(range(len(cluster_centers)), key=lambda ci: abs(st - cluster_centers[ci]))
-        return f"Pitch{best_i + 1}"
+        return _cluster_labels[best_i]
 
     samples_by_group: Dict[str, List[srb.AnnotatedSample]] = {}
     clips_by_group: Dict[str, List[_RawDDBClip]] = {}
@@ -3137,8 +3186,15 @@ def load_vocaloid_ddb_project(
                         break
             if len(ac_centers) > 1:
                 hz_centers = [round(440.0 * (2.0 ** (c / 12.0)), 1) for c in ac_centers]
-                new_by_g: Dict[str, List[_RawDDBClip]] = {f"Pitch{i + 1}": [] for i in range(len(ac_centers))}
-                new_order: List[str] = [f"Pitch{i + 1}" for i in range(len(ac_centers))]
+                ac_labels: List[str] = []
+                _seen_ac: Dict[str, int] = {}
+                for _i, _st_rel in enumerate(ac_centers):
+                    _bl = _midi_to_note_label(69.0 + _st_rel)
+                    _cn = _seen_ac.get(_bl, 0) + 1
+                    _seen_ac[_bl] = _cn
+                    ac_labels.append(_bl if _cn == 1 else f"{_bl}_{_cn}")
+                new_by_g: Dict[str, List[_RawDDBClip]] = {lbl: [] for lbl in ac_labels}
+                new_order: List[str] = list(ac_labels)
                 mid_idx = len(ac_centers) // 2
                 for c in all_c:
                     if 75.0 <= c.f0_hz <= 900.0:
@@ -3146,7 +3202,7 @@ def load_vocaloid_ddb_project(
                         ci = min(range(len(ac_centers)), key=lambda i: abs(st - ac_centers[i]))
                     else:
                         ci = mid_idx
-                    new_by_g[f"Pitch{ci + 1}"].append(c)
+                    new_by_g[ac_labels[ci]].append(c)
                 clips_by_group = {g: lst for g, lst in new_by_g.items() if lst}
                 groups_order = [g for g in new_order if g in clips_by_group]
                 print(f"[VOCALOID] Acoustic F0 auto-detected {len(groups_order)} pitch layer(s) (span={f0_span:.1f} st): centers_Hz={hz_centers} counts={[len(clips_by_group[g]) for g in groups_order]}")
@@ -4666,29 +4722,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if getattr(args, "export_project_only", False):
                 out_p = Path(args.output)
                 base_p = out_p.with_suffix("") if out_p.suffix.lower() == ".nofs" else out_p
-                proj_export_dir = base_p.parent / f"{base_p.name}_Project"
-                proj_export_dir.mkdir(parents=True, exist_ok=True)
+                voice_title = (args.name or proj.name or base_p.name).strip()
+                safe_title = re.sub(r"[^A-Za-z0-9_\-]+", "_", voice_title).strip("_") or "SilicaVoice"
+                proj_export_dir = base_p.parent / f"{safe_title}_Project"
+                wav_root_dir = proj_export_dir / "wav"
+                wav_root_dir.mkdir(parents=True, exist_ok=True)
                 for gname in proj.groups_order:
-                    gdir = proj_export_dir / gname
+                    gdir = wav_root_dir / gname
                     gdir.mkdir(parents=True, exist_ok=True)
                     for smp in proj.samples_by_group.get(gname, []):
-                        shutil.copy2(smp.wav_path, gdir / f"{smp.sample_id}.wav")
-                        lab_lines = []
-                        for bi, ph in enumerate(smp.phonemes):
-                            t0 = int(round(smp.boundaries[bi] * 1e7))
-                            t1 = int(round(smp.boundaries[bi + 1] * 1e7))
-                            lab_lines.append(f"{t0} {t1} {ph}")
-                        (gdir / f"{smp.sample_id}.lab").write_text("\n".join(lab_lines) + "\n", encoding="utf-8")
-                meta = {
-                    "name": args.name or proj.name,
-                    "version": args.version,
+                        shutil.copy2(smp.wav_path, gdir / f"{smp.sample_name}.wav")
+                        ann_obj = {
+                            "filename": f"{smp.sample_name}.wav",
+                            "phonemes": list(smp.phonemes),
+                            "boundaries": [round(float(t), 6) for t in smp.boundaries],
+                        }
+                        (gdir / f"{smp.sample_name}.json").write_text(json.dumps(ann_obj, indent=2), encoding="utf-8")
+                        lab_lines = [
+                            f"{int(round(smp.boundaries[bi] * 1e7))} {int(round(smp.boundaries[bi + 1] * 1e7))} {ph}"
+                            for bi, ph in enumerate(smp.phonemes)
+                        ]
+                        (gdir / f"{smp.sample_name}.lab").write_text("\n".join(lab_lines) + "\n", encoding="utf-8")
+                phones_json = []
+                for pnm, is_v in sorted(proj.voiced_map.items()):
+                    cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in ("a","e","i","o","u","N") else "consonant")
+                    phones_json.append({"name": pnm, "category": cat, "voiced": bool(is_v)})
+                def_idx = len(proj.groups_order) // 2 if proj.groups_order else 0
+                sldb_manifest = {
+                    "format": "silica-sldb-v1",
+                    "name": voice_title,
+                    "version": str(args.version or "100"),
+                    "vendor": str(args.vendor or "Silica Creator"),
                     "language": proj.language,
                     "phoneset": proj.phoneset,
-                    "default_group": proj.groups_order[0] if proj.groups_order else "C4",
+                    "profile_png": str(args.profile or ""),
+                    "background_png": str(args.background or ""),
+                    "phone_table": {
+                        "language": proj.language,
+                        "phoneset": proj.phoneset,
+                        "phones": phones_json,
+                    },
+                    "sub_libraries": [
+                        {
+                            "name": g,
+                            "pitch": g,
+                            "is_default": (gi == def_idx),
+                            "is_vocal_mode": False,
+                        }
+                        for gi, g in enumerate(proj.groups_order)
+                    ],
                 }
-                (proj_export_dir / "project.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                (proj_export_dir / f"{safe_title}.sldb").write_text(json.dumps(sldb_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
                 total_smps = sum(len(v) for v in proj.samples_by_group.values())
-                print(f"[VOCALOID] Exported editable Silica Creator project ({len(proj.groups_order)} groups, {total_smps} takes) -> {proj_export_dir}")
+                print(f"[VOCALOID] Exported Silica .sldb project ({len(proj.groups_order)} pitch groups: {proj.groups_order}, {total_smps} takes) -> {proj_export_dir}")
                 return 0
         else:
             proj_export_dir = None

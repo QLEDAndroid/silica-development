@@ -21,14 +21,26 @@ pub struct PhoneTable {
 pub struct SubLibraryDef {
     pub name: String,
     #[serde(default)]
+    pub pitch: Option<String>,
+    #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub is_vocal_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S5dbManifest {
     pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub vendor: Option<String>,
     pub language: String,
     pub phoneset: String,
+    #[serde(default)]
+    pub profile_png: Option<String>,
+    #[serde(default)]
+    pub background_png: Option<String>,
     #[serde(default)]
     pub phone_table: Option<PhoneTable>,
     #[serde(default)]
@@ -245,24 +257,33 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     let mut phoneset = "romaji".to_string();
     let mut voiced_map = default_jp_voiced_map();
 
-    // Check for .s5db manifest
+    // Check for Silica .sldb or SVDBCreator .s5db manifest (prefer .sldb if both exist)
     let mut s5db_path: Option<PathBuf> = None;
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("s5db")).unwrap_or(false) {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("sldb") {
                 s5db_path = Some(p);
                 break;
+            } else if ext.eq_ignore_ascii_case("s5db") && s5db_path.is_none() {
+                s5db_path = Some(p);
             }
         }
     }
 
+    let mut manifest_version: Option<String> = None;
     if let Some(mp) = s5db_path {
-        let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read .s5db: {e}"))?;
+        let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read project manifest: {e}"))?;
         if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
             name = man.name;
             language = man.language;
             phoneset = man.phoneset;
+            if let Some(v) = man.version {
+                if !v.trim().is_empty() {
+                    manifest_version = Some(v);
+                }
+            }
             if let Some(pt) = man.phone_table {
                 for pd in pt.phones {
                     voiced_map.insert(pd.name, pd.voiced);
@@ -363,7 +384,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     Ok(VoiceProject {
         root_dir: dir.to_path_buf(),
         name,
-        version: "100".to_string(),
+        version: manifest_version.unwrap_or_else(|| "100".to_string()),
         language,
         phoneset,
         voiced_map,

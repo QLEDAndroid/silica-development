@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""
+Silica Creator - Official R2 STD Voicebank Benchmark Tool
+=========================================================
+Compares any Silica-built `.nofs` voicebank (and/or rendered `.wav`) directly
+against one or more official Dreamtonics R2 STD `.nofs` reference voicebanks
+(e.g., D:\\SilicaTrainBanks) on:
+  1. Root Config Parity (use_enc_only, concat_reg_fade, pf_eq_voiced, groups)
+  2. LCOD72 Spectral Distribution & 4-Band Mel Tilt (Low / Mid / Presence / Air)
+  3. 5-Band Aperiodicity (BAP5) medians across libllsm2 channels
+  4. Voiced F0 stability (frame-to-frame semitone jitter)
+  5. Consonant-to-Vowel balance (unvoiced vs voiced spec64 delta in dB)
+  6. Transition Smoothness (boundary vs interior frame-to-frame spec64 L2 flux)
+  7. UDE Ensemble Base Consonant Duration (ms)
+  8. Optional WAV Render QA (peak, clipping, active RMS, 5-band tilt, dips)
+
+Outputs a side-by-side ASCII scorecard (0-100 Parity Score) + optional JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+import wave
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+# Locate r1_to_r2_std_converter.py from python/ or addons/silica-importers/
+_THIS = Path(__file__).resolve()
+for _cand in (_THIS.parent.parent, _THIS.parent.parent.parent / "addons" / "silica-importers"):
+    if (_cand / "r1_to_r2_std_converter.py").is_file() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+import r1_to_r2_std_converter as r2c
+
+
+def _parse_timeline_boundaries_frames(txt_data: bytes, hop_sec: float = 220.0 / 44100.0) -> List[int]:
+    """Extracts internal phoneme boundary frame indices from a `.txt` timeline."""
+    if len(txt_data) < 8:
+        return []
+    magic, cnt = struct.unpack_from("<II", txt_data, 0)
+    if magic != 0x0000FCFC or cnt <= 1:
+        return []
+    bnds: List[int] = []
+    pos = 8
+    for i in range(cnt):
+        if pos + 4 > len(txt_data):
+            break
+        slen = struct.unpack_from("<I", txt_data, pos)[0]
+        pos += 4 + slen
+        if pos + 8 > len(txt_data):
+            break
+        t0, t1 = struct.unpack_from("<ff", txt_data, pos)
+        pos += 8
+        if i > 0 and math.isfinite(t0) and t0 > 0.0:
+            bnds.append(int(round(t0 / hop_sec)))
+    return bnds
+
+
+def _extract_ude_base_ms(reader: r2c.NOFSReader) -> Optional[float]:
+    """Reads base consonant duration bias (b6, last float) from UDE ensemble members."""
+    vals: List[float] = []
+    for m_idx in range(5):
+        key = f"\x8d\xc6+[i{m_idx}".encode("latin1")
+        if key in reader.entries_by_name:
+            blob = reader.entries_by_name[key].data
+            if len(blob) >= 16 and (len(blob) % 4) == 0:
+                b6 = struct.unpack_from("<f", blob, len(blob) - 4)[0]
+                if math.isfinite(b6) and 0.005 <= b6 <= 0.300:
+                    vals.append(b6 * 1000.0)
+    return float(np.median(vals)) if vals else None
+
+
+def _read_nofs_bytes_from_path(path: Path) -> bytes:
+    """Reads raw .nofs bytes directly from a .nofs file or inside a .svpk/.sfpk ZIP archive."""
+    suf = path.suffix.lower()
+    if suf in (".svpk", ".sfpk", ".zip"):
+        with zipfile.ZipFile(path, "r") as zf:
+            nofs_members = [m for m in zf.namelist() if m.lower().endswith(".nofs")]
+            if not nofs_members:
+                raise ValueError(f"No .nofs file found inside {path.name}")
+            # Prefer voice.nofs or largest .nofs member
+            nofs_members.sort(key=lambda m: (0 if m.lower().endswith("voice.nofs") else 1, -zf.getinfo(m).file_size))
+            return zf.read(nofs_members[0])
+    return path.read_bytes()
+
+
+def analyze_nofs(nofs_path: Path, max_units_per_group: int = 60) -> Dict[str, object]:
+    """Extracts structural and LCOD72 acoustic metrics from a single R2 STD `.nofs`, `.svpk`, or `.sfpk`."""
+    raw = _read_nofs_bytes_from_path(nofs_path)
+    reader = r2c.NOFSReader(raw)
+    cfg = reader.parse_feff_config(b"\x91")
+    str_map, f64_map, i32_map = cfg[0], cfg[1], cfg[2]
+
+    name = reader.entries_by_name[b".name"].data.decode("utf-8", errors="replace") if b".name" in reader.entries_by_name else nofs_path.stem
+    lang = (str_map.get("language") or ["?"])[0]
+    pset = (str_map.get("phoneset") or ["?"])[0]
+    use_enc_only = int((i32_map.get("use_enc_only") or [0])[0])
+    concat_fade = float((f64_map.get("concat_reg_fade") or [0.25])[0])
+    pf_eq_v = [float(x) for x in f64_map.get("pf_eq_voiced", [])]
+
+    # Collect group dirs from group_mapdir (triplets [label, dir, ""])
+    gmd = str_map.get("group_mapdir", [])
+    groups: List[str] = []
+    for i in range(1, len(gmd), 3):
+        g = str(gmd[i]).strip()
+        if g and g not in groups:
+            groups.append(g)
+    if not groups:
+        groups = [str(g) for g in str_map.get("default_group", []) if str(g).strip()]
+
+    v_spec_list: List[np.ndarray] = []
+    u_spec_list: List[np.ndarray] = []
+    v_bap_list: List[np.ndarray] = []
+    f0_jitters: List[float] = []
+    interior_flux: List[float] = []
+    boundary_flux: List[float] = []
+    total_units = 0
+    sampled_units = 0
+
+    for g_name in groups:
+        cat_key = r2c.nofs_encode_path(f"{g_name}/\x93")
+        if cat_key not in reader.entries_by_name:
+            continue
+        cat_cfg = reader.parse_feff_config(cat_key)
+        u_names = [str(u) for u in cat_cfg[0].get("entries", []) if str(u)]
+        total_units += len(u_names)
+        if not u_names:
+            continue
+        step = max(1, len(u_names) // max_units_per_group)
+        for u_str in u_names[::step][:max_units_per_group]:
+            lcod_key = r2c.nofs_encode_path(f"{g_name}/\xa3/{u_str}.lcod")
+            if lcod_key not in reader.entries_by_name:
+                continue
+            lcod_ent = reader.entries_by_name[lcod_key]
+            n_fr = len(lcod_ent.table_item_offsets)
+            if n_fr < 4:
+                continue
+            sampled_units += 1
+
+            txt_key = r2c.nofs_encode_path(f"{g_name}/\xa1/{u_str}.txt")
+            bnd_set = set()
+            if txt_key in reader.entries_by_name:
+                bnd_set = set(_parse_timeline_boundaries_frames(reader.entries_by_name[txt_key].data))
+
+            u_specs = np.empty((n_fr, 64), dtype=np.float32)
+            u_baps = np.empty((n_fr, 5), dtype=np.float32)
+            u_voiced = np.zeros(n_fr, dtype=bool)
+            u_f0 = np.zeros(n_fr, dtype=np.float32)
+
+            ok_fr = 0
+            for fi in range(n_fr):
+                pl = reader.get_table_item_payload(lcod_ent.table_item_offsets[fi])
+                if len(pl) < 28:
+                    continue
+                is_v = pl[0] > 127
+                f0_v = struct.unpack_from("<f", pl, 1)[0]
+                c3_min, c3_max = struct.unpack_from("<ff", pl, 7)
+                sp, nxt = r2c.decode_ar2_u16_vector(pl, 15, 64, c3_min, c3_max)
+                if len(sp) != 64 or nxt + 13 > len(pl):
+                    continue
+                b_min, b_max = struct.unpack_from("<ff", pl, nxt)
+                b_u8 = np.frombuffer(pl[nxt + 8 : nxt + 13], dtype=np.uint8).astype(np.float32)
+                bap = b_min + (b_u8 / 255.0) * (b_max - b_min)
+
+                u_voiced[ok_fr] = is_v
+                u_f0[ok_fr] = f0_v
+                u_specs[ok_fr] = sp
+                u_baps[ok_fr] = bap
+                ok_fr += 1
+
+            if ok_fr < 4:
+                continue
+            u_voiced = u_voiced[:ok_fr]
+            u_f0 = u_f0[:ok_fr]
+            u_specs = u_specs[:ok_fr]
+            u_baps = u_baps[:ok_fr]
+
+            # Filter out dead-silence frames (mean spec64 < -8.5 Np)
+            frame_peak = np.max(u_specs, axis=1)
+            active_v = u_voiced & (frame_peak > -9.5)
+            active_u = (~u_voiced) & (frame_peak > -9.5)
+
+            if np.any(active_v):
+                v_spec_list.append(u_specs[active_v])
+                v_bap_list.append(u_baps[active_v])
+            if np.any(active_u):
+                u_spec_list.append(u_specs[active_u])
+
+            # Voiced F0 jitter (frame-to-frame |delta semitones|)
+            vv = active_v[:-1] & active_v[1:] & (u_f0[:-1] > 40.0) & (u_f0[1:] > 40.0)
+            if np.any(vv):
+                st_diff = np.abs(12.0 * np.log2(u_f0[1:][vv] / u_f0[:-1][vv]))
+                f0_jitters.append(float(np.median(st_diff)))
+
+            # Frame-to-frame spec64 L2 flux (interior vs phoneme boundary)
+            if ok_fr >= 6:
+                diffs = np.linalg.norm(u_specs[1:] - u_specs[:-1], axis=1)
+                for fi in range(1, ok_fr - 1):
+                    if frame_peak[fi] <= -9.5 or frame_peak[fi - 1] <= -9.5:
+                        continue
+                    if fi in bnd_set or (fi - 1) in bnd_set or (fi + 1) in bnd_set:
+                        boundary_flux.append(float(diffs[fi - 1]))
+                    elif u_voiced[fi] and u_voiced[fi - 1]:
+                        interior_flux.append(float(diffs[fi - 1]))
+
+    v_all = np.concatenate(v_spec_list, axis=0) if v_spec_list else np.zeros((1, 64), dtype=np.float32)
+    u_all = np.concatenate(u_spec_list, axis=0) if u_spec_list else np.zeros((1, 64), dtype=np.float32)
+    b_all = np.concatenate(v_bap_list, axis=0) if v_bap_list else np.zeros((1, 5), dtype=np.float32)
+
+    # 4-band Mel spectral profile in dB (1 Np = 8.6858896 dB)
+    NP2DB = 8.6858896
+    v_low = float(np.median(np.mean(v_all[:, 0:16], axis=1))) * NP2DB
+    v_mid = float(np.median(np.mean(v_all[:, 16:32], axis=1))) * NP2DB
+    v_pres = float(np.median(np.mean(v_all[:, 32:48], axis=1))) * NP2DB
+    v_air = float(np.median(np.mean(v_all[:, 48:64], axis=1))) * NP2DB
+    v_mean_db = float(np.median(np.mean(v_all, axis=1))) * NP2DB
+    u_mean_db = float(np.median(np.mean(u_all, axis=1))) * NP2DB if u_spec_list else float("nan")
+    bap_med = [round(float(x), 3) for x in np.median(b_all, axis=0)]
+
+    return {
+        "file": str(nofs_path),
+        "name": name,
+        "language": lang,
+        "phoneset": pset,
+        "size_mb": round(len(raw) / (1024.0 * 1024.0), 2),
+        "groups": groups,
+        "total_units": total_units,
+        "sampled_units": sampled_units,
+        "use_enc_only": use_enc_only,
+        "concat_reg_fade": round(concat_fade, 3),
+        "pf_eq_voiced": pf_eq_v,
+        "ude_base_ms": round(_extract_ude_base_ms(reader), 1) if _extract_ude_base_ms(reader) is not None else None,
+        "voiced_mean_db": round(v_mean_db, 2),
+        "unvoiced_rel_db": round(u_mean_db - v_mean_db, 2) if math.isfinite(u_mean_db) else None,
+        "tilt_mid_rel_low_db": round(v_mid - v_low, 2),
+        "tilt_pres_rel_low_db": round(v_pres - v_low, 2),
+        "tilt_air_rel_low_db": round(v_air - v_low, 2),
+        "bap5_med": bap_med,
+        "f0_jitter_st": round(float(np.median(f0_jitters)), 4) if f0_jitters else None,
+        "interior_flux_med": round(float(np.median(interior_flux)), 3) if interior_flux else None,
+        "boundary_flux_med": round(float(np.median(boundary_flux)), 3) if boundary_flux else None,
+        "boundary_flux_p95": round(float(np.percentile(boundary_flux, 95)), 3) if boundary_flux else None,
+    }
+
+
+def analyze_wav(wav_path: Path) -> Dict[str, object]:
+    """Measures render quality metrics on a synthesized WAV file."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr, nch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if sw == 2:
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        v = b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16)
+        v = np.where(v >= 0x800000, v - 0x1000000, v)
+        x = v.astype(np.float32) / 8388608.0
+    else:
+        x = np.frombuffer(raw, dtype=np.float32)
+    if nch > 1:
+        x = x.reshape(-1, nch).mean(axis=1)
+
+    nfft, hop = 2048, 220
+    win = np.hanning(nfft).astype(np.float32)
+    nfr = max(0, (len(x) - nfft) // hop)
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    bands = [
+        (freqs >= 100) & (freqs < 1000),
+        (freqs >= 1000) & (freqs < 4000),
+        (freqs >= 4000) & (freqs < 8000),
+        (freqs >= 8000) & (freqs < 16000),
+        (freqs >= 16000),
+    ]
+    eb_rows = []
+    step = max(1, nfr // 6000)
+    for fi in range(0, nfr, step):
+        seg = x[fi * hop : fi * hop + nfft]
+        if 20.0 * math.log10(float(np.sqrt(np.mean(seg ** 2) + 1e-12))) > -30.0:
+            psd = (np.abs(np.fft.rfft(seg * win)) + 1e-9) ** 2
+            eb_rows.append([10.0 * math.log10(float(np.mean(psd[m])) + 1e-18) for m in bands])
+    eb = np.median(eb_rows, axis=0) if eb_rows else np.zeros(5)
+    eb_rel = eb - eb[0]
+
+    hop5 = int(sr * 0.005)
+    n5 = len(x) // hop5
+    rms5 = 20.0 * np.log10(np.sqrt(np.mean(x[: n5 * hop5].reshape(n5, hop5) ** 2, axis=1) + 1e-12))
+    active = rms5[rms5 > -45.0]
+    dips = 0
+    last_dip = -1.0
+    for i in range(4, len(rms5) - 4):
+        lm = float(np.max(rms5[max(0, i - 8) : i - 1]))
+        rm = float(np.max(rms5[i + 2 : min(len(rms5), i + 9)]))
+        if lm > -24.0 and rm > -24.0 and rms5[i] < min(lm, rm) - 14.0:
+            t_s = i * 0.005
+            if t_s - last_dip > 0.08:
+                dips += 1
+                last_dip = t_s
+
+    return {
+        "file": str(wav_path),
+        "duration_s": round(len(x) / float(sr), 2),
+        "peak_dbfs": round(20.0 * math.log10(max(1e-9, float(np.max(np.abs(x))))), 2),
+        "clipped_samples": int(np.sum(np.abs(x) >= 0.999)),
+        "active_med_dbfs": round(float(np.median(active)), 2) if len(active) else -99.0,
+        "tilt_1_4k_db": round(float(eb_rel[1]), 1),
+        "tilt_4_8k_db": round(float(eb_rel[2]), 1),
+        "tilt_8_16k_db": round(float(eb_rel[3]), 1),
+        "tilt_16k_plus_db": round(float(eb_rel[4]), 1),
+        "sharp_dips_gt14db": dips,
+    }
+
+
+def _collect_nofs_files(paths: Sequence[str]) -> List[Path]:
+    out: List[Path] = []
+    exts = {".nofs", ".svpk", ".sfpk"}
+    for raw_p in paths:
+        p = Path(raw_p)
+        if p.is_file() and p.suffix.lower() in exts:
+            out.append(p)
+        elif p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and f.suffix.lower() in exts:
+                    out.append(f)
+    return out
+
+
+def _compare_and_score(target: Dict[str, object], refs: List[Dict[str, object]]) -> Tuple[float, List[Dict[str, object]]]:
+    """Computes side-by-side deltas and a 0-100 Official R2 STD Parity Score."""
+    specs = [
+        ("voiced_mean_db", "Voiced Mean Level (dB)", 3.5, 6.5),
+        ("unvoiced_rel_db", "Consonant-to-Vowel (dB)", 4.0, 8.0),
+        ("tilt_mid_rel_low_db", "Spectral Tilt Mid (1-4k)", 3.5, 7.0),
+        ("tilt_pres_rel_low_db", "Spectral Tilt Pres (4-8k)", 4.0, 8.0),
+        ("tilt_air_rel_low_db", "Spectral Tilt Air (8-22k)", 5.0, 10.0),
+        ("bap_0", "BAP Band 0 (0-3 kHz)", 0.04, 0.10),
+        ("bap_1", "BAP Band 1 (3-6 kHz)", 0.10, 0.22),
+        ("bap_2", "BAP Band 2 (6-10 kHz)", 0.15, 0.30),
+        ("bap_3", "BAP Band 3 (10-16 kHz)", 0.15, 0.30),
+        ("f0_jitter_st", "F0 Jitter (semitones)", 0.04, 0.10),
+        ("interior_flux_med", "Interior Spec64 Flux", 0.35, 0.75),
+        ("boundary_flux_med", "Boundary Spec64 Flux", 0.50, 1.10),
+        ("concat_reg_fade", "concat_reg_fade", 0.10, 0.25),
+    ]
+
+    def _get_val(d: Dict[str, object], k: str) -> Optional[float]:
+        if k.startswith("bap_"):
+            idx = int(k.split("_")[1])
+            arr = d.get("bap5_med")
+            return float(arr[idx]) if isinstance(arr, list) and len(arr) > idx else None
+        v = d.get(k)
+        return float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None
+
+    rows: List[Dict[str, object]] = []
+    penalties: List[float] = []
+    for key, label, pass_tol, warn_tol in specs:
+        t_val = _get_val(target, key)
+        r_vals = [v for r in refs for v in (_get_val(r, key),) if v is not None]
+        if t_val is None or not r_vals:
+            continue
+        r_mean = float(np.mean(r_vals))
+        r_std = float(np.std(r_vals)) if len(r_vals) > 1 else 0.0
+        delta = t_val - r_mean
+        ad = abs(delta)
+        # Tolerance widens slightly with official bank diversity (r_std)
+        eff_pass = max(pass_tol, r_std * 1.25)
+        eff_warn = max(warn_tol, r_std * 2.25)
+        if ad <= eff_pass:
+            status = "PASS"
+            pen = 0.0
+        elif ad <= eff_warn:
+            status = "WARN"
+            pen = 4.0 * (ad - eff_pass) / max(1e-6, eff_warn - eff_pass)
+        else:
+            status = "FIX"
+            pen = min(12.0, 4.0 + 8.0 * (ad - eff_warn) / max(1e-6, eff_warn))
+        penalties.append(pen)
+        rows.append({
+            "metric": label,
+            "target": round(t_val, 3),
+            "ref_mean": round(r_mean, 3),
+            "ref_std": round(r_std, 3),
+            "delta": round(delta, 3),
+            "status": status,
+        })
+
+    score = max(0.0, min(100.0, 100.0 - sum(penalties)))
+    return round(score, 1), rows
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Benchmark a Silica R2 STD .nofs (and/or .wav) against official R2 STD banks.")
+    ap.add_argument("--target", help="Path to target Silica .nofs voicebank")
+    ap.add_argument("--ref", nargs="*", default=[], help="One or more official R2 STD .nofs files or folders (e.g. D:\\SilicaTrainBanks)")
+    ap.add_argument("--wav", help="Optional rendered .wav file to measure")
+    ap.add_argument("--ref-wav", help="Optional official reference .wav render for A/B comparison")
+    ap.add_argument("--max-units", type=int, default=60, help="Max sampled units per pitch group (default: 60)")
+    ap.add_argument("--json-out", help="Optional path to save full JSON benchmark report")
+    args = ap.parse_args(argv)
+
+    if not args.target and not args.wav:
+        ap.error("Provide at least --target <.nofs> or --wav <.wav>")
+
+    report: Dict[str, object] = {}
+
+    if args.target:
+        t_path = Path(args.target)
+        print(f"[Benchmark] Analyzing target .nofs: {t_path.name} ...")
+        t_metrics = analyze_nofs(t_path, max_units_per_group=args.max_units)
+        report["target_nofs"] = t_metrics
+        print(f"  Name={t_metrics['name']} | Lang={t_metrics['language']}/{t_metrics['phoneset']} | Groups={t_metrics['groups']} | Units={t_metrics['total_units']} | Size={t_metrics['size_mb']} MB")
+
+        ref_paths = _collect_nofs_files(args.ref)
+        ref_metrics: List[Dict[str, object]] = []
+        for rp in ref_paths:
+            if rp.resolve() == t_path.resolve():
+                continue
+            try:
+                print(f"[Benchmark] Analyzing official ref: {rp.parent.name}/{rp.name} ...")
+                ref_metrics.append(analyze_nofs(rp, max_units_per_group=args.max_units))
+            except Exception as exc:
+                print(f"  [WARN] Skipped {rp.name}: {exc}")
+
+        if ref_metrics:
+            score, rows = _compare_and_score(t_metrics, ref_metrics)
+            report["official_refs"] = ref_metrics
+            report["parity_score"] = score
+            report["comparison"] = rows
+            print(f"\n================ OFFICIAL R2 STD PARITY SCORE: {score:.1f} / 100 ({len(ref_metrics)} ref bank(s)) ================")
+            print(f"{'Metric':<28s} {'Target':>9s} {'Official':>15s} {'Delta':>9s}  {'Status'}")
+            print("-" * 74)
+            for r in rows:
+                ref_s = f"{r['ref_mean']:.2f} +/- {r['ref_std']:.2f}"
+                print(f"{r['metric']:<28s} {r['target']:>9.2f} {ref_s:>15s} {r['delta']:>+9.2f}  [{r['status']}]")
+        else:
+            print("\n=== Target .nofs Metrics (pass --ref D:\\SilicaTrainBanks to compare against official banks) ===")
+            for k, v in t_metrics.items():
+                if k != "file":
+                    print(f"  {k:<22s}: {v}")
+
+    if args.wav:
+        w_m = analyze_wav(Path(args.wav))
+        report["target_wav"] = w_m
+        print(f"\n=== WAV Render QA: {Path(args.wav).name} ===")
+        print(f"  Peak={w_m['peak_dbfs']} dBFS | Clipped={w_m['clipped_samples']} | ActiveMed={w_m['active_med_dbfs']} dBFS | SharpDips(>14dB)={w_m['sharp_dips_gt14db']}")
+        print(f"  Spectral Tilt (rel 0.1-1k): 1-4k={w_m['tilt_1_4k_db']:+.1f} dB | 4-8k={w_m['tilt_4_8k_db']:+.1f} dB | 8-16k={w_m['tilt_8_16k_db']:+.1f} dB | 16k+={w_m['tilt_16k_plus_db']:+.1f} dB")
+        if args.ref_wav:
+            rw_m = analyze_wav(Path(args.ref_wav))
+            report["ref_wav"] = rw_m
+            print(f"=== Reference WAV QA: {Path(args.ref_wav).name} ===")
+            print(f"  Peak={rw_m['peak_dbfs']} dBFS | Clipped={rw_m['clipped_samples']} | ActiveMed={rw_m['active_med_dbfs']} dBFS | SharpDips(>14dB)={rw_m['sharp_dips_gt14db']}")
+            print(f"  Spectral Tilt (rel 0.1-1k): 1-4k={rw_m['tilt_1_4k_db']:+.1f} dB | 4-8k={rw_m['tilt_4_8k_db']:+.1f} dB | 8-16k={rw_m['tilt_8_16k_db']:+.1f} dB | 16k+={rw_m['tilt_16k_plus_db']:+.1f} dB")
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"\n[Saved] JSON report -> {args.json_out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

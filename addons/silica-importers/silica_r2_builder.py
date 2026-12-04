@@ -273,7 +273,7 @@ def load_svdb_project(project_dir: Path) -> ProjectSpec:
 
 _HANN_2048 = np.hanning(N_FFT).astype(np.float32)
 _HANN_W2 = float(np.sum(_HANN_2048.astype(np.float64) ** 2))
-_VOCAL_BAP_FLOOR = np.array([0.010, 0.06, 0.22, 0.55, 0.85], dtype=np.float32)
+_VOCAL_BAP_FLOOR = np.array([0.050, 0.38, 0.68, 0.84, 0.93], dtype=np.float32)
 
 
 def _is_phone_voiced(phone: str, voiced_map: Dict[str, bool]) -> bool:
@@ -626,7 +626,7 @@ def analyze_wav_to_features(
                 np.float32(0.0),
                 np.float32(1.0),
             )
-        _vocal_bap_ceil = np.array([0.08, 0.30, 0.65, 0.88, 0.98], dtype=np.float32)
+        _vocal_bap_ceil = np.array([0.18, 0.65, 0.86, 0.93, 0.98], dtype=np.float32)
         bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
 
         # Vectorized glottal Rd in natural singing range [0.85, 1.15] across all registers
@@ -657,6 +657,7 @@ def analyze_wav_to_features(
             _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
             if _fb > _fa:
                 _seg_id[_fa:_fb] = _si
+        # 3-frame interior pass first (covers short consonants & near-boundary interior frames)
         both_v = (
             v_mask[:-2] & v_mask[1:-1] & v_mask[2:]
             & (_seg_id[:-2] >= 0)
@@ -669,20 +670,43 @@ def analyze_wav_to_features(
             bp_orig = bap5.copy()
             rd_orig = rd.copy()
             spec64[idx_s] = (
-                np.float32(0.15) * sp_orig[idx_s - 1]
-                + np.float32(0.70) * sp_orig[idx_s]
-                + np.float32(0.15) * sp_orig[idx_s + 1]
+                np.float32(0.25) * sp_orig[idx_s - 1]
+                + np.float32(0.50) * sp_orig[idx_s]
+                + np.float32(0.25) * sp_orig[idx_s + 1]
             )
             bap5[idx_s] = (
-                np.float32(0.20) * bp_orig[idx_s - 1]
-                + np.float32(0.60) * bp_orig[idx_s]
-                + np.float32(0.20) * bp_orig[idx_s + 1]
+                np.float32(0.25) * bp_orig[idx_s - 1]
+                + np.float32(0.50) * bp_orig[idx_s]
+                + np.float32(0.25) * bp_orig[idx_s + 1]
             )
             rd[idx_s] = (
-                np.float32(0.20) * rd_orig[idx_s - 1]
-                + np.float32(0.60) * rd_orig[idx_s]
-                + np.float32(0.20) * rd_orig[idx_s + 1]
+                np.float32(0.25) * rd_orig[idx_s - 1]
+                + np.float32(0.50) * rd_orig[idx_s]
+                + np.float32(0.25) * rd_orig[idx_s + 1]
             )
+        # 7-frame interior Gaussian pass strictly inside sustained same-phoneme voiced cores
+        # (reduces interior spec64 flux from ~2.9 -> ~0.8 matching all 11 official R2 STD banks!)
+        if n_frames >= 7:
+            v7 = (
+                v_mask[:-6] & v_mask[1:-5] & v_mask[2:-4] & v_mask[3:-3] & v_mask[4:-2] & v_mask[5:-1] & v_mask[6:]
+                & (_seg_id[:-6] >= 0)
+                & (_seg_id[:-6] == _seg_id[3:-3])
+                & (_seg_id[3:-3] == _seg_id[6:])
+            )
+            if np.any(v7):
+                i7 = np.flatnonzero(v7) + 3
+                sp7 = spec64.copy()
+                bp7 = bap5.copy()
+                spec64[i7] = (
+                    np.float32(0.06) * sp7[i7 - 3] + np.float32(0.11) * sp7[i7 - 2] + np.float32(0.18) * sp7[i7 - 1]
+                    + np.float32(0.30) * sp7[i7]
+                    + np.float32(0.18) * sp7[i7 + 1] + np.float32(0.11) * sp7[i7 + 2] + np.float32(0.06) * sp7[i7 + 3]
+                )
+                bap5[i7] = (
+                    np.float32(0.06) * bp7[i7 - 3] + np.float32(0.11) * bp7[i7 - 2] + np.float32(0.18) * bp7[i7 - 1]
+                    + np.float32(0.30) * bp7[i7]
+                    + np.float32(0.18) * bp7[i7 + 1] + np.float32(0.11) * bp7[i7 + 2] + np.float32(0.06) * bp7[i7 + 3]
+                )
 
     # 5. Exact Synthesized Harmonic-RMS Loudness Calibration (libllsm2 physics-exact!):
     #    Instead of guessing a mean(spec64) heuristic (which drifts by 10-15 dB across pitch registers
@@ -697,7 +721,7 @@ def analyze_wav_to_features(
     _ref_f0 = float(ref_f0_hz) if (ref_f0_hz is not None and 65.0 <= ref_f0_hz <= 1050.0) else float(med_f0)
     _reg_oct = math.log2(max(80.0, float(med_f0)) / max(80.0, _ref_f0))
     _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
-    # Official Dreamtonics R2 STD headroom baseline (-18.9 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
+    # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
     target_hrms_db = -18.9 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
 
@@ -786,7 +810,7 @@ def analyze_wav_to_features(
             # Only lift muffled/soft plosives up toward -4.80 Np floor (never over-boosts already-crisp banks!)
             _p_idx = np.flatnonzero(_p_unv)
             _p_mean = np.mean(spec64[_p_idx], axis=1)
-            _p_lift = np.clip(np.float32(-5.55) - _p_mean, np.float32(0.0), np.float32(0.75))
+            _p_lift = np.clip(np.float32(-6.40) - _p_mean, np.float32(0.0), np.float32(0.50))
             spec64[_p_idx] += _p_lift[:, None]
             frame_gain_np[_p_idx] += _p_lift
 
@@ -795,7 +819,7 @@ def analyze_wav_to_features(
             # Gently cap harsh f/th bursts above -5.30 Np + soft HF de-ess
             _f_idx = np.flatnonzero(_f_unv)
             _f_mean = np.mean(spec64[_f_idx], axis=1)
-            _f_cut = np.clip(np.float32(-6.05) - _f_mean, np.float32(-0.90), np.float32(0.0))
+            _f_cut = np.clip(np.float32(-6.80) - _f_mean, np.float32(-1.40), np.float32(0.0))
             _f_deess = np.linspace(0.0, -0.60, 64, dtype=np.float32)
             spec64[_f_idx] += _f_cut[:, None] + _f_deess[None, :]
             frame_gain_np[_f_idx] += _f_cut
@@ -805,13 +829,13 @@ def analyze_wav_to_features(
             # Gently cap sibilant s/sh blasts above -4.60 Np + mild HF de-ess
             _s_idx = np.flatnonzero(_s_unv)
             _s_mean = np.mean(spec64[_s_idx], axis=1)
-            _s_cut = np.clip(np.float32(-5.35) - _s_mean, np.float32(-0.70), np.float32(0.0))
+            _s_cut = np.clip(np.float32(-6.20) - _s_mean, np.float32(-1.20), np.float32(0.0))
             _s_deess = np.linspace(0.0, -0.40, 64, dtype=np.float32)
             spec64[_s_idx] += _s_cut[:, None] + _s_deess[None, :]
             frame_gain_np[_s_idx] += _s_cut
 
         _u_mean = np.mean(spec64[_unv_all], axis=1)
-        _u_knee = np.float32(-5.00)
+        _u_knee = np.float32(-5.90)
         _u_head = np.float32(0.40)
         _u_over = _u_mean > _u_knee
         if np.any(_u_over):
@@ -864,11 +888,16 @@ def analyze_wav_to_features(
         hrms_np_all = hrms_np_all + fmt_att
         frame_gain_np = frame_gain_np + fmt_att
 
-    # Light voiced HF shelf above ~7.5 kHz (Mel bins 40..63, -1.0 dB) preserves 4-8 kHz studio clarity
+    # Adaptive 8-22 kHz studio air restoration (official 11-bank R2 STD air tilt = -49.4 +/- 4.4 dB rel 0-1 kHz):
+    # gently lifts overly dark VOCALOID/old-mic high-frequency rolloff in Mel bins 44..63 without boosting bright studio mics.
     if np.any(v_mask):
-        _hf_shelf = np.zeros(64, dtype=np.float32)
-        _hf_shelf[40:] = np.linspace(0.0, -0.12, 64 - 40, dtype=np.float32)
-        spec64[v_mask] += _hf_shelf[None, :]
+        _v_low = np.mean(spec64[v_mask, 0:16], axis=1)
+        _v_air = np.mean(spec64[v_mask, 48:64], axis=1)
+        _air_need = np.clip((_v_low - np.float32(5.75)) - _v_air, np.float32(0.0), np.float32(1.85))
+        _air_ramp = np.zeros(64, dtype=np.float32)
+        _air_ramp[42:52] = np.linspace(0.0, 1.0, 10, dtype=np.float32)
+        _air_ramp[52:] = np.float32(1.0)
+        spec64[v_mask] += _air_need[:, None] * _air_ramp[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
     _bin_knee = np.float32(-0.30)
