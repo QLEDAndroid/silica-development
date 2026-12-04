@@ -566,6 +566,7 @@ fn analyze_and_pack_unit(
     target_dbfs: f64,
     pitch_mode: PitchEstimatorMode,
     neural_align: bool,
+    reg_comp_db: f64,
 ) -> Result<PackedUnit, String> {
     let raw_x = load_wav_mono_44k(&smp.wav_path)?;
     // Trim excessive leading/trailing silence (>0.20s) while shifting boundaries cleanly
@@ -661,6 +662,26 @@ fn analyze_and_pack_unit(
     let bap_ceil = [0.18f32, 0.65, 0.86, 0.93, 0.98];
 
     let mut hrms_dbs = Vec::new();
+    let mut hrms_np_all = vec![-12.0f32; n_frames];
+    let mut u_class = vec![0u8; n_frames];
+    let mut stab_exclude = vec![false; n_frames];
+    for (si, ph) in smp.phonemes.iter().enumerate() {
+        let fa = ((smp.boundaries[si] / HOP_SEC).round() as usize).min(n_frames);
+        let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as usize).min(n_frames);
+        let p = ph.as_str();
+        let uc: u8 = match p {
+            "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
+            | "ph" | "th" | "kh" | "tsh" | "ts\" | "ts\h" | "ts`" | "ts`h" => 1,
+            "f" | "fy" | "th" | "h" | "hh" | "hy" | "C" | "x" => 2,
+            "s" | "sh" | "s\" | "s`" => 3,
+            _ => 0,
+        };
+        let is_vob = matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz");
+        for fi in fa..fb {
+            if uc > 0 { u_class[fi] = uc; }
+            if is_vob { stab_exclude[fi] = true; }
+        }
+    }
     let df = SAMPLE_RATE as f64 / N_FFT as f64;
 
     for fi in 0..n_frames {
@@ -785,7 +806,9 @@ fn analyze_and_pack_unit(
                 hp += amp * amp;
             }
             let hpwr = 0.5 * hp * (f * 4.0 / SAMPLE_RATE as f64);
-            hrms_dbs.push(10.0 * (hpwr + 1e-18).log10());
+            let hdb = 10.0 * (hpwr + 1e-18).log10();
+            hrms_dbs.push(hdb);
+            hrms_np_all[fi] = (hdb / 8.6858896) as f32;
         }
         spec64_all[fi] = sp;
     }
@@ -851,13 +874,16 @@ fn analyze_and_pack_unit(
         }
     }
 
-    // Calibrate harmonic RMS to 11-bank official R2 STD parity (-17.8 dB default) + clean unvoiced ceiling (-5.60 Np)
+    // Calibrate harmonic RMS to 11-bank official R2 STD parity (-17.8 dB + adaptive pitch-center comp)
+    // + per-class unvoiced ceilings + bidirectional voiced harmonic-RMS stabilizer!
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -17.8 + (target_dbfs - (-22.0));
+        let target_hdb = -17.8 + reg_comp_db + (target_dbfs - (-22.0));
+        let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.55 - 1.35).clamp(-3.5, 1.5);
+        let u_delta = (delta_np * 0.55 - 1.15).clamp(-3.5, 1.5);
+
         for fi in 0..n_frames {
             if sil_mask[fi] {
                 continue;
@@ -866,7 +892,83 @@ fn analyze_and_pack_unit(
                 for v in &mut spec64_all[fi] {
                     *v += delta_np;
                 }
-                // Adaptive 8-22 kHz studio air restoration (official 11-bank R2 STD = -49.4 dB rel 0-1 kHz)
+                hrms_np_all[fi] += delta_np;
+            } else {
+                for v in &mut spec64_all[fi] {
+                    *v += u_delta;
+                }
+                let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
+                match u_class[fi] {
+                    1 => {
+                        // Plosives: gently lift muffled bursts toward -6.40 Np (max +0.50 Np)
+                        let lift = (-6.40 - u_mean).clamp(0.0, 0.50);
+                        for v in &mut spec64_all[fi] { *v += lift; }
+                    }
+                    2 => {
+                        // Soft fricatives (f, th, h, C, x): cap harsh bursts below -6.80 Np + HF de-ess
+                        let cut = (-6.80 - u_mean).clamp(-1.40, 0.0);
+                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                            *v += cut - 0.60 * (k as f32 / 63.0);
+                        }
+                    }
+                    3 => {
+                        // Sibilants (s, sh): cap blasts below -6.20 Np + mild HF de-ess
+                        let cut = (-6.20 - u_mean).clamp(-1.20, 0.0);
+                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                            *v += cut - 0.40 * (k as f32 / 63.0);
+                        }
+                    }
+                    _ => {}
+                }
+                // Soft unvoiced knee (-5.90 Np)
+                let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
+                if u_mean2 > -5.90 {
+                    let u_lim = -5.90 + 0.40 * ((u_mean2 + 5.90) / 0.40).tanh();
+                    let u_att = u_lim - u_mean2;
+                    for v in &mut spec64_all[fi] { *v += u_att; }
+                }
+            }
+        }
+
+        // Bidirectional voiced harmonic-RMS stabilizer (31-frame local smooth, 45% pull, 15-frame gain smooth)
+        let mut h_fill = vec![target_hrms_np; n_frames];
+        let mut active_v = vec![false; n_frames];
+        for fi in 0..n_frames {
+            if v_mask[fi] && !sil_mask[fi] && !stab_exclude[fi] {
+                h_fill[fi] = hrms_np_all[fi];
+                if hrms_np_all[fi] > target_hrms_np - 2.07 {
+                    active_v[fi] = true;
+                }
+            }
+        }
+        let mut raw_corr = vec![0.0f32; n_frames];
+        for fi in 0..n_frames {
+            if active_v[fi] {
+                let lo = fi.saturating_sub(15);
+                let hi = (fi + 16).min(n_frames);
+                let h_sm: f32 = h_fill[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
+                raw_corr[fi] = ((target_hrms_np - h_sm) * 0.45).clamp(-0.48, 0.54);
+            }
+        }
+        for fi in 0..n_frames {
+            if active_v[fi] {
+                let lo = fi.saturating_sub(7);
+                let hi = (fi + 8).min(n_frames);
+                let c_sm: f32 = raw_corr[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
+                for v in &mut spec64_all[fi] { *v += c_sm; }
+                hrms_np_all[fi] += c_sm;
+            }
+        }
+        // Final soft voiced harmonic-RMS peak ceiling + adaptive 8-22 kHz studio air restoration
+        let fmt_knee = target_hrms_np + 0.10;
+        let fmt_head = 0.12f32;
+        for fi in 0..n_frames {
+            if v_mask[fi] && !sil_mask[fi] {
+                if hrms_np_all[fi] > fmt_knee {
+                    let lim = fmt_knee + fmt_head * ((hrms_np_all[fi] - fmt_knee) / fmt_head).tanh();
+                    let att = lim - hrms_np_all[fi];
+                    for v in &mut spec64_all[fi] { *v += att; }
+                }
                 let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
                 let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
                 let air_need = ((v_low - 5.75) - v_air).clamp(0.0, 1.85);
@@ -874,15 +976,6 @@ fn analyze_and_pack_unit(
                     for k in 42..64 {
                         let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
                         spec64_all[fi][k] += air_need * w;
-                    }
-                }
-            } else {
-                for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    let hf_deess = -0.45 * (k as f32 / 63.0);
-                    *v = (*v + u_delta + hf_deess).min(-5.60);
-                    if h_mask[fi] {
-                        let tilt = -1.10 * (k as f32 / 63.0);
-                        *v += -0.95 + tilt;
                     }
                 }
             }
@@ -1120,6 +1213,54 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     let mut built_groups: Vec<(String, f32, Vec<PackedUnit>)> = Vec::new();
     let mut ph_durs: HashMap<String, Vec<f64>> = HashMap::new();
 
+    // Pre-probe all active groups to compute bank-adaptive geometric-mean pitch center (ref_f0_hz)
+    let mut group_exp_f0s: Vec<Option<f64>> = Vec::with_capacity(active_groups.len());
+    for gname in &active_groups {
+        if let Some(smps) = work_proj.samples_by_group.get(gname) {
+            let step = (smps.len() / 15).max(1);
+            let mut probe_f0s: Vec<f32> = smps
+                .iter()
+                .step_by(step)
+                .take(15)
+                .filter_map(|s| {
+                    let x = load_wav_mono_44k(&s.wav_path).ok()?;
+                    let nf = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
+                    let mut vm = vec![false; nf];
+                    for (i, ph) in s.phonemes.iter().enumerate() {
+                        if *work_proj.voiced_map.get(ph).unwrap_or(&false) {
+                            let a = ((s.boundaries[i] / HOP_SEC).round() as usize).min(nf);
+                            let b = ((s.boundaries[i + 1] / HOP_SEC).round() as usize).min(nf);
+                            for fi in a..b {
+                                vm[fi] = true;
+                            }
+                        }
+                    }
+                    let f = estimate_f0_yin(&x, nf, &vm, 65.0, 1050.0);
+                    let mut v: Vec<f32> = f.into_iter().filter(|&v| v > 65.0).collect();
+                    if v.len() < 5 { return None; }
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    Some(v[v.len() / 2])
+                })
+                .collect();
+            probe_f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if probe_f0s.len() >= 3 {
+                group_exp_f0s.push(Some(probe_f0s[probe_f0s.len() / 2] as f64));
+            } else {
+                group_exp_f0s.push(None);
+            }
+        } else {
+            group_exp_f0s.push(None);
+        }
+    }
+    let valid_f0s: Vec<f64> = group_exp_f0s.iter().filter_map(|&x| x).filter(|&f| (65.0..=1000.0).contains(&f)).collect();
+    let ref_f0_hz: f64 = if !valid_f0s.is_empty() {
+        let log_mean: f64 = valid_f0s.iter().map(|f| f.ln()).sum::<f64>() / valid_f0s.len() as f64;
+        log_mean.exp()
+    } else {
+        293.66
+    };
+    log(format!("[Loudness] Adaptive bank pitch center = {ref_f0_hz:.1} Hz across {} pitch layer(s).", valid_f0s.len().max(1)));
+
     for (gi, gname) in active_groups.iter().enumerate() {
         let Some(smps) = work_proj.samples_by_group.get(gname) else { continue };
         for s in smps {
@@ -1131,46 +1272,21 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             }
         }
 
-        // Fast 15-WAV probe to lock group median F0
-        let step = (smps.len() / 15).max(1);
-        let mut probe_f0s: Vec<f32> = smps
-            .iter()
-            .step_by(step)
-            .take(15)
-            .filter_map(|s| {
-                let x = load_wav_mono_44k(&s.wav_path).ok()?;
-                let nf = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
-                let mut vm = vec![false; nf];
-                for (i, ph) in s.phonemes.iter().enumerate() {
-                    if *work_proj.voiced_map.get(ph).unwrap_or(&false) {
-                        let a = ((s.boundaries[i] / HOP_SEC).round() as usize).min(nf);
-                        let b = ((s.boundaries[i + 1] / HOP_SEC).round() as usize).min(nf);
-                        for fi in a..b {
-                            vm[fi] = true;
-                        }
-                    }
-                }
-                let f = estimate_f0_yin(&x, nf, &vm, 65.0, 1050.0);
-                let mut v: Vec<f32> = f.into_iter().filter(|&v| v > 65.0).collect();
-                if v.len() < 5 { return None; }
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                Some(v[v.len() / 2])
-            })
-            .collect();
-        probe_f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let exp_f0 = if probe_f0s.len() >= 3 {
-            let m = probe_f0s[probe_f0s.len() / 2] as f64;
+        let exp_f0 = group_exp_f0s[gi];
+        if let Some(m) = exp_f0 {
             log(format!("[{gname}] Locked YIN pitch window around group median {m:.1} Hz ({} WAVs via Rayon)", smps.len()));
-            Some(m)
+        }
+        let reg_comp_db = if let Some(m) = exp_f0 {
+            (-2.0 * (m / ref_f0_hz).log2()).clamp(-2.5, 2.5)
         } else {
-            None
+            0.0
         };
 
         let pitch_mode = cfg.pitch_mode;
         let run_pack = || -> Vec<PackedUnit> {
             smps.par_iter()
                 .filter_map(|s| {
-                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align).ok()
+                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align, reg_comp_db).ok()
                 })
                 .collect()
         };
