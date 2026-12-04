@@ -69,7 +69,7 @@ pub struct SilicaStudioApp {
     addon_profile_png: String,
     addon_background_png: String,
     addon_language: String,
-    addon_temp_dir: String,
+    addon_version: String,
     addon_export_sfpk: bool,
     addon_store_llsm: bool,
     addon_create_project: bool,
@@ -152,7 +152,7 @@ impl SilicaStudioApp {
             addon_profile_png: String::new(),
             addon_background_png: String::new(),
             addon_language: "auto".to_string(),
-            addon_temp_dir: String::new(),
+            addon_version: "100".to_string(),
             addon_export_sfpk: true,
             addon_store_llsm: false,
             addon_create_project: false,
@@ -785,17 +785,12 @@ impl SilicaStudioApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Temp Dir (opt):");
+                    ui.label("Version:");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.addon_temp_dir)
-                            .hint_text(r"Optional fast drive, e.g. D:\SilicaTemp")
-                            .desired_width(270.0),
+                        egui::TextEdit::singleline(&mut self.addon_version)
+                            .hint_text("100")
+                            .desired_width(120.0),
                     );
-                    if ui.button("Browse...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.addon_temp_dir = p.display().to_string();
-                        }
-                    }
                 });
 
                 ui.horizontal(|ui| {
@@ -834,7 +829,7 @@ impl SilicaStudioApp {
                         self.addon_profile_png.clone(),
                         self.addon_background_png.clone(),
                         self.addon_language.clone(),
-                        self.addon_temp_dir.clone(),
+                        self.addon_version.clone(),
                         self.addon_export_sfpk,
                         self.addon_store_llsm,
                         tx,

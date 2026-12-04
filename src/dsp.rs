@@ -693,17 +693,17 @@ fn analyze_and_pack_unit(
                 sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;
             }
             // 5-band SFM aperiodicity
-            for b in 0..5 {
-                let s0 = b * 204;
-                let s1 = s0 + 204;
+            let bap_edges: [(usize, usize); 5] = [(1, 140), (140, 279), (279, 465), (465, 743), (743, 1024)];
+            for (b, &(s0, s1)) in bap_edges.iter().enumerate() {
+                let cnt = (s1 - s0) as f64;
                 let mut log_s = 0.0f64;
                 let mut ari = 0.0f64;
-                for &v in &pwr[s0..s1] {
-                    let vf = (v as f64).max(1e-20);
-                    log_s += vf.ln();
-                    ari += vf;
+                for k in s0..s1 {
+                    let pv = (pwr[k] as f64).max(1e-20);
+                    log_s += pv.ln();
+                    ari += pv;
                 }
-                let sfm = ((log_s / 204.0).exp() / (ari / 204.0).max(1e-20)).clamp(0.0, 1.0) as f32;
+                let sfm = ((log_s / cnt).exp() / (ari / cnt).max(1e-20)).clamp(0.0, 1.0) as f32;
                 bap5_all[fi][b] = sfm.max(bap_floor[b]).min(bap_ceil[b]);
             }
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;

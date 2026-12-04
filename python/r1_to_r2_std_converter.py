@@ -2117,7 +2117,7 @@ def build_root_config_x91(
         *pt_rows,
         (1, "dur_offset_svwl", _fval("dur_offset_svwl", [0.25])),
         (1, "concat_reg_warp", _fval("concat_reg_warp", [1.0])),
-        (1, "concat_reg_fade", [0.5] if use_enc_only else ([0.45] if donor_cfg is None else _fval("concat_reg_fade", [0.25]))),
+        (1, "concat_reg_fade", [0.30] if use_enc_only else ([0.30] if donor_cfg is None else _fval("concat_reg_fade", [0.25]))),
         (2, "concat_force_ct", [1] if (use_enc_only or donor_cfg is None) else _ival("concat_force_ct", [0])),
         (0, "ude_ensemble", [str(i) for i in range(5)]),
         (0, "ude_arch", ["factorized"]),
@@ -2126,7 +2126,7 @@ def build_root_config_x91(
         (1, "res_db_floor", _fval("res_db_floor", [-24.0])),
         (0, "unitsynth", unitsynth_vals),
         *([] if use_enc_only else embd_rows),
-        *([(1, "pf_eq_voiced", [0.0, 0.0, 6000.0, 0.0, 8000.0, -3.0, 24000.0, -3.0]),
+        *([(1, "pf_eq_voiced", [0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5]),
            (1, "pf_eq_unvoiced", [0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0])] if use_enc_only else []),
     ]
     return encode_feff_table(rows)

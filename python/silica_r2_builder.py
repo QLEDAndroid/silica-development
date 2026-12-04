@@ -273,7 +273,7 @@ def load_svdb_project(project_dir: Path) -> ProjectSpec:
 
 _HANN_2048 = np.hanning(N_FFT).astype(np.float32)
 _HANN_W2 = float(np.sum(_HANN_2048.astype(np.float64) ** 2))
-_VOCAL_BAP_FLOOR = np.array([0.015, 0.16, 0.52, 0.80, 0.95], dtype=np.float32)
+_VOCAL_BAP_FLOOR = np.array([0.010, 0.06, 0.22, 0.55, 0.85], dtype=np.float32)
 
 
 def _is_phone_voiced(phone: str, voiced_map: Dict[str, bool]) -> bool:
@@ -615,15 +615,18 @@ def analyze_wav_to_features(
         env_v = np.exp(np.clip(log_env, np.float32(-22.0), np.float32(10.0)))
         spec_psd[v_idx] = env_v
 
-        # Clean 2048-pt Hann 5-band Spectral Flatness aperiodicity (avoids 3*T0 mainlobe noise inflation in 4-8 kHz!)
-        p_bands_hi = pwr_hi[v_idx, :1020].reshape(-1, 5, 204)
-        sfm = np.clip(
-            np.exp(np.mean(np.log(np.maximum(p_bands_hi, np.float32(1e-20))), axis=2))
-            / np.maximum(np.mean(p_bands_hi, axis=2), np.float32(1e-20)),
-            np.float32(0.0),
-            np.float32(1.0),
-        )
-        _vocal_bap_ceil = np.array([0.10, 0.40, 0.82, 0.94, 0.99], dtype=np.float32)
+        # True libllsm2 channel-aligned 5-band Spectral Flatness aperiodicity:
+        # [0-3 kHz, 3-6 kHz, 6-10 kHz, 10-16 kHz, 16-22 kHz] matching voc_chanfreq=[3k, 6k, 10k]
+        _bap_edges = ((1, 140), (140, 279), (279, 465), (465, 743), (743, 1024))
+        sfm = np.empty((len(v_idx), 5), dtype=np.float32)
+        for _bi, (_b0, _b1) in enumerate(_bap_edges):
+            _pb = np.maximum(pwr_hi[v_idx, _b0:_b1], np.float32(1e-20))
+            sfm[:, _bi] = np.clip(
+                np.exp(np.mean(np.log(_pb), axis=1)) / np.maximum(np.mean(_pb, axis=1), np.float32(1e-20)),
+                np.float32(0.0),
+                np.float32(1.0),
+            )
+        _vocal_bap_ceil = np.array([0.08, 0.30, 0.65, 0.88, 0.98], dtype=np.float32)
         bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
 
         # Vectorized glottal Rd in natural singing range [0.85, 1.15] across all registers
@@ -644,49 +647,41 @@ def analyze_wav_to_features(
     log_spec = np.float32(0.5) * np.log(np.maximum(spec_psd, np.float32(1e-30)))
     spec64 = (log_spec @ proj_spec64).astype(np.float32)
 
-    # Light 3-frame [0.2, 0.6, 0.2] temporal smoothing across contiguous voiced frames
-    # eliminates single-frame STFT warble/glitches on spec64, bap5, and rd.
-    if n_frames >= 5:
-        v5 = v_mask[:-4] & v_mask[1:-3] & v_mask[2:-2] & v_mask[3:-1] & v_mask[4:]
-        if np.any(v5):
-            idx5 = np.flatnonzero(v5) + 2
+    # Phoneme-boundary-preserving 3-frame [0.15, 0.70, 0.15] temporal smoothing strictly within
+    # interior frames of the same phoneme: eliminates single-frame STFT warble while keeping
+    # consonant attacks and phoneme formant transitions razor-sharp (matching official R2 STD).
+    if n_frames >= 3:
+        _seg_id = np.full(n_frames, -1, dtype=np.int32)
+        for _si, _ph in enumerate(phonemes):
+            _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+            _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+            if _fb > _fa:
+                _seg_id[_fa:_fb] = _si
+        both_v = (
+            v_mask[:-2] & v_mask[1:-1] & v_mask[2:]
+            & (_seg_id[:-2] >= 0)
+            & (_seg_id[:-2] == _seg_id[1:-1])
+            & (_seg_id[1:-1] == _seg_id[2:])
+        )
+        if np.any(both_v):
+            idx_s = np.flatnonzero(both_v) + 1
             sp_orig = spec64.copy()
             bp_orig = bap5.copy()
             rd_orig = rd.copy()
-            spec64[idx5] = (
-                np.float32(0.10) * sp_orig[idx5 - 2]
-                + np.float32(0.20) * sp_orig[idx5 - 1]
-                + np.float32(0.40) * sp_orig[idx5]
-                + np.float32(0.20) * sp_orig[idx5 + 1]
-                + np.float32(0.10) * sp_orig[idx5 + 2]
+            spec64[idx_s] = (
+                np.float32(0.15) * sp_orig[idx_s - 1]
+                + np.float32(0.70) * sp_orig[idx_s]
+                + np.float32(0.15) * sp_orig[idx_s + 1]
             )
-            bap5[idx5] = (
-                np.float32(0.10) * bp_orig[idx5 - 2]
-                + np.float32(0.20) * bp_orig[idx5 - 1]
-                + np.float32(0.40) * bp_orig[idx5]
-                + np.float32(0.20) * bp_orig[idx5 + 1]
-                + np.float32(0.10) * bp_orig[idx5 + 2]
-            )
-            rd[idx5] = (
-                np.float32(0.10) * rd_orig[idx5 - 2]
-                + np.float32(0.20) * rd_orig[idx5 - 1]
-                + np.float32(0.40) * rd_orig[idx5]
-                + np.float32(0.20) * rd_orig[idx5 + 1]
-                + np.float32(0.10) * rd_orig[idx5 + 2]
-            )
-    if n_frames >= 3:
-        both_v = v_mask[:-2] & v_mask[1:-1] & v_mask[2:]
-        if np.any(both_v):
-            idx_s = np.flatnonzero(both_v) + 1
             bap5[idx_s] = (
-                np.float32(0.20) * bap5[idx_s - 1]
-                + np.float32(0.60) * bap5[idx_s]
-                + np.float32(0.20) * bap5[idx_s + 1]
+                np.float32(0.20) * bp_orig[idx_s - 1]
+                + np.float32(0.60) * bp_orig[idx_s]
+                + np.float32(0.20) * bp_orig[idx_s + 1]
             )
             rd[idx_s] = (
-                np.float32(0.20) * rd[idx_s - 1]
-                + np.float32(0.60) * rd[idx_s]
-                + np.float32(0.20) * rd[idx_s + 1]
+                np.float32(0.20) * rd_orig[idx_s - 1]
+                + np.float32(0.60) * rd_orig[idx_s]
+                + np.float32(0.20) * rd_orig[idx_s + 1]
             )
 
     # 5. Exact Synthesized Harmonic-RMS Loudness Calibration (libllsm2 physics-exact!):
@@ -848,7 +843,7 @@ def analyze_wav_to_features(
             # Gentle 55% bidirectional pull toward target_hrms_np, clamped to [-4.5 dB, +5.0 dB] ([-0.52, +0.58] Np)
             _raw_corr = np.where(
                 _active_v,
-                np.clip((_target_hrms_np - _h_sm) * np.float32(0.55), np.float32(-0.52), np.float32(0.58)),
+                np.clip((_target_hrms_np - _h_sm) * np.float32(0.45), np.float32(-0.48), np.float32(0.54)),
                 np.float32(0.0),
             ).astype(np.float32)
             # Smooth gain curve across 75ms (15 frames) for zero vibrato pumping
@@ -869,10 +864,10 @@ def analyze_wav_to_features(
         hrms_np_all = hrms_np_all + fmt_att
         frame_gain_np = frame_gain_np + fmt_att
 
-    # Gentle voiced HF shelf above ~4.5 kHz (Mel bins 28..63) to tame C5-F5 belt harshness/buzz without dulling consonants
+    # Light voiced HF shelf above ~7.5 kHz (Mel bins 40..63, -1.0 dB) preserves 4-8 kHz studio clarity
     if np.any(v_mask):
         _hf_shelf = np.zeros(64, dtype=np.float32)
-        _hf_shelf[28:] = np.linspace(0.0, -0.35, 64 - 28, dtype=np.float32)
+        _hf_shelf[40:] = np.linspace(0.0, -0.12, 64 - 40, dtype=np.float32)
         spec64[v_mask] += _hf_shelf[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
@@ -2162,6 +2157,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 import pack_sfpk as _psfpk
                 sfpk_res = _psfpk.pack_sfpk(
                     nofs_path=Path(args.output),
+                    version_override=args.version,
                     profile_path=Path(args.profile) if args.profile else None,
                     background_path=Path(args.background) if args.background else None,
                     assets_dir=Path(args.assets_dir) if args.assets_dir else Path(args.project),

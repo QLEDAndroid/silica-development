@@ -733,6 +733,7 @@ fn op_run_addon(
     profile_png: String,
     background_png: String,
     language: String,
+    version: String,
     export_sfpk: bool,
     store_llsm: bool,
     stream_logs: bool,
@@ -750,11 +751,6 @@ fn op_run_addon(
         .cloned()
         .ok_or_else(|| format!("Mode '{}' not found in addon '{}'.", mode_id, addon_id))?;
 
-    let temp_dir = std::env::temp_dir()
-        .join("silica_cli_addon_tmp")
-        .to_string_lossy()
-        .to_string();
-
     let (tx, rx) = mpsc::channel();
     addons::run_addon_async(
         addon,
@@ -766,7 +762,7 @@ fn op_run_addon(
         profile_png,
         background_png,
         language,
-        temp_dir,
+        version,
         export_sfpk,
         store_llsm,
         tx,
@@ -943,13 +939,14 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
     match sub {
         "list" => Ok(op_list_addons()),
         "run" => {
-            let pos = positional_args(rest, &["--input", "--out", "--name", "--vendor", "--profile", "--background", "--language"]);
+            let pos = positional_args(rest, &["--input", "--out", "--name", "--version", "--vendor", "--profile", "--background", "--language"]);
             if pos.len() < 2 {
                 return Err("Usage: silica-cli addons run <addon_id> <mode_id> --input <path> --out <output.nofs> --name <str>".into());
             }
             let input = flag_val(rest, "--input").ok_or("Missing --input")?;
             let out = flag_val(rest, "--out").ok_or("Missing --out")?;
             let name = flag_val(rest, "--name").ok_or("Missing --name")?;
+            let version = flag_val(rest, "--version").unwrap_or_else(|| "100".into());
             let vendor = flag_val(rest, "--vendor").unwrap_or_else(|| "Silica Creator".into());
             let profile = flag_val(rest, "--profile").unwrap_or_default();
             let bg = flag_val(rest, "--background").unwrap_or_default();
@@ -964,6 +961,7 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
                 profile,
                 bg,
                 lang,
+                version,
                 !has_flag(rest, "--no-sfpk"),
                 has_flag(rest, "--hq"),
                 stream_logs,
@@ -1293,6 +1291,10 @@ fn mcp_tools_schema() -> Value {
                     "input_path": { "type": "string" },
                     "output_nofs": { "type": "string" },
                     "voice_name": { "type": "string" },
+                    "version": { "type": "string" },
+                    "vendor": { "type": "string" },
+                    "profile_png": { "type": "string" },
+                    "background_png": { "type": "string" },
                     "language": { "type": "string" },
                     "export_sfpk": { "type": "boolean" },
                     "store_llsm": { "type": "boolean" }
@@ -1450,6 +1452,11 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
             args.get("language")
                 .and_then(|v| v.as_str())
                 .unwrap_or("japanese")
+                .to_string(),
+            args.get("version")
+                .or_else(|| args.get("voice_version"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("100")
                 .to_string(),
             args.get("export_sfpk").and_then(|v| v.as_bool()).unwrap_or(true),
             args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),

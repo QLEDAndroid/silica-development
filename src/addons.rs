@@ -340,7 +340,7 @@ pub fn run_addon_async(
     profile_png: String,
     background_png: String,
     language: String,
-    temp_dir: String,
+    version: String,
     export_sfpk: bool,
     store_llsm: bool,
     tx: Sender<AddonEvent>,
@@ -370,12 +370,8 @@ pub fn run_addon_async(
         if !language.trim().is_empty() {
             cmd.arg("--language").arg(language.trim());
         }
-        if !temp_dir.trim().is_empty() {
-            let _ = std::fs::create_dir_all(temp_dir.trim());
-            cmd.env("TEMP", temp_dir.trim())
-                .env("TMP", temp_dir.trim())
-                .env("TMPDIR", temp_dir.trim());
-        }
+        let ver = if version.trim().is_empty() { "100" } else { version.trim() };
+        cmd.arg("--version").arg(ver);
         for a in &mode.extra_args {
             cmd.arg(a);
         }

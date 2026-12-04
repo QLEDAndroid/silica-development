@@ -401,7 +401,7 @@ pub fn build_root_config_x91(
         FeffRow::Str("pt_model".into(), pt_flat),
         FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
         FeffRow::F64("concat_reg_warp".into(), vec![1.0]),
-        FeffRow::F64("concat_reg_fade".into(), vec![0.5]),
+        FeffRow::F64("concat_reg_fade".into(), vec![0.30]),
         FeffRow::I32("concat_force_ct".into(), vec![1]),
         FeffRow::Str(
             "ude_ensemble".into(),
@@ -419,7 +419,7 @@ pub fn build_root_config_x91(
                 vec!["dir_enc_fwd".into(), "dir_enc_bwd".into()]
             },
         ),
-        FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 6000.0, 0.0, 8000.0, -3.0, 24000.0, -3.0]),
+        FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5]),
         FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
     ]);
     if !use_enc_only {
