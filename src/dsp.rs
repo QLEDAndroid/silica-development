@@ -646,6 +646,8 @@ fn analyze_and_pack_unit(
     // STFT + CheapTrick-smoothed 64-dim Mel-DCT + 5-band SFM bap5
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(N_FFT);
+    let ifft = planner.plan_fft_inverse(N_FFT);
+    let mut cep_buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
     let win: Vec<f32> = (0..N_FFT)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N_FFT as f32).cos())
         .collect();
@@ -692,6 +694,47 @@ fn analyze_and_pack_unit(
                 let b = (i + hw + 1).min(1025);
                 sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;
             }
+            // Fill sub-F0 bins (0..f0) with H1 envelope level so low notes keep full bass warmth
+            let f0_b = ((f / df).round() as usize).clamp(1, 1024);
+            let h1_lvl = sm[f0_b];
+            for i in 0..f0_b {
+                sm[i] = h1_lvl;
+            }
+            // Stage 2: Per-frame WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09, q*f0 < 0.75)
+            // Removes source-pitch harmonic comb ripples so pitch-shifted notes never sound metallic/buzzy!
+            for i in 0..1025 {
+                let lp = sm[i].max(1e-12).ln().max(-20.0);
+                cep_buf[i] = Complex::new(lp, 0.0);
+            }
+            for i in 1..1024 {
+                cep_buf[N_FFT - i] = cep_buf[i];
+            }
+            ifft.process(&mut cep_buf);
+            let inv_n = 1.0f32 / N_FFT as f32;
+            let f0_lift = (f as f32).max(150.0);
+            for q in 0..1025 {
+                let q_arg = f0_lift * (q as f32 / SAMPLE_RATE as f32);
+                let w = if q_arg < 0.75 {
+                    let sinc = if q_arg.abs() < 1e-6 {
+                        1.0f32
+                    } else {
+                        let x_pi = std::f32::consts::PI * q_arg;
+                        x_pi.sin() / x_pi
+                    };
+                    sinc * (1.18 - 0.18 * (2.0 * std::f32::consts::PI * q_arg).cos())
+                } else {
+                    0.0f32
+                };
+                let v = cep_buf[q].re * inv_n * w;
+                cep_buf[q] = Complex::new(v, 0.0);
+                if q > 0 && q < 1024 {
+                    cep_buf[N_FFT - q] = Complex::new(v, 0.0);
+                }
+            }
+            fft.process(&mut cep_buf);
+            for i in 0..1025 {
+                sm[i] = cep_buf[i].re.clamp(-22.0, 10.0).exp();
+            }
             // 5-band SFM aperiodicity
             let bap_edges: [(usize, usize); 5] = [(1, 140), (140, 279), (279, 465), (465, 743), (743, 1024)];
             for (b, &(s0, s1)) in bap_edges.iter().enumerate() {
@@ -709,7 +752,8 @@ fn analyze_and_pack_unit(
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
             let tilt_db = 10.0 * (low_e / mid_e).log10();
-            rd_all[fi] = (0.98 + 0.012 * tilt_db.max(0.0)).clamp(0.95, 1.28);
+            let low_f0_warmth = ((230.0 - f as f32) / 90.0).clamp(0.0, 1.0) * 0.14;
+            rd_all[fi] = (0.88 + low_f0_warmth + 0.010 * tilt_db.max(0.0)).clamp(0.85, 1.15);
         }
 
         // Project 0.5 * ln(sm) onto 64 Mel bins
