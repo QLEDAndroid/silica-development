@@ -1409,8 +1409,8 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             explicit_vc.insert(t.to_string());
         }
     }
-    // (final_group_label, pitch_label, median_f0, is_vocal_mode, units)
-    let mut built_groups: Vec<(String, String, f32, bool, Vec<PackedUnit>)> = Vec::new();
+    // (final_group_dir, display_label, pitch_label, median_f0, is_voice_color, units)
+    let mut built_groups: Vec<(String, String, String, f32, bool, Vec<PackedUnit>)> = Vec::new();
     let mut ph_durs: HashMap<String, Vec<f64>> = HashMap::new();
 
     // Pre-probe all active groups to compute bank-adaptive geometric-mean pitch center (ref_f0_hz)
@@ -1653,55 +1653,66 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             auto_p.clone()
         };
         let is_vc_final = is_vc || crate::project::is_group_vocal_mode(&final_group_label, &explicit_vc);
-        let role_tag = if is_vc_final { " [Vocal Mode]" } else { "" };
+        let display_label = work_proj
+            .group_aliases
+            .get(gname)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| final_group_label.clone());
+        let role_tag = if is_vc_final { " [Voice Color]" } else { "" };
+        let alias_tag = if display_label != final_group_label {
+            format!(" as alias '{display_label}'")
+        } else {
+            String::new()
+        };
         log(format!(
-            "[{gname}] Analyzed {} units -> group '{}' ({g_med:.1} Hz, pitch {auto_p}){role_tag}",
+            "[{gname}] Analyzed {} units -> group '{}'{alias_tag} ({g_med:.1} Hz, pitch {auto_p}){role_tag}",
             units.len(),
             final_group_label
         ));
-        built_groups.push((final_group_label, auto_p, g_med, is_vc_final, units));
+        built_groups.push((final_group_label, display_label, auto_p, g_med, is_vc_final, units));
         let _ = tx.send(BuildEvent::Progress((gi + 1) as f32 / total_groups as f32 * 0.85));
     }
 
-    // Sort: base pitch layers first (low -> high), then each vocal mode family (low -> high)
+    // Sort: base pitch layers first (low -> high), then each voice color family (low -> high)
     built_groups.sort_by(|a, b| {
-        let fam_a = if a.3 {
-            a.0.split_once('_').map(|(p, _)| p).unwrap_or(&a.0).to_ascii_uppercase()
+        let fam_a = if a.4 {
+            a.1.split_once('_').map(|(p, _)| p).unwrap_or(&a.1).to_ascii_uppercase()
         } else {
             String::new()
         };
-        let fam_b = if b.3 {
-            b.0.split_once('_').map(|(p, _)| p).unwrap_or(&b.0).to_ascii_uppercase()
+        let fam_b = if b.4 {
+            b.1.split_once('_').map(|(p, _)| p).unwrap_or(&b.1).to_ascii_uppercase()
         } else {
             String::new()
         };
-        (a.3, fam_a, pitch_midi(&a.1)).cmp(&(b.3, fam_b, pitch_midi(&b.1)))
+        (a.4, fam_a, pitch_midi(&a.2)).cmp(&(b.4, fam_b, pitch_midi(&b.2)))
     });
-    let mut merged_groups: Vec<(String, String, f32, bool, Vec<PackedUnit>)> = Vec::new();
-    for (lbl, p, hz, is_vc, mut units) in built_groups {
+    let mut merged_groups: Vec<(String, String, String, f32, bool, Vec<PackedUnit>)> = Vec::new();
+    for (dir_n, disp_l, p, hz, is_vc, mut units) in built_groups {
         if let Some(last) = merged_groups.last_mut() {
-            if last.0 == lbl && last.3 == is_vc {
-                let n0 = last.4.len().max(1) as f32;
+            if last.0 == dir_n && last.1 == disp_l && last.4 == is_vc {
+                let n0 = last.5.len().max(1) as f32;
                 let n1 = units.len().max(1) as f32;
-                last.2 = (last.2 * n0 + hz * n1) / (n0 + n1);
-                last.4.append(&mut units);
-                log(format!("[{lbl}] Merged duplicate auto-detected pitch layer into single '{lbl}' group."));
+                last.3 = (last.3 * n0 + hz * n1) / (n0 + n1);
+                last.5.append(&mut units);
+                log(format!("[{disp_l}] Merged duplicate auto-detected pitch layer into single '{disp_l}' group."));
                 continue;
             }
         }
-        merged_groups.push((lbl, p, hz, is_vc, units));
+        merged_groups.push((dir_n, disp_l, p, hz, is_vc, units));
     }
     let mut built_groups = merged_groups;
 
-    // Nearest-neighbor cross-group diphone backfill (strictly within matching base/vocal-mode family)
+    // Nearest-neighbor cross-group diphone backfill (strictly within matching base/voice-color family)
     if built_groups.len() > 1 {
         let mut family_keys: Vec<String> = Vec::with_capacity(built_groups.len());
         let mut group_sets: Vec<HashSet<(String, String)>> = Vec::with_capacity(built_groups.len());
         let mut group_midis: Vec<i32> = Vec::with_capacity(built_groups.len());
         let mut fam_all_diphones: HashMap<String, HashSet<(String, String)>> = HashMap::new();
-        for (lbl, p, _, is_vc, units) in &built_groups {
+        for (_dir_n, disp_l, p, _, is_vc, units) in &built_groups {
             let fkey = if *is_vc {
-                format!("VC:{}", lbl.split_once('_').map(|(pre, _)| pre).unwrap_or(lbl).to_ascii_uppercase())
+                format!("VC:{}", disp_l.split_once('_').map(|(pre, _)| pre).unwrap_or(disp_l).to_ascii_uppercase())
             } else {
                 "__BASE__".to_string()
             };
@@ -1743,7 +1754,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     continue;
                 }
                 'find_donor: for &nb in &neighbors {
-                    if let Some(unit) = built_groups[nb].4.iter().find(|u| u.diphones.contains(&dp)) {
+                    if let Some(unit) = built_groups[nb].5.iter().find(|u| u.diphones.contains(&dp)) {
                         for u_dp in &unit.diphones {
                             covered_now.insert(u_dp.clone());
                         }
@@ -1756,30 +1767,32 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         for i in 0..built_groups.len() {
             if !borrowed_per_group[i].is_empty() {
                 let n_b = borrowed_per_group[i].len();
-                let p_lbl = built_groups[i].0.clone();
-                built_groups[i].4.append(&mut borrowed_per_group[i]);
+                let p_lbl = built_groups[i].1.clone();
+                built_groups[i].5.append(&mut borrowed_per_group[i]);
                 log(format!("[{p_lbl}] Nearest-neighbor backfill: borrowed {n_b} real unit(s) from closest pitch neighbor."));
             }
         }
     }
 
     let mut group_names = Vec::new();
+    let mut group_labels = Vec::new();
     let mut pitch_names = Vec::new();
     let mut group_f0s = Vec::new();
     let mut base_pitch_groups = Vec::new();
     let mut voice_color_groups = Vec::new();
-    for (lbl, p, hz, is_vc, _) in &built_groups {
-        group_names.push(lbl.clone());
+    for (dir_n, disp_l, p, hz, is_vc, _) in &built_groups {
+        group_names.push(dir_n.clone());
+        group_labels.push(disp_l.clone());
         pitch_names.push(p.clone());
         group_f0s.push(*hz);
         if *is_vc {
-            voice_color_groups.push(lbl.clone());
+            voice_color_groups.push(disp_l.clone());
         } else {
-            base_pitch_groups.push(lbl.clone());
+            base_pitch_groups.push(disp_l.clone());
         }
     }
     if base_pitch_groups.is_empty() {
-        base_pitch_groups = group_names.clone();
+        base_pitch_groups = group_labels.clone();
         voice_color_groups.clear();
     }
     if !voice_color_groups.is_empty() {
@@ -1796,6 +1809,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         &work_proj.language,
         &work_proj.phoneset,
         &group_names,
+        &group_labels,
         &pitch_names,
         &voice_color_groups,
         HOP_SAMPLES,
@@ -1851,7 +1865,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
 
     let mut total_units = 0usize;
     let mut total_frames = 0usize;
-    for (g_idx, (_, _, _, _, units)) in built_groups.into_iter().enumerate() {
+    for (g_idx, (_, _, _, _, _, units)) in built_groups.into_iter().enumerate() {
         let g_name = &group_names[g_idx];
         let u_names: Vec<String> = (0..units.len()).map(|i| i.to_string()).collect();
         let mut cat_k = g_name.as_bytes().to_vec();

@@ -303,6 +303,7 @@ pub fn build_root_config_x91(
     language: &str,
     phoneset: &str,
     group_names: &[String],
+    group_labels: &[String],
     pitch_names: &[String],
     voice_color_groups: &[String],
     hop_samples: usize,
@@ -311,21 +312,28 @@ pub fn build_root_config_x91(
 ) -> Vec<u8> {
     let vc_set: std::collections::HashSet<&str> =
         voice_color_groups.iter().map(|s| s.as_str()).collect();
+    let mut all_labels: Vec<String> = Vec::with_capacity(group_names.len());
     let mut base_group_labels: Vec<String> = Vec::new();
     let mut group_mapdir_flat = Vec::new();
     let mut pt_flat = Vec::new();
     let mut pitch_map_rows = Vec::new();
 
     for (g_idx, (g_dir, p_str)) in group_names.iter().zip(pitch_names.iter()).enumerate() {
-        if !vc_set.contains(g_dir.as_str()) {
-            base_group_labels.push(g_dir.clone());
+        let g_lbl = group_labels
+            .get(g_idx)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| g_dir.clone());
+        all_labels.push(g_lbl.clone());
+        if !vc_set.contains(g_lbl.as_str()) && !vc_set.contains(g_dir.as_str()) {
+            base_group_labels.push(g_lbl.clone());
         }
-        group_mapdir_flat.push(g_dir.clone());
+        group_mapdir_flat.push(g_lbl.clone());
         group_mapdir_flat.push(g_dir.clone());
         group_mapdir_flat.push(String::new());
 
         let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
-        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), canon_p.clone()]));
+        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), canon_p.clone()]));
         if let Some(alt) = match canon_p.get(0..2) {
             Some("C#") => Some(format!("Db{}", &canon_p[2..])),
             Some("D#") => Some(format!("Eb{}", &canon_p[2..])),
@@ -334,22 +342,26 @@ pub fn build_root_config_x91(
             Some("A#") => Some(format!("Bb{}", &canon_p[2..])),
             _ => None,
         } {
-            pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_dir.clone(), alt]));
+            pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), alt]));
         }
 
-        pt_flat.push(g_dir.clone());
+        pt_flat.push(g_lbl.clone());
         pt_flat.push(format!("pt_model_{g_idx}"));
+        if g_dir != &g_lbl {
+            pt_flat.push(g_dir.clone());
+            pt_flat.push(format!("pt_model_{g_idx}"));
+        }
     }
 
     if base_group_labels.is_empty() {
-        base_group_labels = group_names.to_vec();
+        base_group_labels = all_labels.clone();
     }
     let default_group = base_group_labels
         .get(base_group_labels.len() / 2)
         .cloned()
         .unwrap_or_else(|| "C4".to_string());
 
-    let group_priority = if group_names.len() <= 1 {
+    let group_priority = if all_labels.len() <= 1 {
         Vec::new()
     } else {
         let c_idx = base_group_labels
@@ -365,7 +377,7 @@ pub fn build_root_config_x91(
                 pri.push(base_group_labels[c_idx - step].clone());
             }
         }
-        for g in group_names {
+        for g in &all_labels {
             if !pri.contains(g) {
                 pri.push(g.clone());
             }
@@ -438,11 +450,17 @@ pub fn build_root_config_x91(
         FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
     ]);
     if !use_enc_only {
-        for (g_idx, g_dir) in group_names.iter().enumerate() {
+        for (g_idx, (g_dir, g_lbl)) in group_names.iter().zip(all_labels.iter()).enumerate() {
             rows.push(FeffRow::Str(
                 "unitsynth_embd".into(),
-                vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
+                vec![g_lbl.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
             ));
+            if g_dir != g_lbl {
+                rows.push(FeffRow::Str(
+                    "unitsynth_embd".into(),
+                    vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
+                ));
+            }
         }
     }
 

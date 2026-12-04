@@ -26,6 +26,8 @@ pub struct SubLibraryDef {
     pub is_default: bool,
     #[serde(default)]
     pub is_vocal_mode: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,7 @@ pub struct VoiceProject {
     pub groups_order: Vec<String>,
     pub samples_by_group: BTreeMap<String, Vec<AnnotatedSample>>,
     pub vocal_mode_groups: HashSet<String>,
+    pub group_aliases: HashMap<String, String>,
 }
 
 pub fn is_group_vocal_mode(group_name: &str, explicit_vc: &HashSet<String>) -> bool {
@@ -303,6 +306,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     let mut manifest_profile: Option<String> = None;
     let mut manifest_bg: Option<String> = None;
     let mut vocal_mode_groups: HashSet<String> = HashSet::new();
+    let mut group_aliases: HashMap<String, String> = HashMap::new();
     if let Some(mp) = s5db_path {
         let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read project manifest: {e}"))?;
         if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
@@ -335,8 +339,18 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
                 }
             }
             for sl in man.sub_libraries {
-                if sl.is_vocal_mode && !sl.name.trim().is_empty() {
-                    vocal_mode_groups.insert(sl.name.trim().to_string());
+                let sname = sl.name.trim().to_string();
+                if sname.is_empty() {
+                    continue;
+                }
+                if sl.is_vocal_mode {
+                    vocal_mode_groups.insert(sname.clone());
+                }
+                if let Some(al) = sl.alias {
+                    let al_t = al.trim().to_string();
+                    if !al_t.is_empty() {
+                        group_aliases.insert(sname, al_t);
+                    }
                 }
             }
         }
@@ -449,6 +463,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
         groups_order,
         samples_by_group,
         vocal_mode_groups,
+        group_aliases,
     })
 }
 
@@ -671,6 +686,7 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         groups_order: vec![default_group],
         samples_by_group,
         vocal_mode_groups: HashSet::new(),
+        group_aliases: HashMap::new(),
     })
 }
 
@@ -719,6 +735,7 @@ pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
                 "pitch": g,
                 "is_default": (g == &default_name),
                 "is_vocal_mode": project.vocal_mode_groups.contains(g),
+                "alias": project.group_aliases.get(g).cloned().unwrap_or_default(),
             })
         })
         .collect();
@@ -756,6 +773,56 @@ pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
     });
     fs::write(&out_path, serde_json::to_string_pretty(&meta).unwrap_or_default())
         .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))
+}
+
+pub fn rename_project_group(
+    project: &mut VoiceProject,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let old_t = old_name.trim();
+    let new_t = new_name.trim();
+    if old_t.is_empty() || new_t.is_empty() || old_t == new_t {
+        return Ok(());
+    }
+    if project.groups_order.iter().any(|g| g == new_t) {
+        return Err(format!("Group '{new_t}' already exists."));
+    }
+    let wav_root = if project.root_dir.join("wav").is_dir() {
+        project.root_dir.join("wav")
+    } else {
+        project.root_dir.clone()
+    };
+    let old_dir = wav_root.join(old_t);
+    let new_dir = wav_root.join(new_t);
+    if old_dir.is_dir() {
+        fs::rename(&old_dir, &new_dir)
+            .map_err(|e| format!("Failed to rename folder '{}' -> '{}': {e}", old_t, new_t))?;
+    }
+    for g in &mut project.groups_order {
+        if g == old_t {
+            *g = new_t.to_string();
+        }
+    }
+    if let Some(mut smps) = project.samples_by_group.remove(old_t) {
+        for s in &mut smps {
+            s.group_name = new_t.to_string();
+            if let Some(fnm) = s.wav_path.file_name() {
+                s.wav_path = new_dir.join(fnm);
+            }
+            if let Some(fnm) = s.ann_path.file_name() {
+                s.ann_path = new_dir.join(fnm);
+            }
+        }
+        project.samples_by_group.insert(new_t.to_string(), smps);
+    }
+    if project.vocal_mode_groups.remove(old_t) {
+        project.vocal_mode_groups.insert(new_t.to_string());
+    }
+    if let Some(al) = project.group_aliases.remove(old_t) {
+        project.group_aliases.insert(new_t.to_string(), al);
+    }
+    save_project_manifest(project)
 }
 
 pub fn draft_phonemes_from_stem(stem: &str) -> Vec<String> {

@@ -112,6 +112,7 @@ class ProjectSpec:
     groups_order: List[str] = field(default_factory=list)
     samples_by_group: Dict[str, List[AnnotatedSample]] = field(default_factory=dict)
     vocal_mode_groups: List[str] = field(default_factory=list)
+    group_aliases: Dict[str, str] = field(default_factory=dict)
 
 
 # =============================================================================
@@ -226,6 +227,9 @@ def load_svdb_project(project_dir: Path) -> ProjectSpec:
                 spec.groups_order.append(gn)
             if gn and bool(sl.get("is_vocal_mode", False)) and gn not in spec.vocal_mode_groups:
                 spec.vocal_mode_groups.append(gn)
+            al = str(sl.get("alias", "") or "").strip()
+            if gn and al:
+                spec.group_aliases[gn] = al
 
     wav_root = project_dir / "wav"
     if not wav_root.is_dir():
@@ -1776,8 +1780,13 @@ def build_r2_std_from_project(
         if "_" in raw_clean:
             vc_prefix = raw_clean.split("_", 1)[0].strip()
 
-        # Resolve final R2 group name (preserving voice-color prefix like SG_C4, W_D4, C_D4, N_D4!)
-        if pitch_mode.lower() == "auto":
+        # Resolve final R2 group name (honoring explicit .sldb alias or preserving voice-color prefix like W_D4, C_D4!)
+        custom_al = (getattr(project_spec, "group_aliases", {}) or {}).get(raw_gname, "").strip()
+        if custom_al:
+            det_pitch = hz_to_r2_pitch_name(med_g_f0)
+            final_gname = custom_al
+            _log(f"[{raw_gname}] Using Voice Color alias '{final_gname}' (median f0={med_g_f0:.1f} Hz, pitch {det_pitch})")
+        elif pitch_mode.lower() == "auto":
             det_pitch = hz_to_r2_pitch_name(med_g_f0)
             final_gname = f"{vc_prefix}_{det_pitch}" if vc_prefix else det_pitch
             _log(f"[{raw_gname}] Auto-detected true pitch register: {det_pitch} (median f0={med_g_f0:.1f} Hz) -> group '{final_gname}'")

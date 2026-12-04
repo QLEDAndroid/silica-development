@@ -440,3 +440,81 @@ pub fn run_addon_async(
         }
     });
 }
+
+#[derive(Debug, Clone)]
+pub struct DetectedVoiceColor {
+    pub orig_name: String,
+    pub enabled: bool,
+    pub display_name: String,
+    pub alias: String,
+    pub pitches: Vec<String>,
+    pub entries: usize,
+    pub is_base: bool,
+}
+
+pub fn scan_utau_colors_via_addon(
+    addon: &DiscoveredAddon,
+    bank_dir: &Path,
+) -> Result<Vec<DetectedVoiceColor>, String> {
+    if !bank_dir.is_dir() {
+        return Err("UTAU bank folder not found.".to_string());
+    }
+    let mut cmd = build_addon_command(addon);
+    cmd.arg("utau")
+        .arg("--bank")
+        .arg(bank_dir)
+        .arg("--scan-colors");
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to scan UTAU voice colors: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("UTAU color scan failed: {}", err.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let val: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid UTAU color scan JSON: {e}"))?;
+    let mut res = Vec::new();
+    if let Some(arr) = val.get("colors").and_then(|v| v.as_array()) {
+        for item in arr {
+            let orig = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if orig.is_empty() {
+                continue;
+            }
+            let pitches: Vec<String> = item
+                .get("pitches")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let entries = item.get("entries").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let is_base = item.get("is_base").and_then(|v| v.as_bool()).unwrap_or(false);
+            let default_alias = if is_base {
+                String::new()
+            } else {
+                orig.chars()
+                    .next()
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_default()
+            };
+            res.push(DetectedVoiceColor {
+                orig_name: orig.clone(),
+                enabled: true,
+                display_name: orig,
+                alias: default_alias,
+                pitches,
+                entries,
+                is_base,
+            });
+        }
+    }
+    Ok(res)
+}

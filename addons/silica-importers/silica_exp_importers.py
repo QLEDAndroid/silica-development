@@ -4289,6 +4289,65 @@ def _autolabel_full_vcv_wav_utar1(
         return None
     return x_out, phs, out_bnds
 
+def scan_utau_voice_colors(
+    bank_root: Path,
+    include_extras: bool = False,
+) -> List[Dict[str, object]]:
+    """Fast oto.ini-only scanner returning all detected UTAU Voice Colors & pitches (no WAV decoding)."""
+    bank_root = Path(bank_root)
+    if not bank_root.is_dir():
+        return []
+    affixes = _read_utau_prefix_map(bank_root)
+    pitch_tags = {pre + suf for pre, suf in affixes if pre + suf}
+    by_color: Dict[str, Dict[str, object]] = {}
+    for dirpath, _, files in os.walk(bank_root):
+        for fn in files:
+            if fn.lower() != "oto.ini":
+                continue
+            sub = os.path.relpath(dirpath, bank_root)
+            sub = "" if sub == "." else sub.replace("\\", "/")
+            if not include_extras and _UTAU_EXTRA_FOLDER_RE.search(sub):
+                continue
+            txt = _read_text_auto(Path(dirpath) / fn)
+            rows = []
+            for line in txt.splitlines():
+                if "=" not in line:
+                    continue
+                wav_fn, rest = line.split("=", 1)
+                parts = rest.split(",")
+                if len(parts) < 6:
+                    continue
+                raw_alias = parts[0].strip() or Path(wav_fn).stem
+                rows.append((wav_fn, raw_alias))
+            folder_tag = _henkan_common_suffix([r[1] for r in rows])
+            for _, raw_alias in rows:
+                if folder_tag and raw_alias.endswith(folder_tag) and len(raw_alias) > len(folder_tag):
+                    tag = folder_tag
+                else:
+                    _, tag = _strip_utau_affixes(raw_alias, affixes)
+                raw_group = "/".join(x for x in (sub, tag) if x) or "Main"
+                label_for_split = sub if (tag and tag in pitch_tags) else raw_group
+                pitch, color = _henkan_split_label(label_for_split if label_for_split != "Main" else "")
+                if not pitch and tag in pitch_tags:
+                    pitch = tag
+                c_key = _sanitize_group_label(color) if color else "Main"
+                p_clean = _sanitize_group_label(pitch) if pitch else ""
+                rec = by_color.setdefault(c_key, {"name": c_key, "pitches": set(), "entries": 0, "is_base": (c_key == "Main")})
+                if p_clean:
+                    rec["pitches"].add(p_clean)
+                rec["entries"] = int(rec["entries"]) + 1
+    out: List[Dict[str, object]] = []
+    for k in sorted(by_color.keys(), key=lambda s: (s != "Main", s.lower())):
+        rec = by_color[k]
+        out.append({
+            "name": rec["name"],
+            "pitches": sorted(rec["pitches"]),
+            "entries": int(rec["entries"]),
+            "is_base": bool(rec["is_base"]),
+        })
+    return out
+
+
 def load_utau_bank_project(
     bank_root: Path,
     stage_dir: Path,
@@ -4296,6 +4355,7 @@ def load_utau_bank_project(
     max_samples: Optional[int] = None,
     colors_include: Optional[Sequence[str]] = None,
     colors_exclude: Optional[Sequence[str]] = None,
+    color_aliases: Optional[Dict[str, str]] = None,
     export_lab_dir: Optional[Path] = None,
     include_extras: bool = False,
     aligner: str = "hybrid",
@@ -4359,13 +4419,19 @@ def load_utau_bank_project(
                 if not pitch and tag in pitch_tags:
                     pitch = tag
 
+                # Apply optional custom Voice Color alias (e.g. Whisper -> W so group becomes W_D4)
+                eff_color = color
+                if color_aliases:
+                    c_lookup = (_sanitize_group_label(color) if color else "Main").lower()
+                    if c_lookup in color_aliases and color_aliases[c_lookup]:
+                        eff_color = color_aliases[c_lookup]
                 # Clean group name: `<Color>_<Pitch>` or `<Pitch>` or `<Color>` or `Main`
-                if color and pitch:
-                    gname = _sanitize_group_label(f"{color}_{pitch}")
+                if eff_color and pitch:
+                    gname = _sanitize_group_label(f"{eff_color}_{pitch}")
                 elif pitch:
                     gname = _sanitize_group_label(pitch)
-                elif color:
-                    gname = _sanitize_group_label(color)
+                elif eff_color:
+                    gname = _sanitize_group_label(eff_color)
                 else:
                     gname = "Main"
 
@@ -4675,8 +4741,8 @@ def load_utau_bank_project(
 # 4. CLI Entrypoint (Completely Isolated from Main Silica CLI)
 # =============================================================================
 
-def _add_common_build_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--output", "-o", required=True, help="Output R2 STD .nofs path")
+def _add_common_build_args(p: argparse.ArgumentParser, output_required: bool = True) -> None:
+    p.add_argument("--output", "-o", required=output_required, default=None, help="Output R2 STD .nofs path")
     p.add_argument("--name", default=None, help="Voicebank display name")
     p.add_argument("--version", default="100", help="Voicebank version string (default: 100)")
     p.add_argument("--vendor", default=None, help="Voicebank vendor name (default: Silica Creator)")
@@ -4706,7 +4772,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_voc.add_argument("--no-sta", action="store_true", help="Skip stationary (STA) units")
     p_voc.add_argument("--no-chain", action="store_true", help="Disable exact-boundary VCV phrase chaining and feed isolated .ddb units")
     p_voc.add_argument("--language", choices=("auto", "japanese", "english", "mandarin", "spanish"), default="auto", help="VOCALOID language (default: auto-detect Japanese, English, Mandarin, or Spanish)")
-    p_voc.add_argument("--vocal-mode", action="append", default=[], help="Repeatable 'ModeName=path/to/voice.ddi_or_dir' to merge additional VOCALOID banks as Yamine Renri R2 STD Vocal Modes")
+    p_voc.add_argument("--vocal-mode", "--voice-color", dest="vocal_mode", action="append", default=[], help="Repeatable 'ColorName=path/to/voice.ddi_or_dir' to merge additional VOCALOID banks as Voice Colors")
     p_voc.add_argument("--reconstruct", action="store_true", help="Opt-in experimental WSOLA reclist reconstruction for --ddi (default: direct exact .ddi/.ddb extraction)")
     p_voc.add_argument("--no-reconstruct", action="store_true", help=argparse.SUPPRESS)
     p_voc.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder without building .nofs")
@@ -4720,11 +4786,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_utau.add_argument("--include-extras", action="store_true", help="Also scan extra/breath subfolders")
     p_utau.add_argument("--aligner", choices=("hybrid", "henkan", "utar1"), default="hybrid", help="UTAU boundary aligner: hybrid (UTAR1 preutter/overlap anchor + Henkan acoustic snap, default), henkan, or utar1")
     p_utau.add_argument("--language", default="auto", help="Target language (default: auto)")
-    p_utau.add_argument("--vocal-mode", action="append", default=[], help="Repeatable 'ModeName=path/to/utau_bank' to merge additional UTAU voicebanks as Yamine Renri R2 STD Vocal Modes")
+    p_utau.add_argument("--scan-colors", action="store_true", help="Scan oto.ini and print detected Voice Colors as JSON without building")
+    p_utau.add_argument("--color-alias", action="append", default=[], help="Repeatable 'OrigColor=Alias' to rename/alias a detected UTAU Voice Color (e.g. 'Whisper=W')")
+    p_utau.add_argument("--vocal-mode", "--voice-color", dest="vocal_mode", action="append", default=[], help="Repeatable 'ColorName=path/to/utau_bank' to merge additional UTAU voicebanks as Voice Colors")
     p_utau.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder (.sldb + .wav + .lab) without building .nofs")
-    _add_common_build_args(p_utau)
+    _add_common_build_args(p_utau, output_required=False)
 
     args = parser.parse_args(argv)
+
+    if args.mode == "utau" and getattr(args, "scan_colors", False):
+        colors = scan_utau_voice_colors(Path(args.bank), include_extras=bool(args.include_extras))
+        print(json.dumps({"colors": colors}, ensure_ascii=False))
+        return 0
+    if not args.output:
+        parser.error("the following arguments are required: --output/-o")
 
     keep_dir = Path(args.keep_wavs) if args.keep_wavs else None
     stage_dir = keep_dir if keep_dir else Path(tempfile.mkdtemp(prefix="silica_exp_stage_"))
@@ -4920,6 +4995,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 proj_export_dir = base_p.parent / f"{safe_utau}_Project"
                 (proj_export_dir / "wav").mkdir(parents=True, exist_ok=True)
             eff_export_lab = (proj_export_dir / "wav") if proj_export_dir is not None else (Path(args.export_lab) if args.export_lab else None)
+            parsed_color_aliases: Dict[str, str] = {}
+            for ca in (getattr(args, "color_alias", None) or []):
+                if "=" in ca:
+                    ck, cv = ca.split("=", 1)
+                    if ck.strip() and cv.strip():
+                        parsed_color_aliases[ck.strip().lower()] = cv.strip()
             proj, detected_vcolors = load_utau_bank_project(
                 bank_root=Path(args.bank),
                 stage_dir=stage_dir,
@@ -4927,6 +5008,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_samples=args.max_samples,
                 colors_include=([s.strip() for s in args.color.split(",") if s.strip()] if args.color else None),
                 colors_exclude=([s.strip() for s in args.exclude_color.split(",") if s.strip()] if args.exclude_color else None),
+                color_aliases=(parsed_color_aliases or None),
                 export_lab_dir=eff_export_lab,
                 include_extras=bool(args.include_extras),
                 aligner=args.aligner,

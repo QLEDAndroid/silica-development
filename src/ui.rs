@@ -11,7 +11,7 @@ use crate::project::{
 use eframe::egui::{
     self, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 pub struct SilicaStudioApp {
@@ -71,6 +71,9 @@ pub struct SilicaStudioApp {
     addon_language: String,
     addon_version: String,
     addon_vocal_modes: Vec<(String, String)>,
+    addon_utau_colors: Vec<crate::addons::DetectedVoiceColor>,
+    addon_utau_scanned_path: String,
+    addon_utau_scan_status: String,
     addon_export_sfpk: bool,
     addon_store_llsm: bool,
     addon_create_project: bool,
@@ -91,6 +94,8 @@ pub struct SilicaStudioApp {
     show_add_group_window: bool,
     new_group_name: String,
     new_group_is_vocal_mode: bool,
+    rename_group_target: Option<String>,
+    rename_group_draft: String,
     show_seq_editor: bool,
     seq_editor_text: String,
     show_coverage_window: bool,
@@ -156,6 +161,9 @@ impl SilicaStudioApp {
             addon_language: "auto".to_string(),
             addon_version: "100".to_string(),
             addon_vocal_modes: Vec::new(),
+            addon_utau_colors: Vec::new(),
+            addon_utau_scanned_path: String::new(),
+            addon_utau_scan_status: String::new(),
             addon_export_sfpk: true,
             addon_store_llsm: false,
             addon_create_project: false,
@@ -173,6 +181,8 @@ impl SilicaStudioApp {
             show_add_group_window: false,
             new_group_name: "D4".to_string(),
             new_group_is_vocal_mode: false,
+            rename_group_target: None,
+            rename_group_draft: String::new(),
             show_seq_editor: false,
             seq_editor_text: String::new(),
             show_coverage_window: false,
@@ -807,16 +817,68 @@ impl SilicaStudioApp {
                     );
                 });
 
+                let is_voc_mode = mode.subcommand.eq_ignore_ascii_case("vocaloid");
+                let is_utau_mode = mode.subcommand.eq_ignore_ascii_case("utau");
+                if is_utau_mode {
+                    let cur_in = self.addon_input_path.trim().to_string();
+                    let mut trigger_scan = !cur_in.is_empty()
+                        && cur_in != self.addon_utau_scanned_path
+                        && Path::new(&cur_in).is_dir();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Detected UTAU Voice Colors:").strong());
+                        if ui.small_button("Scan Colors").clicked() && !cur_in.is_empty() {
+                            trigger_scan = true;
+                        }
+                        if !self.addon_utau_scan_status.is_empty() {
+                            ui.label(RichText::new(&self.addon_utau_scan_status).size(11.0).color(Color32::from_gray(170)));
+                        }
+                    });
+                    if trigger_scan {
+                        self.addon_utau_scanned_path = cur_in.clone();
+                        match crate::addons::scan_utau_colors_via_addon(&addon, Path::new(&cur_in)) {
+                            Ok(cols) => {
+                                self.addon_utau_scan_status = format!("{} color(s) found", cols.len());
+                                self.addon_utau_colors = cols;
+                            }
+                            Err(e) => {
+                                self.addon_utau_scan_status = e;
+                                self.addon_utau_colors.clear();
+                            }
+                        }
+                    }
+                    if !self.addon_utau_colors.is_empty() {
+                        egui::ScrollArea::vertical().max_height(110.0).id_salt("utau_vc_scroll").show(ui, |ui| {
+                            for col in &mut self.addon_utau_colors {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut col.enabled, "");
+                                    let p_info = if col.pitches.is_empty() {
+                                        format!("{} ({} oto)", col.orig_name, col.entries)
+                                    } else {
+                                        format!("{} [{}] ({} oto)", col.orig_name, col.pitches.join(","), col.entries)
+                                    };
+                                    ui.label(RichText::new(p_info).size(11.5));
+                                    ui.label(RichText::new("Alias:").size(11.0).color(Color32::from_gray(170)));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut col.alias)
+                                            .hint_text(if col.is_base { "Base" } else { "e.g. W / C" })
+                                            .desired_width(68.0),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                }
+
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Vocal Modes (Optional):").strong());
-                    if ui.small_button("+ Add Mode").clicked() {
+                    ui.label(RichText::new("Extra Voice Colors (Optional):").strong());
+                    if ui.small_button("+ Add Color").clicked() {
                         let idx = self.addon_vocal_modes.len() + 1;
-                        self.addon_vocal_modes.push((format!("Mode{idx}"), String::new()));
+                        self.addon_vocal_modes.push((format!("Color{idx}"), String::new()));
                     }
                 });
                 let mut remove_vm_idx: Option<usize> = None;
-                let is_voc_mode = mode.subcommand.eq_ignore_ascii_case("vocaloid");
                 for (vi, (vm_name, vm_path)) in self.addon_vocal_modes.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add(
@@ -875,11 +937,32 @@ impl SilicaStudioApp {
                     self.addon_running = true;
                     self.show_console = true;
                     let mut run_mode = mode;
+                    if is_utau_mode && !self.addon_utau_colors.is_empty() {
+                        let enabled_names: Vec<String> = self
+                            .addon_utau_colors
+                            .iter()
+                            .filter(|c| c.enabled)
+                            .map(|c| c.orig_name.clone())
+                            .collect();
+                        if !enabled_names.is_empty() && enabled_names.len() < self.addon_utau_colors.len() {
+                            run_mode.extra_args.push("--color".to_string());
+                            run_mode.extra_args.push(enabled_names.join(","));
+                        }
+                        for c in &self.addon_utau_colors {
+                            if c.enabled {
+                                let al = c.alias.trim();
+                                if !al.is_empty() && !al.eq_ignore_ascii_case(&c.orig_name) {
+                                    run_mode.extra_args.push("--color-alias".to_string());
+                                    run_mode.extra_args.push(format!("{}={al}", c.orig_name));
+                                }
+                            }
+                        }
+                    }
                     for (vm_name, vm_path) in &self.addon_vocal_modes {
                         let nm = vm_name.trim();
                         let pt = vm_path.trim();
                         if !nm.is_empty() && !pt.is_empty() {
-                            run_mode.extra_args.push("--vocal-mode".to_string());
+                            run_mode.extra_args.push("--voice-color".to_string());
                             run_mode.extra_args.push(format!("{nm}={pt}"));
                         }
                     }
@@ -1676,39 +1759,71 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.store_llsm, "High-Detail Mode");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
                 let mut toggle_vm_group: Option<String> = None;
+                let mut alias_edit: Option<(String, String)> = None;
+                let mut rename_commit: Option<(String, String)> = None;
                 if let Some(proj) = &self.project {
                     if !proj.groups_order.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Pitch / Vocal Mode Groups:").strong().size(12.0));
+                        ui.label(RichText::new("Pitch / Voice Color Groups:").strong().size(12.0));
                         for g in &proj.groups_order {
                             let is_vm = proj.vocal_mode_groups.contains(g);
+                            let is_renaming = self.rename_group_target.as_deref() == Some(g.as_str());
                             ui.horizontal(|ui| {
                                 let mut checked = self.build_selected_groups.contains(g);
-                                if ui.checkbox(&mut checked, g).changed() {
+                                if ui.checkbox(&mut checked, if is_renaming { "" } else { g.as_str() }).changed() {
                                     if checked {
                                         self.build_selected_groups.insert(g.clone());
                                     } else {
                                         self.build_selected_groups.remove(g);
                                     }
                                 }
-                                let vm_btn = egui::Button::new(
-                                    RichText::new(if is_vm { "Vocal Mode" } else { "Base" })
-                                        .size(10.5)
-                                        .color(if is_vm { Color32::WHITE } else { Color32::from_gray(190) }),
-                                )
-                                .fill(if is_vm {
-                                    Color32::from_rgb(122, 74, 186)
+                                if is_renaming {
+                                    ui.add(egui::TextEdit::singleline(&mut self.rename_group_draft).desired_width(86.0));
+                                    if ui.small_button("OK").clicked() {
+                                        rename_commit = Some((g.clone(), self.rename_group_draft.trim().to_string()));
+                                    }
+                                    if ui.small_button("X").clicked() {
+                                        self.rename_group_target = None;
+                                    }
                                 } else {
-                                    Color32::from_rgb(48, 52, 60)
-                                });
-                                if ui
-                                    .add(vm_btn)
-                                    .on_hover_text("Toggle between Base Pitch Layer and Yamine Renri R2 STD Vocal Mode")
-                                    .clicked()
-                                {
-                                    toggle_vm_group = Some(g.clone());
+                                    let vm_btn = egui::Button::new(
+                                        RichText::new(if is_vm { "Voice Color" } else { "Base" })
+                                            .size(10.5)
+                                            .color(if is_vm { Color32::WHITE } else { Color32::from_gray(190) }),
+                                    )
+                                    .fill(if is_vm {
+                                        Color32::from_rgb(122, 74, 186)
+                                    } else {
+                                        Color32::from_rgb(48, 52, 60)
+                                    });
+                                    if ui
+                                        .add(vm_btn)
+                                        .on_hover_text("Toggle between Base Pitch Layer and Voice Color (SynthV Note Properties -> Expression Group)")
+                                        .clicked()
+                                    {
+                                        toggle_vm_group = Some(g.clone());
+                                    }
+                                    if ui.small_button("Rename").on_hover_text("Rename this group / Voice Color folder").clicked() {
+                                        self.rename_group_target = Some(g.clone());
+                                        self.rename_group_draft = g.clone();
+                                    }
                                 }
                             });
+                            if is_vm {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.label(RichText::new("Alias:").size(10.5).color(Color32::from_gray(170)));
+                                    let mut cur_al = proj.group_aliases.get(g).cloned().unwrap_or_default();
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut cur_al)
+                                            .hint_text("e.g. W_D4 / Whisper")
+                                            .desired_width(115.0),
+                                    );
+                                    if resp.changed() {
+                                        alias_edit = Some((g.clone(), cur_al));
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -1720,6 +1835,38 @@ impl eframe::App for SilicaStudioApp {
                             proj.vocal_mode_groups.insert(tg.clone());
                         }
                         let _ = crate::project::save_project_manifest(proj);
+                    }
+                }
+                if let Some((g_key, new_al)) = alias_edit {
+                    if let Some(proj) = self.project.as_mut() {
+                        if new_al.trim().is_empty() {
+                            proj.group_aliases.remove(&g_key);
+                        } else {
+                            proj.group_aliases.insert(g_key, new_al.trim().to_string());
+                        }
+                        let _ = crate::project::save_project_manifest(proj);
+                    }
+                }
+                if let Some((old_g, new_g)) = rename_commit {
+                    self.rename_group_target = None;
+                    if !new_g.is_empty() && new_g != old_g {
+                        let res = if let Some(proj) = self.project.as_mut() {
+                            crate::project::rename_project_group(proj, &old_g, &new_g)
+                        } else {
+                            Ok(())
+                        };
+                        match res {
+                            Ok(()) => {
+                                if self.build_selected_groups.remove(&old_g) {
+                                    self.build_selected_groups.insert(new_g.clone());
+                                }
+                                if self.selected_group == old_g {
+                                    self.selected_group = new_g.clone();
+                                }
+                                self.log(format!("Renamed group '{}' -> '{}'.", old_g, new_g));
+                            }
+                            Err(e) => self.log(format!("Rename failed: {e}")),
+                        }
                     }
                 }
                 ui.separator();
@@ -2452,7 +2599,7 @@ impl eframe::App for SilicaStudioApp {
                                 .desired_width(130.0),
                         );
                     });
-                    ui.checkbox(&mut self.new_group_is_vocal_mode, "Vocal Mode (Voice Color)");
+                    ui.checkbox(&mut self.new_group_is_vocal_mode, "Voice Color (Expression Group)");
                     ui.add_space(6.0);
                     if ui.button("Create Group").clicked() {
                         let g = self.new_group_name.trim().to_string();
