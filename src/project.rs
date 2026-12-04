@@ -86,6 +86,29 @@ pub struct VoiceProject {
     pub voiced_map: HashMap<String, bool>,
     pub groups_order: Vec<String>,
     pub samples_by_group: BTreeMap<String, Vec<AnnotatedSample>>,
+    pub vocal_mode_groups: HashSet<String>,
+}
+
+pub fn is_group_vocal_mode(group_name: &str, explicit_vc: &HashSet<String>) -> bool {
+    let g_up = group_name.trim().to_ascii_uppercase();
+    if explicit_vc.iter().any(|v| v.trim().eq_ignore_ascii_case(&g_up)) {
+        return true;
+    }
+    if let Some((pref, _)) = group_name.split_once('_') {
+        let p_up = pref.trim().to_ascii_uppercase();
+        if explicit_vc.iter().any(|v| v.trim().eq_ignore_ascii_case(&p_up)) {
+            return true;
+        }
+        if !p_up.is_empty()
+            && !matches!(
+                p_up.as_str(),
+                "N" | "NORMAL" | "MAIN" | "BASE" | "DEFAULT" | "STD"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Default, Clone)]
@@ -279,6 +302,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     let mut manifest_vendor: Option<String> = None;
     let mut manifest_profile: Option<String> = None;
     let mut manifest_bg: Option<String> = None;
+    let mut vocal_mode_groups: HashSet<String> = HashSet::new();
     if let Some(mp) = s5db_path {
         let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read project manifest: {e}"))?;
         if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
@@ -308,6 +332,11 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
             if let Some(pt) = man.phone_table {
                 for pd in pt.phones {
                     voiced_map.insert(pd.name, pd.voiced);
+                }
+            }
+            for sl in man.sub_libraries {
+                if sl.is_vocal_mode && !sl.name.trim().is_empty() {
+                    vocal_mode_groups.insert(sl.name.trim().to_string());
                 }
             }
         }
@@ -401,6 +430,11 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     if groups_order.is_empty() {
         return Err("No annotated .wav + .json/.lab samples found in folder.".to_string());
     }
+    for g in &groups_order {
+        if is_group_vocal_mode(g, &vocal_mode_groups) {
+            vocal_mode_groups.insert(g.clone());
+        }
+    }
 
     Ok(VoiceProject {
         root_dir: dir.to_path_buf(),
@@ -414,6 +448,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
         voiced_map,
         groups_order,
         samples_by_group,
+        vocal_mode_groups,
     })
 }
 
@@ -634,7 +669,92 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         voiced_map: default_jp_voiced_map(),
         groups_order: vec![default_group],
         samples_by_group,
+        vocal_mode_groups: HashSet::new(),
     })
+}
+
+pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
+    let mut target: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(&project.root_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("sldb") {
+                target = Some(p);
+                break;
+            } else if ext.eq_ignore_ascii_case("s5db") && target.is_none() {
+                target = Some(p);
+            }
+        }
+    }
+    let out_path = target.unwrap_or_else(|| {
+        let safe = project
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect::<String>();
+        let stem = if safe.trim_matches('_').is_empty() { "SilicaVoice".to_string() } else { safe };
+        project.root_dir.join(format!("{stem}.sldb"))
+    });
+
+    let base_groups: Vec<&String> = project
+        .groups_order
+        .iter()
+        .filter(|g| !project.vocal_mode_groups.contains(*g))
+        .collect();
+    let default_name = base_groups
+        .get(base_groups.len() / 2)
+        .copied()
+        .or_else(|| project.groups_order.first())
+        .cloned()
+        .unwrap_or_default();
+
+    let sub_libs: Vec<serde_json::Value> = project
+        .groups_order
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "name": g,
+                "pitch": g,
+                "is_default": (g == &default_name),
+                "is_vocal_mode": project.vocal_mode_groups.contains(g),
+            })
+        })
+        .collect();
+
+    let phones_json: Vec<serde_json::Value> = project
+        .voiced_map
+        .iter()
+        .map(|(k, &v)| {
+            let cat = if matches!(k.as_str(), "sil" | "pau" | "sp" | "cl" | "br") {
+                "silence"
+            } else if matches!(k.as_str(), "a" | "e" | "i" | "o" | "u" | "N") {
+                "vowel"
+            } else {
+                "consonant"
+            };
+            serde_json::json!({"name": k, "category": cat, "voiced": v})
+        })
+        .collect();
+
+    let meta = serde_json::json!({
+        "format": "silica-sldb-v1",
+        "name": project.name,
+        "version": project.version,
+        "vendor": project.vendor,
+        "language": project.language,
+        "phoneset": project.phoneset,
+        "profile_png": project.profile_png,
+        "background_png": project.background_png,
+        "phone_table": {
+            "language": project.language,
+            "phoneset": project.phoneset,
+            "phones": phones_json,
+        },
+        "sub_libraries": sub_libs,
+    });
+    fs::write(&out_path, serde_json::to_string_pretty(&meta).unwrap_or_default())
+        .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))
 }
 
 pub fn draft_phonemes_from_stem(stem: &str) -> Vec<String> {

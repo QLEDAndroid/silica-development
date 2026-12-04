@@ -304,15 +304,22 @@ pub fn build_root_config_x91(
     phoneset: &str,
     group_names: &[String],
     pitch_names: &[String],
+    voice_color_groups: &[String],
     hop_samples: usize,
     sample_rate: usize,
     use_enc_only: bool,
 ) -> Vec<u8> {
+    let vc_set: std::collections::HashSet<&str> =
+        voice_color_groups.iter().map(|s| s.as_str()).collect();
+    let mut base_group_labels: Vec<String> = Vec::new();
     let mut group_mapdir_flat = Vec::new();
     let mut pt_flat = Vec::new();
     let mut pitch_map_rows = Vec::new();
 
     for (g_idx, (g_dir, p_str)) in group_names.iter().zip(pitch_names.iter()).enumerate() {
+        if !vc_set.contains(g_dir.as_str()) {
+            base_group_labels.push(g_dir.clone());
+        }
         group_mapdir_flat.push(g_dir.clone());
         group_mapdir_flat.push(g_dir.clone());
         group_mapdir_flat.push(String::new());
@@ -334,25 +341,33 @@ pub fn build_root_config_x91(
         pt_flat.push(format!("pt_model_{g_idx}"));
     }
 
-    let default_group = group_names
-        .get(group_names.len() / 2)
+    if base_group_labels.is_empty() {
+        base_group_labels = group_names.to_vec();
+    }
+    let default_group = base_group_labels
+        .get(base_group_labels.len() / 2)
         .cloned()
         .unwrap_or_else(|| "C4".to_string());
 
     let group_priority = if group_names.len() <= 1 {
         Vec::new()
     } else {
-        let c_idx = group_names
+        let c_idx = base_group_labels
             .iter()
             .position(|g| g == &default_group)
-            .unwrap_or(group_names.len() / 2);
-        let mut pri = vec![group_names[c_idx].clone()];
-        for step in 1..group_names.len() {
-            if c_idx + step < group_names.len() {
-                pri.push(group_names[c_idx + step].clone());
+            .unwrap_or(base_group_labels.len() / 2);
+        let mut pri = vec![base_group_labels[c_idx].clone()];
+        for step in 1..base_group_labels.len() {
+            if c_idx + step < base_group_labels.len() {
+                pri.push(base_group_labels[c_idx + step].clone());
             }
             if c_idx >= step {
-                pri.push(group_names[c_idx - step].clone());
+                pri.push(base_group_labels[c_idx - step].clone());
+            }
+        }
+        for g in group_names {
+            if !pri.contains(g) {
+                pri.push(g.clone());
             }
         }
         pri
@@ -397,7 +412,7 @@ pub fn build_root_config_x91(
     }
 
     rows.extend(vec![
-        FeffRow::Str("pt_group".into(), group_names.to_vec()),
+        FeffRow::Str("pt_group".into(), base_group_labels),
         FeffRow::Str("pt_model".into(), pt_flat),
         FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
         FeffRow::F64("concat_reg_warp".into(), vec![1.0]),

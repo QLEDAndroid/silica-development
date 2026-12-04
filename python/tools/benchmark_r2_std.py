@@ -26,6 +26,9 @@ import os
 import struct
 import sys
 import wave
+import subprocess
+import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -397,7 +400,10 @@ def _compare_and_score(target: Dict[str, object], refs: List[Dict[str, object]])
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Benchmark a Silica R2 STD .nofs (and/or .wav) against official R2 STD banks.")
-    ap.add_argument("--target", help="Path to target Silica .nofs voicebank")
+    ap.add_argument("--target", help="Path to primary target .nofs/.sfpk (e.g. Python build)")
+    ap.add_argument("--target2", help="Optional second target .nofs/.sfpk (e.g. Native Rust build) for 3-way parity check")
+    ap.add_argument("--project", help="Auto-build this project folder in BOTH Python and Native Rust (silica-cli) and run 3-way benchmark!")
+    ap.add_argument("--cli", help="Optional explicit path to silica-cli.exe (auto-detected if omitted)")
     ap.add_argument("--ref", nargs="*", default=[], help="One or more official R2 STD .nofs files or folders (e.g. D:\\SilicaTrainBanks)")
     ap.add_argument("--wav", help="Optional rendered .wav file to measure")
     ap.add_argument("--ref-wav", help="Optional official reference .wav render for A/B comparison")
@@ -405,10 +411,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", help="Optional path to save full JSON benchmark report")
     args = ap.parse_args(argv)
 
-    if not args.target and not args.wav:
-        ap.error("Provide at least --target <.nofs> or --wav <.wav>")
+    if not args.target and not args.wav and not args.project:
+        ap.error("Provide --project <dir>, --target <.nofs>, or --wav <.wav>")
 
     report: Dict[str, object] = {}
+    tmp_ctx = None
+
+    if args.project:
+        proj_dir = Path(args.project).resolve()
+        if not proj_dir.is_dir():
+            raise SystemExit(f"Project folder not found: {proj_dir}")
+        repo_root = _THIS.parent.parent.parent
+        py_builder = repo_root / "python" / "silica_r2_builder.py"
+        if not py_builder.is_file():
+            py_builder = repo_root / "addons" / "silica-importers" / "silica_r2_builder.py"
+
+        cli_bin: Optional[Path] = Path(args.cli) if args.cli else None
+        if cli_bin is None or not cli_bin.is_file():
+            for cand in (
+                repo_root / "Silica-Creator-Windows-x64" / "addons" / "silica-cli-mcp" / "silica-cli.exe",
+                repo_root / "Silica-Creator-Windows-x64" / "silica-cli.exe",
+                repo_root / "target" / "release" / "silica-cli.exe",
+                repo_root / "Silica-Creator-Linux-x64" / "addons" / "silica-cli-mcp" / "silica-cli",
+                repo_root / "target" / "release" / "silica-cli",
+            ):
+                if cand.is_file():
+                    cli_bin = cand
+                    break
+        if cli_bin is None:
+            raise SystemExit("Could not auto-locate silica-cli binary; pass --cli <path/to/silica-cli.exe>")
+
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="silica_bench_")
+        tmp_dir = Path(tmp_ctx.name)
+        py_nofs = tmp_dir / "python_build.nofs"
+        rs_nofs = tmp_dir / "rust_build.nofs"
+
+        print(f"[AutoBench] Project: {proj_dir}")
+        print(f"[AutoBench] 1/2 Building via Python ({py_builder.name}) ...")
+        t0 = time.perf_counter()
+        subprocess.run(
+            [sys.executable, str(py_builder), "build", "--project", str(proj_dir), "--output", str(py_nofs)],
+            check=True,
+        )
+        py_sec = time.perf_counter() - t0
+        print(f"[AutoBench] Python build done in {py_sec:.1f}s -> {py_nofs.name}")
+
+        print(f"[AutoBench] 2/2 Building via Native Rust ({cli_bin.name}) ...")
+        t1 = time.perf_counter()
+        subprocess.run(
+            [str(cli_bin), "build", str(proj_dir), "--out", str(rs_nofs), "--no-sfpk"],
+            check=True,
+        )
+        rs_sec = time.perf_counter() - t1
+        print(f"[AutoBench] Native Rust build done in {rs_sec:.1f}s -> {rs_nofs.name} ({py_sec / max(0.1, rs_sec):.1f}x faster!)\n")
+        report["build_times_sec"] = {"python": round(py_sec, 2), "rust": round(rs_sec, 2)}
+        args.target = str(py_nofs)
+        args.target2 = str(rs_nofs)
 
     if args.target:
         t_path = Path(args.target)
@@ -428,7 +486,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception as exc:
                 print(f"  [WARN] Skipped {rp.name}: {exc}")
 
-        if ref_metrics:
+        t2_metrics = None
+        if args.target2:
+            t2_path = Path(args.target2)
+            print(f"[Benchmark] Analyzing target2 .nofs: {t2_path.name} ...")
+            t2_metrics = analyze_nofs(t2_path, max_units_per_group=args.max_units)
+            report["target2_nofs"] = t2_metrics
+            print(f"  Name={t2_metrics['name']} | Lang={t2_metrics['language']}/{t2_metrics['phoneset']} | Groups={t2_metrics['groups']} | Units={t2_metrics['total_units']} | Size={t2_metrics['size_mb']} MB")
+
+        if ref_metrics and t2_metrics is not None:
+            score1, rows1 = _compare_and_score(t_metrics, ref_metrics)
+            score2, rows2 = _compare_and_score(t2_metrics, ref_metrics)
+            sync_score, _ = _compare_and_score(t2_metrics, [t_metrics])
+            report["official_refs"] = ref_metrics
+            report["parity_score_target1"] = score1
+            report["parity_score_target2"] = score2
+            report["target1_vs_target2_sync_score"] = sync_score
+            r2_by_m = {r["metric"]: r for r in rows2}
+            print(f"\n================ 3-WAY OFFICIAL R2 STD BENCHMARK ({len(ref_metrics)} ref bank(s)) ================")
+            print(f"  Target 1 Parity: {score1:.1f}/100  |  Target 2 Parity: {score2:.1f}/100  |  Target1-vs-Target2 Sync: {sync_score:.1f}/100")
+            print(f"{'Metric':<26s} {'Official':>15s} {'Target1':>9s} {'Target2':>9s} {'T2-T1':>8s}  {'T1/T2'}")
+            print("-" * 82)
+            for r1 in rows1:
+                r2 = r2_by_m.get(r1["metric"])
+                if not r2:
+                    continue
+                ref_s = f"{r1['ref_mean']:.2f} +/- {r1['ref_std']:.2f}"
+                diff_12 = r2["target"] - r1["target"]
+                print(f"{r1['metric']:<26s} {ref_s:>15s} {r1['target']:>9.2f} {r2['target']:>9.2f} {diff_12:>+8.2f}  [{r1['status']}/{r2['status']}]")
+        elif ref_metrics:
             score, rows = _compare_and_score(t_metrics, ref_metrics)
             report["official_refs"] = ref_metrics
             report["parity_score"] = score
@@ -461,6 +547,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\n[Saved] JSON report -> {args.json_out}")
+    if tmp_ctx is not None:
+        tmp_ctx.cleanup()
     return 0
 
 

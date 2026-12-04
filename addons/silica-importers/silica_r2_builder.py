@@ -111,6 +111,7 @@ class ProjectSpec:
     category_map: Dict[str, str] = field(default_factory=dict)
     groups_order: List[str] = field(default_factory=list)
     samples_by_group: Dict[str, List[AnnotatedSample]] = field(default_factory=dict)
+    vocal_mode_groups: List[str] = field(default_factory=list)
 
 
 # =============================================================================
@@ -205,7 +206,7 @@ def _load_annotation_for_wav(wav_path: Path) -> Optional[Tuple[List[str], List[f
 
 def load_svdb_project(project_dir: Path) -> ProjectSpec:
     """Loads an SVDBCreator project directory (`*.s5db` + `wav/<Group>/*.wav` + `*.json`)."""
-    s5db_files = sorted(project_dir.glob("*.s5db"))
+    s5db_files = sorted(project_dir.glob("*.sldb")) or sorted(project_dir.glob("*.s5db"))
     spec = ProjectSpec(name=project_dir.name)
 
     if s5db_files:
@@ -223,6 +224,8 @@ def load_svdb_project(project_dir: Path) -> ProjectSpec:
             gn = str(sl.get("name", "")).strip()
             if gn and gn not in spec.groups_order:
                 spec.groups_order.append(gn)
+            if gn and bool(sl.get("is_vocal_mode", False)) and gn not in spec.vocal_mode_groups:
+                spec.vocal_mode_groups.append(gn)
 
     wav_root = project_dir / "wav"
     if not wav_root.is_dir():
@@ -723,7 +726,7 @@ def analyze_wav_to_features(
     _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
     # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
-    target_hrms_db = -18.9 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
+    target_hrms_db = -20.0 + _reg_comp_db + (float(target_rms_dbfs) - (-22.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -1810,6 +1813,9 @@ def build_r2_std_from_project(
     # - Any group explicitly listed in --voice-colors (matched by raw/resolved name or prefix)
     # - OR any group with `<Prefix>_<Pitch>` where Prefix is not Normal/Main ('N', 'NORMAL', 'MAIN', 'BASE', 'DEFAULT')
     explicit_vc = {v.strip().upper() for v in (voice_colors or []) if v.strip()}
+    for _vm in getattr(project_spec, "vocal_mode_groups", []) or []:
+        if str(_vm).strip():
+            explicit_vc.add(str(_vm).strip().upper())
     _NORMAL_PREFIXES = {"", "N", "NORMAL", "MAIN", "BASE", "DEFAULT", "STD"}
     voice_color_list: List[str] = []
     base_pitch_list: List[str] = []

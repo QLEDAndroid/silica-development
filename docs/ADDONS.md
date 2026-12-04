@@ -90,3 +90,11 @@ When Silica Creator launches an importer addon (from the **Addons** modal or `si
 - `--export-sfpk` (optional; wraps `.nofs` + `profile.png` + `background.png` + `config.json` with `version` & `vendor`)
 - `--store-llsm` (optional High-Detail Mode)
 - `--export-project-only` (optional **Create Project**: exports an editable `<VoiceName>.sldb` + `wav/<Pitch>/` project instead of compiling `.nofs`)
+
+## Multi-Bank Vocal Modes (`--vocal-mode`)
+
+Both the **VOCALOID** and **UTAU** modes in `addons/silica-importers/` support repeatable `--vocal-mode "ModeName=Path"` arguments (and the **Vocal Modes (Optional)** list in the Addons GUI modal):
+
+- **VOCALOID**: Pass a base `.ddi`/`.ddb` as `--input` and add one or more `--vocal-mode "Soft=path/to/soft.ddi"` (or bank directory) entries. Each mode's pitch layers are prefixed (`Soft_B3`, `Soft_G4`, ...) and compiled into a single Yamine Renri R2 STD `.nofs`/`.sfpk` or `.sldb` project with `is_vocal_mode: true`.
+- **UTAU**: Supports both automatic Henkan-style multi-color subfolder detection inside a single UTAU bank and merging extra standalone UTAU voicebanks via `--vocal-mode "Whisper=path/to/whisper_bank"`.
+- **CLI & MCP**: `silica-cli addons run silica-importers vocaloid --input base.ddi --out out.nofs --name "Miku" --vocal-mode "Soft=soft.ddi" --vocal-mode "Dark=dark.ddi"` (or `vocal_modes: ["Soft=soft.ddi"]` in MCP `run_addon`).

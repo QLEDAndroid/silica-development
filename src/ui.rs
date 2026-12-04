@@ -70,6 +70,7 @@ pub struct SilicaStudioApp {
     addon_background_png: String,
     addon_language: String,
     addon_version: String,
+    addon_vocal_modes: Vec<(String, String)>,
     addon_export_sfpk: bool,
     addon_store_llsm: bool,
     addon_create_project: bool,
@@ -89,6 +90,7 @@ pub struct SilicaStudioApp {
     // v0.6.0 SVDBCreator full parity modals & group selection
     show_add_group_window: bool,
     new_group_name: String,
+    new_group_is_vocal_mode: bool,
     show_seq_editor: bool,
     seq_editor_text: String,
     show_coverage_window: bool,
@@ -153,6 +155,7 @@ impl SilicaStudioApp {
             addon_background_png: String::new(),
             addon_language: "auto".to_string(),
             addon_version: "100".to_string(),
+            addon_vocal_modes: Vec::new(),
             addon_export_sfpk: true,
             addon_store_llsm: false,
             addon_create_project: false,
@@ -169,6 +172,7 @@ impl SilicaStudioApp {
             show_shortcuts_window: false,
             show_add_group_window: false,
             new_group_name: "D4".to_string(),
+            new_group_is_vocal_mode: false,
             show_seq_editor: false,
             seq_editor_text: String::new(),
             show_coverage_window: false,
@@ -428,6 +432,7 @@ impl SilicaStudioApp {
             auto_sanitize: self.auto_sanitize,
             export_sfpk: self.export_sfpk,
             selected_groups: self.build_selected_groups.iter().cloned().collect(),
+            voice_colors: proj.vocal_mode_groups.iter().cloned().collect(),
             synth_missing_cl_br: self.synth_missing_cl_br,
             pitch_mode: self.pitch_mode,
             analysis_threads: self.analysis_threads,
@@ -802,6 +807,51 @@ impl SilicaStudioApp {
                     );
                 });
 
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Vocal Modes (Optional):").strong());
+                    if ui.small_button("+ Add Mode").clicked() {
+                        let idx = self.addon_vocal_modes.len() + 1;
+                        self.addon_vocal_modes.push((format!("Mode{idx}"), String::new()));
+                    }
+                });
+                let mut remove_vm_idx: Option<usize> = None;
+                let is_voc_mode = mode.subcommand.eq_ignore_ascii_case("vocaloid");
+                for (vi, (vm_name, vm_path)) in self.addon_vocal_modes.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(vm_name)
+                                .hint_text("Soft / Dark")
+                                .desired_width(78.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(vm_path)
+                                .hint_text(if is_voc_mode { "Path to .ddi or bank folder" } else { "Path to UTAU bank folder" })
+                                .desired_width(175.0),
+                        );
+                        if ui.small_button("Browse...").clicked() {
+                            let picked = if is_voc_mode {
+                                rfd::FileDialog::new()
+                                    .add_filter("VOCALOID DDI", &["ddi"])
+                                    .pick_file()
+                                    .or_else(|| rfd::FileDialog::new().pick_folder())
+                            } else {
+                                rfd::FileDialog::new().pick_folder()
+                            };
+                            if let Some(p) = picked {
+                                *vm_path = p.display().to_string();
+                            }
+                        }
+                        if ui.small_button("X").clicked() {
+                            remove_vm_idx = Some(vi);
+                        }
+                    });
+                }
+                if let Some(ri) = remove_vm_idx {
+                    self.addon_vocal_modes.remove(ri);
+                }
+
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.addon_export_sfpk, "Export .sfpk");
                     ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode");
@@ -825,6 +875,14 @@ impl SilicaStudioApp {
                     self.addon_running = true;
                     self.show_console = true;
                     let mut run_mode = mode;
+                    for (vm_name, vm_path) in &self.addon_vocal_modes {
+                        let nm = vm_name.trim();
+                        let pt = vm_path.trim();
+                        if !nm.is_empty() && !pt.is_empty() {
+                            run_mode.extra_args.push("--vocal-mode".to_string());
+                            run_mode.extra_args.push(format!("{nm}={pt}"));
+                        }
+                    }
                     if self.addon_create_project {
                         run_mode.extra_args.push("--export-project-only".to_string());
                     }
@@ -1617,20 +1675,51 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.store_llsm, "High-Detail Mode");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
+                let mut toggle_vm_group: Option<String> = None;
                 if let Some(proj) = &self.project {
-                    if proj.groups_order.len() > 1 {
+                    if !proj.groups_order.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Pitch Groups to Build:").strong().size(12.0));
+                        ui.label(RichText::new("Pitch / Vocal Mode Groups:").strong().size(12.0));
                         for g in &proj.groups_order {
-                            let mut checked = self.build_selected_groups.contains(g);
-                            if ui.checkbox(&mut checked, g).changed() {
-                                if checked {
-                                    self.build_selected_groups.insert(g.clone());
-                                } else {
-                                    self.build_selected_groups.remove(g);
+                            let is_vm = proj.vocal_mode_groups.contains(g);
+                            ui.horizontal(|ui| {
+                                let mut checked = self.build_selected_groups.contains(g);
+                                if ui.checkbox(&mut checked, g).changed() {
+                                    if checked {
+                                        self.build_selected_groups.insert(g.clone());
+                                    } else {
+                                        self.build_selected_groups.remove(g);
+                                    }
                                 }
-                            }
+                                let vm_btn = egui::Button::new(
+                                    RichText::new(if is_vm { "Vocal Mode" } else { "Base" })
+                                        .size(10.5)
+                                        .color(if is_vm { Color32::WHITE } else { Color32::from_gray(190) }),
+                                )
+                                .fill(if is_vm {
+                                    Color32::from_rgb(122, 74, 186)
+                                } else {
+                                    Color32::from_rgb(48, 52, 60)
+                                });
+                                if ui
+                                    .add(vm_btn)
+                                    .on_hover_text("Toggle between Base Pitch Layer and Yamine Renri R2 STD Vocal Mode")
+                                    .clicked()
+                                {
+                                    toggle_vm_group = Some(g.clone());
+                                }
+                            });
                         }
+                    }
+                }
+                if let Some(tg) = toggle_vm_group {
+                    if let Some(proj) = self.project.as_mut() {
+                        if proj.vocal_mode_groups.contains(&tg) {
+                            proj.vocal_mode_groups.remove(&tg);
+                        } else {
+                            proj.vocal_mode_groups.insert(tg.clone());
+                        }
+                        let _ = crate::project::save_project_manifest(proj);
                     }
                 }
                 ui.separator();
@@ -2357,23 +2446,40 @@ impl eframe::App for SilicaStudioApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Group Name:");
-                        ui.add(egui::TextEdit::singleline(&mut self.new_group_name).desired_width(120.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_group_name)
+                                .hint_text("C4 or Soft_C4")
+                                .desired_width(130.0),
+                        );
                     });
+                    ui.checkbox(&mut self.new_group_is_vocal_mode, "Vocal Mode (Voice Color)");
                     ui.add_space(6.0);
                     if ui.button("Create Group").clicked() {
                         let g = self.new_group_name.trim().to_string();
                         if !g.is_empty() {
                             if let Some(p) = self.project.as_mut() {
                                 if !p.groups_order.contains(&g) {
-                                    let _ = std::fs::create_dir_all(p.root_dir.join(&g));
+                                    let wav_parent = if p.root_dir.join("wav").is_dir() {
+                                        p.root_dir.join("wav")
+                                    } else {
+                                        p.root_dir.clone()
+                                    };
+                                    let _ = std::fs::create_dir_all(wav_parent.join(&g));
                                     p.groups_order.push(g.clone());
                                     p.samples_by_group.insert(g.clone(), Vec::new());
+                                    if self.new_group_is_vocal_mode
+                                        || crate::project::is_group_vocal_mode(&g, &p.vocal_mode_groups)
+                                    {
+                                        p.vocal_mode_groups.insert(g.clone());
+                                    }
+                                    let _ = crate::project::save_project_manifest(p);
                                     self.build_selected_groups.insert(g.clone());
                                     self.selected_group = g;
                                     self.selected_sample_idx = None;
                                     self.loaded_audio = None;
                                 }
                             }
+                            self.new_group_is_vocal_mode = false;
                             close_now = true;
                         }
                     }

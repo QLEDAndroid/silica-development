@@ -25,3 +25,9 @@ Calibrated directly against 11 official Dreamtonics R2 STD voicebanks (`AIKO`, `
 
 ## 5. Official R2 STD Parity Benchmark (`python/tools/benchmark_r2_std.py`)
 - Compares any target `.nofs`/`.svpk`/`.sfpk` against official R2 STD reference banks (`0–100` Parity Score) plus optional `.wav` render QA (peak, clipping, active RMS, 5-band tilt, mid-phrase sharp dips).
+
+## Loudness Anchor Calibration (Python <-> Rust Parity)
+
+- Calibrated against 11 official Dreamtonics R2 STD reference voicebanks (`Voiced Mean Level = -35.42 +/- 1.60 dB`).
+- Both `python/silica_r2_builder.py` (`-20.0` at `-22.0 dBFS`) and `src/dsp.rs` (`-20.6` at `-22.0 dBFS`) now share the same `-22.0 dBFS` reference point and center directly on `-35.42 dB`, eliminating the previous `+7.7 dB` voiced-level offset and aligning both `Voiced Mean Level` and `Consonant-to-Vowel` ratio across Python and Native Rust.
+- Multi-expression Vocal Modes (`voice_color_groups`) run isolated nearest-neighbor diphone backfill per expression family (`__BASE__` vs `VC:<MODE>`) so vocal modes never contaminate base pitch layers or cross-borrow across different modes.

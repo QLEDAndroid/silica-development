@@ -22,3 +22,9 @@
 1. Inspect or create `.sldb` / `.s5db` projects via `silica-cli` / MCP (`run_addon` supports `version`, `vendor`, `profile_png`, `background_png`, `language`, `export_sfpk`).
 2. Compile `.nofs` / `.sfpk` with Neural Boundary Refiner enabled (`neural_align: true`).
 3. Score acoustic parity against official R2 STD references via `python/tools/benchmark_r2_std.py --target <bank.nofs> --ref <official_dir> [--wav <render.wav>]`.
+
+## Vocal Modes & Loudness Anchor Sync (v1.5.0)
+
+- **Yamine Renri R2 STD `voice_color_groups` Schema**: Implemented identically in `src/nofs.rs` (`build_root_config_x91`), `src/dsp.rs`, `src/project.rs` (`is_group_vocal_mode`, `save_project_manifest`), and `python/silica_r2_builder.py` / `r1_to_r2_std_converter.py`. `pt_group` contains base pitch layers only; `pitch_map`, `group_mapdir`, `pt_model`, and `unitsynth_embd` include all base + vocal mode groups; `default_group` is always the middle base pitch layer; nearest-neighbor diphone backfill is strictly partitioned per base/vocal-mode family.
+- **Loudness Anchor Sync**: Both Python (`target_hrms_db = -20.0` at `-22.0 dBFS`) and Native Rust (`target_hdb = -20.6` at `-22.0 dBFS`) are anchored dead-center on the 11-bank official Dreamtonics R2 STD voiced mean (`-35.42 dB`).
+- **CLI / MCP Flags**: `silica-cli build --voice-colors Soft,Dark` (`build_voicebank.voice_colors`), `silica-cli addons run ... --vocal-mode "Soft=path/to/bank.ddi"` (`run_addon.vocal_modes`).

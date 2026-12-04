@@ -2250,9 +2250,13 @@ def _build_exact_vcv_chains_for_group(
     for idx, c in enumerate(art_clips):
         by_first.setdefault(c.phonemes[0], []).append(idx)
 
-    # Sort each bucket so non-sil-ending units are picked before sil-ending units (longer chains!)
+    # Sort each bucket so non-sil-ending units and non-palatal C->{a,u,e,o} come strictly BEFORE palatalized C->i!
     for ph_k, idxs in by_first.items():
-        idxs.sort(key=lambda i: (1 if art_clips[i].ends_with_sil else 0, 0 if art_clips[i].phonemes[-1] in _vset else 1))
+        idxs.sort(key=lambda i: (
+            1 if (ph_k not in _vset and len(art_clips[i].phonemes) >= 2 and art_clips[i].phonemes[1] == "i") else 0,
+            1 if art_clips[i].ends_with_sil else 0,
+            0 if art_clips[i].phonemes[-1] in _vset else 1,
+        ))
 
     used = [False] * len(art_clips)
 
@@ -2297,6 +2301,9 @@ def _build_exact_vcv_chains_for_group(
                     continue
                 if len(art_clips[ci].phonemes) >= 2 and art_clips[ci].phonemes[1] == want_ph:
                     continue
+                # Never splice a non-palatalized V->C onto a palatalized C->i (prevents u->n->i turning "boku no" into "boku nyo"!)
+                if want_ph not in _vset and len(art_clips[ci].phonemes) >= 2 and art_clips[ci].phonemes[1] == "i":
+                    continue
                 if prefer_end and art_clips[ci].ends_with_sil:
                     pick_i = ci
                     break
@@ -2337,7 +2344,7 @@ def _build_exact_vcv_chains_for_group(
             last_c = cur.phonemes[-1]
             c_cands = by_first.get(last_c) or []
             for ci in c_cands:
-                if art_clips[ci].phonemes[-1] in _vset and not art_clips[ci].starts_from_sil and _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) <= 1.2 and _pitch_diff_st(chain_anchor_f0, float(art_clips[ci].f0_hz)) <= 1.2:
+                if art_clips[ci].phonemes[-1] in _vset and art_clips[ci].phonemes[-1] != "i" and not art_clips[ci].starts_from_sil and _pitch_diff_st(float(cur.f0_hz), float(art_clips[ci].f0_hz)) <= 1.2 and _pitch_diff_st(chain_anchor_f0, float(art_clips[ci].f0_hz)) <= 1.2:
                     joined_close = _join_two_clips(cur, art_clips[ci])
                     if joined_close is not None:
                         cur = joined_close
@@ -3238,12 +3245,18 @@ def load_vocaloid_ddb_project(
             _reassigned = {g: [] for g in groups_order}
             _moved = 0
             for _g in groups_order:
+                _diph_cnt: Dict[Tuple[str, ...], int] = {}
                 for _c in clips_by_group[_g]:
-                    if 65.0 <= _c.f0_hz <= 1000.0:
+                    _k = tuple(_c.phonemes)
+                    _diph_cnt[_k] = _diph_cnt.get(_k, 0) + 1
+                for _c in clips_by_group[_g]:
+                    _k = tuple(_c.phonemes)
+                    if 65.0 <= _c.f0_hz <= 1000.0 and _diph_cnt.get(_k, 0) > 1:
                         _cst = 12.0 * math.log2(_c.f0_hz / 440.0) + 69.0
                         _best_g = min(groups_order, key=lambda gg: abs(_cst - _g_med_st[gg]))
                         if _best_g != _g and abs(_cst - _g_med_st[_best_g]) + 0.5 < abs(_cst - _g_med_st[_g]):
                             _reassigned[_best_g].append(_c)
+                            _diph_cnt[_k] -= 1
                             _moved += 1
                             continue
                     _reassigned[_g].append(_c)
@@ -4686,7 +4699,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_voc.add_argument("--pitch-clusters", type=int, default=0, help="Expected pitch layers (0 = auto-detect, default: 0)")
     p_voc.add_argument("--no-sta", action="store_true", help="Skip stationary (STA) units")
     p_voc.add_argument("--no-chain", action="store_true", help="Disable exact-boundary VCV phrase chaining and feed isolated .ddb units")
-    p_voc.add_argument("--language", choices=("auto", "japanese", "english", "mandarin"), default="auto", help="VOCALOID language (default: auto-detect Japanese romaji vs English arpabet)")
+    p_voc.add_argument("--language", choices=("auto", "japanese", "english", "mandarin", "spanish"), default="auto", help="VOCALOID language (default: auto-detect Japanese, English, Mandarin, or Spanish)")
+    p_voc.add_argument("--vocal-mode", action="append", default=[], help="Repeatable 'ModeName=path/to/voice.ddi_or_dir' to merge additional VOCALOID banks as Yamine Renri R2 STD Vocal Modes")
     p_voc.add_argument("--reconstruct", action="store_true", help="Opt-in experimental WSOLA reclist reconstruction for --ddi (default: direct exact .ddi/.ddb extraction)")
     p_voc.add_argument("--no-reconstruct", action="store_true", help=argparse.SUPPRESS)
     p_voc.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder without building .nofs")
@@ -4700,7 +4714,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_utau.add_argument("--include-extras", action="store_true", help="Also scan extra/breath subfolders")
     p_utau.add_argument("--aligner", choices=("hybrid", "henkan", "utar1"), default="hybrid", help="UTAU boundary aligner: hybrid (UTAR1 preutter/overlap anchor + Henkan acoustic snap, default), henkan, or utar1")
     p_utau.add_argument("--language", default="auto", help="Target language (default: auto)")
-    p_utau.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder (project.json + .wav + .lab) without building .nofs")
+    p_utau.add_argument("--vocal-mode", action="append", default=[], help="Repeatable 'ModeName=path/to/utau_bank' to merge additional UTAU voicebanks as Yamine Renri R2 STD Vocal Modes")
+    p_utau.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder (.sldb + .wav + .lab) without building .nofs")
     _add_common_build_args(p_utau)
 
     args = parser.parse_args(argv)
@@ -4714,7 +4729,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.ddi and not args.raw:
                 parser.error("vocaloid mode requires either --ddi <file.ddi> or --raw <archive_or_folder>")
             use_reconstruct = bool(args.raw) or (bool(args.reconstruct) and not bool(args.no_reconstruct))
-            eff_dbfs = (args.target_dbfs if args.target_dbfs is not None else -23.0)
+            eff_dbfs = (args.target_dbfs if args.target_dbfs is not None else -22.0)
             if not use_reconstruct and args.ddi:
                 proj = load_vocaloid_ddb_project(
                     ddi_path=Path(args.ddi),
@@ -4763,7 +4778,73 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     include_sta=(not args.no_sta),
                     max_samples=args.max_samples,
                 )
-            detected_vcolors = None
+            detected_vcolors: List[str] = []
+            for vm_spec in (getattr(args, "vocal_mode", None) or []):
+                if "=" not in vm_spec:
+                    print(f"[VOCALOID/VocalMode] Skipping invalid --vocal-mode '{vm_spec}' (expected ModeName=Path)")
+                    continue
+                raw_mname, raw_mpath = vm_spec.split("=", 1)
+                mname = re.sub(r"[^A-Za-z0-9]+", "", raw_mname.strip())
+                mpath = Path(raw_mpath.strip())
+                if not mname or not mpath.exists():
+                    print(f"[VOCALOID/VocalMode] Skipping '{vm_spec}': invalid name or path not found.")
+                    continue
+                vm_ddi: Optional[Path] = None
+                vm_raw: Optional[str] = None
+                if mpath.is_file() and mpath.suffix.lower() == ".ddi":
+                    vm_ddi = mpath
+                elif mpath.is_dir():
+                    cands = sorted(mpath.glob("*.ddi"))
+                    if cands:
+                        vm_ddi = cands[0]
+                    else:
+                        vm_raw = str(mpath)
+                elif mpath.is_file() and mpath.suffix.lower() == ".zip":
+                    vm_raw = str(mpath)
+                vm_stage = stage_dir / f"vm_{mname}"
+                vm_stage.mkdir(parents=True, exist_ok=True)
+                print(f"[VOCALOID/VocalMode] Loading Vocal Mode '{mname}' from {mpath} ...")
+                if vm_ddi is not None:
+                    vm_proj = load_vocaloid_ddb_project(
+                        ddi_path=vm_ddi,
+                        ddb_path=None,
+                        stage_dir=vm_stage,
+                        voice_name=f"{proj.name}_{mname}",
+                        include_sta=(not args.no_sta),
+                        pitch_clusters=args.pitch_clusters,
+                        max_samples=args.max_samples,
+                        chain_vcv=(not args.no_chain),
+                        target_dbfs=eff_dbfs,
+                        language=args.language,
+                    )
+                elif vm_raw is not None:
+                    if args.language == "english" or (args.language == "auto" and Path(vm_raw).is_dir() and _is_raw_english_dir(Path(vm_raw))):
+                        vm_proj = load_vocaloid_raw_en_project(raw_source=vm_raw, stage_dir=vm_stage, voice_name=f"{proj.name}_{mname}", max_samples=args.max_samples, target_dbfs=eff_dbfs)
+                    elif args.language == "mandarin" or (args.language == "auto" and Path(vm_raw).is_dir() and _is_raw_mandarin_dir(Path(vm_raw))):
+                        vm_proj = load_vocaloid_raw_zh_project(raw_source=vm_raw, stage_dir=vm_stage, voice_name=f"{proj.name}_{mname}", max_samples=args.max_samples, target_dbfs=eff_dbfs)
+                    else:
+                        vm_proj = load_vocaloid_raw_jp_project(raw_source=vm_raw, stage_dir=vm_stage, voice_name=f"{proj.name}_{mname}", max_samples=args.max_samples, target_dbfs=eff_dbfs)
+                else:
+                    print(f"[VOCALOID/VocalMode] Unsupported source for '{mname}': {mpath}")
+                    continue
+                proj.voiced_map.update(vm_proj.voiced_map)
+                merged_cnt = 0
+                for vg in vm_proj.groups_order:
+                    vsmps = vm_proj.samples_by_group.get(vg, [])
+                    if not vsmps:
+                        continue
+                    pref_g = vg if vg.upper().startswith(f"{mname.upper()}_") else f"{mname}_{vg}"
+                    if pref_g not in proj.groups_order:
+                        proj.groups_order.append(pref_g)
+                    for vs in vsmps:
+                        vs.group_name = pref_g
+                    proj.samples_by_group.setdefault(pref_g, []).extend(vsmps)
+                    if pref_g not in detected_vcolors:
+                        detected_vcolors.append(pref_g)
+                    merged_cnt += len(vsmps)
+                print(f"[VOCALOID/VocalMode] Merged Vocal Mode '{mname}': {len(vm_proj.groups_order)} pitch group(s), {merged_cnt} takes.")
+            if not detected_vcolors:
+                detected_vcolors = None
             if getattr(args, "export_project_only", False):
                 out_p = Path(args.output)
                 base_p = out_p.with_suffix("") if out_p.suffix.lower() == ".nofs" else out_p
@@ -4792,7 +4873,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for pnm, is_v in sorted(proj.voiced_map.items()):
                     cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in ("a","e","i","o","u","N") else "consonant")
                     phones_json.append({"name": pnm, "category": cat, "voiced": bool(is_v)})
-                def_idx = len(proj.groups_order) // 2 if proj.groups_order else 0
+                vc_set = {str(v).strip().upper() for v in (detected_vcolors or []) if str(v).strip()}
+                base_gs = [g for g in proj.groups_order if g.strip().upper() not in vc_set]
+                default_g = base_gs[len(base_gs) // 2] if base_gs else (proj.groups_order[0] if proj.groups_order else "")
                 sldb_manifest = {
                     "format": "silica-sldb-v1",
                     "name": voice_title,
@@ -4811,10 +4894,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         {
                             "name": g,
                             "pitch": g,
-                            "is_default": (gi == def_idx),
-                            "is_vocal_mode": False,
+                            "is_default": (g == default_g),
+                            "is_vocal_mode": (g.strip().upper() in vc_set),
                         }
-                        for gi, g in enumerate(proj.groups_order)
+                        for g in proj.groups_order
                     ],
                 }
                 (proj_export_dir / f"{safe_title}.sldb").write_text(json.dumps(sldb_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -4842,6 +4925,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_extras=bool(args.include_extras),
                 aligner=args.aligner,
             )
+            for vm_spec in (getattr(args, "vocal_mode", None) or []):
+                if "=" not in vm_spec:
+                    print(f"[UTAU/VocalMode] Skipping invalid --vocal-mode '{vm_spec}' (expected ModeName=Path)")
+                    continue
+                raw_mname, raw_mpath = vm_spec.split("=", 1)
+                mname = re.sub(r"[^A-Za-z0-9]+", "", raw_mname.strip())
+                mpath = Path(raw_mpath.strip())
+                if not mname or not mpath.is_dir():
+                    print(f"[UTAU/VocalMode] Skipping '{vm_spec}': invalid name or directory not found.")
+                    continue
+                vm_stage = stage_dir / f"utau_vm_{mname}"
+                vm_stage.mkdir(parents=True, exist_ok=True)
+                print(f"[UTAU/VocalMode] Loading extra Vocal Mode '{mname}' from {mpath} ...")
+                vm_proj, _ = load_utau_bank_project(
+                    bank_root=mpath,
+                    stage_dir=vm_stage,
+                    voice_name=f"{proj.name}_{mname}",
+                    max_samples=args.max_samples,
+                    export_lab_dir=None,
+                    include_extras=bool(args.include_extras),
+                    aligner=args.aligner,
+                )
+                proj.voiced_map.update(vm_proj.voiced_map)
+                if detected_vcolors is None:
+                    detected_vcolors = []
+                for vg in vm_proj.groups_order:
+                    vsmps = vm_proj.samples_by_group.get(vg, [])
+                    if not vsmps:
+                        continue
+                    pref_g = vg if vg.upper().startswith(f"{mname.upper()}_") else f"{mname}_{vg}"
+                    if pref_g not in proj.groups_order:
+                        proj.groups_order.append(pref_g)
+                    for vs in vsmps:
+                        vs.group_name = pref_g
+                    proj.samples_by_group.setdefault(pref_g, []).extend(vsmps)
+                    if pref_g not in detected_vcolors:
+                        detected_vcolors.append(pref_g)
+                    if proj_export_dir is not None:
+                        gdir = proj_export_dir / "wav" / pref_g
+                        gdir.mkdir(parents=True, exist_ok=True)
+                        for vs in vsmps:
+                            shutil.copy2(vs.wav_path, gdir / f"{vs.sample_name}.wav")
+                            lab_lines = [
+                                f"{int(round(vs.boundaries[bi] * 1e7))} {int(round(vs.boundaries[bi + 1] * 1e7))} {ph}"
+                                for bi, ph in enumerate(vs.phonemes)
+                            ]
+                            (gdir / f"{vs.sample_name}.lab").write_text("\n".join(lab_lines) + "\n", encoding="utf-8")
             if proj_export_dir is not None:
                 voice_title = (args.name or proj.name or "SilicaVoice").strip()
                 safe_title = re.sub(r"[^A-Za-z0-9_\-]+", "_", voice_title).strip("_") or "SilicaVoice"
@@ -4850,7 +4980,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for pnm, is_v in sorted(proj.voiced_map.items()):
                     cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in ("a","e","i","o","u","N") else "consonant")
                     phones_json.append({"name": pnm, "category": cat, "voiced": bool(is_v)})
-                def_idx = len(proj.groups_order) // 2 if proj.groups_order else 0
+                base_gs = [g for g in proj.groups_order if g.strip().upper() not in vc_set]
+                default_g = base_gs[len(base_gs) // 2] if base_gs else (proj.groups_order[0] if proj.groups_order else "")
                 sldb_manifest = {
                     "format": "silica-sldb-v1",
                     "name": voice_title,
@@ -4869,10 +5000,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         {
                             "name": g,
                             "pitch": g,
-                            "is_default": (gi == def_idx),
+                            "is_default": (g == default_g),
                             "is_vocal_mode": (g.strip().upper() in vc_set),
                         }
-                        for gi, g in enumerate(proj.groups_order)
+                        for g in proj.groups_order
                     ],
                 }
                 (proj_export_dir / f"{safe_title}.sldb").write_text(json.dumps(sldb_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -4888,7 +5019,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             voice_vendor=args.vendor,
             donor_nofs_path=Path(args.donor) if args.donor else None,
             pitch_mode=args.pitch_mode,
-            target_rms_dbfs=(args.target_dbfs if args.target_dbfs is not None else (-23.0 if args.mode == "vocaloid" else -22.0)),
+            target_rms_dbfs=(args.target_dbfs if args.target_dbfs is not None else -22.0),
             voice_colors=detected_vcolors,
             store_llsm=args.store_llsm,
             progress_cb=print,

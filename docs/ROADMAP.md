@@ -15,3 +15,7 @@
   - External VOCALOID Importer Addon: merge multiple standalone `.ddi`/`.ddb` voice colors (e.g., Original + Soft + Dark + Sweet) into one multi-color R2 STD `.nofs`/`.sfpk`.
   - External UTAU Importer Addon: Henkan-style voice-color subfolder auto-mapping and UI override.
 - Continued official R2 STD parity tuning guided by `benchmark_r2_std.py` scorecards.
+
+### Completed in v1.5.0
+- [x] **Vocal Modes (Yamine Renri R2 STD `voice_color_groups`)** across Native Rust core/UI/CLI/MCP, Python builder, External VOCALOID Importer (`--vocal-mode` multi-bank merging), and External UTAU Importer.
+- [x] **Python <-> Native Rust Loudness Anchor Sync** centered on the 11-bank official Dreamtonics R2 STD `-35.42 dB` baseline.

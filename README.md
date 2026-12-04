@@ -24,3 +24,11 @@ cargo build --release --bin silica-studio
 # Build Headless CLI & MCP Server
 cargo build --release --bin silica-cli
 ```
+
+## Vocal Modes (Yamine Renri R2 STD)
+
+Silica Creator supports multi-expression **Vocal Modes** (`voice_color_groups` matching official Yamine Renri R2 STD `.nofs` banks) across all three workflows:
+
+- **Native Rust Mode**: Toggle any group between **Base** and **Vocal Mode** directly in the right-hand Build Inspector (persisted as `is_vocal_mode` in `.sldb`), create new Vocal Mode groups (e.g., `Soft_C4`, `Dark_G4`) from **Add Pitch Group**, or pass `--voice-colors Soft,Dark` via `silica-cli` / MCP.
+- **External VOCALOID Importer Addon**: Merge multiple standalone VOCALOID `.ddi`/`.ddb` voicebanks (e.g., Base + `Soft` + `Dark`) into a single multi-color R2 STD `.nofs`/`.sfpk` (or editable `.sldb` project) via the **Vocal Modes (Optional)** list in the Addons modal or repeatable `--vocal-mode "Soft=path/to/soft.ddi"`.
+- **External UTAU Importer Addon**: Automatically detects Henkan-style multi-color subfolders inside one UTAU bank AND supports merging additional standalone UTAU banks via `--vocal-mode "ModeName=path/to/bank"`.

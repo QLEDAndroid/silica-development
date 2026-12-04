@@ -132,6 +132,20 @@ fn flag_val(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
+fn flag_vals(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
@@ -191,6 +205,7 @@ fn op_inspect_project(project_dir: &Path) -> Result<Value, String> {
         total_warnings += warn_cnt;
         groups_json.push(json!({
             "name": g,
+            "is_vocal_mode": proj.vocal_mode_groups.contains(g),
             "samples": smps.len(),
             "warnings": warn_cnt,
             "unlabeled": unlabeled
@@ -467,6 +482,7 @@ struct BuildParams {
     auto_sanitize: bool,
     export_sfpk: bool,
     selected_groups: Vec<String>,
+    voice_colors: Vec<String>,
     synth_missing_cl_br: bool,
     pitch_mode: dsp::PitchEstimatorMode,
     analysis_threads: usize,
@@ -499,6 +515,7 @@ fn op_build(params: BuildParams, stream_logs: bool) -> Result<Value, String> {
         auto_sanitize: params.auto_sanitize,
         export_sfpk: params.export_sfpk,
         selected_groups: params.selected_groups,
+        voice_colors: params.voice_colors,
         synth_missing_cl_br: params.synth_missing_cl_br,
         pitch_mode: params.pitch_mode,
         analysis_threads: params.analysis_threads,
@@ -734,6 +751,7 @@ fn op_run_addon(
     background_png: String,
     language: String,
     version: String,
+    vocal_modes: Vec<String>,
     export_sfpk: bool,
     store_llsm: bool,
     stream_logs: bool,
@@ -743,13 +761,20 @@ fn op_run_addon(
         .into_iter()
         .find(|a| a.manifest.id == addon_id)
         .ok_or_else(|| format!("Addon '{}' not found. Run `addons list` to see installed addons.", addon_id))?;
-    let mode = addon
+    let mut mode = addon
         .manifest
         .modes
         .iter()
         .find(|m| m.id == mode_id)
         .cloned()
         .ok_or_else(|| format!("Mode '{}' not found in addon '{}'.", mode_id, addon_id))?;
+    for vm in vocal_modes {
+        let t = vm.trim();
+        if !t.is_empty() {
+            mode.extra_args.push("--vocal-mode".to_string());
+            mode.extra_args.push(t.to_string());
+        }
+    }
 
     let (tx, rx) = mpsc::channel();
     addons::run_addon_async(
@@ -874,7 +899,7 @@ fn cli_draft_labels(args: &[String]) -> Result<Value, String> {
 fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
     let pos = positional_args(
         args,
-        &["--out", "--name", "--version", "--groups", "--pitch", "--threads", "--target-dbfs"],
+        &["--out", "--name", "--version", "--vendor", "--profile", "--background", "--groups", "--voice-colors", "--pitch", "--threads", "--target-dbfs"],
     );
     let dir = pos.first().ok_or("Missing <project_dir>")?;
     let out = flag_val(args, "--out").ok_or("Missing --out <output.nofs>")?;
@@ -891,6 +916,9 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
     let selected_groups: Vec<String> = flag_val(args, "--groups")
         .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
+    let voice_colors: Vec<String> = flag_val(args, "--voice-colors")
+        .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
 
     let params = BuildParams {
         project_dir: PathBuf::from(dir),
@@ -904,6 +932,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         auto_sanitize: !has_flag(args, "--no-sanitize"),
         export_sfpk: !has_flag(args, "--no-sfpk"),
         selected_groups,
+        voice_colors,
         synth_missing_cl_br: !has_flag(args, "--no-clbr"),
         pitch_mode: pitch,
         analysis_threads: threads,
@@ -939,7 +968,7 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
     match sub {
         "list" => Ok(op_list_addons()),
         "run" => {
-            let pos = positional_args(rest, &["--input", "--out", "--name", "--version", "--vendor", "--profile", "--background", "--language"]);
+            let pos = positional_args(rest, &["--input", "--out", "--name", "--version", "--vendor", "--profile", "--background", "--language", "--vocal-mode"]);
             if pos.len() < 2 {
                 return Err("Usage: silica-cli addons run <addon_id> <mode_id> --input <path> --out <output.nofs> --name <str>".into());
             }
@@ -951,6 +980,7 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
             let profile = flag_val(rest, "--profile").unwrap_or_default();
             let bg = flag_val(rest, "--background").unwrap_or_default();
             let lang = flag_val(rest, "--language").unwrap_or_else(|| "japanese".into());
+            let vocal_modes = flag_vals(rest, "--vocal-mode");
             op_run_addon(
                 &pos[0],
                 &pos[1],
@@ -962,6 +992,7 @@ fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {
                 bg,
                 lang,
                 version,
+                vocal_modes,
                 !has_flag(rest, "--no-sfpk"),
                 has_flag(rest, "--hq"),
                 stream_logs,
@@ -1396,6 +1427,11 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
+            let voice_colors: Vec<String> = args
+                .get("voice_colors")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
 
             let params = BuildParams {
                 project_dir: PathBuf::from(dir),
@@ -1417,6 +1453,7 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 auto_sanitize: args.get("auto_sanitize").and_then(|v| v.as_bool()).unwrap_or(true),
                 export_sfpk: args.get("export_sfpk").and_then(|v| v.as_bool()).unwrap_or(true),
                 selected_groups,
+                voice_colors,
                 synth_missing_cl_br: args
                     .get("synth_missing_cl_br")
                     .and_then(|v| v.as_bool())
@@ -1458,6 +1495,10 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("100")
                 .to_string(),
+            args.get("vocal_modes")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default(),
             args.get("export_sfpk").and_then(|v| v.as_bool()).unwrap_or(true),
             args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),
             false,
