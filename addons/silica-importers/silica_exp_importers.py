@@ -202,8 +202,11 @@ def xsampa_to_r2_ja(ph: str) -> Optional[str]:
     clean = ph.strip().lstrip("^")
     if clean in XSAMPA_TO_R2_JA:
         return XSAMPA_TO_R2_JA[clean]
-    if clean.lower() in XSAMPA_TO_R2_JA:
-        return XSAMPA_TO_R2_JA[clean.lower()]
+    low = clean.lower()
+    if low in XSAMPA_TO_R2_JA:
+        return XSAMPA_TO_R2_JA[low]
+    if low in ("br", "asp") or (low.startswith("br") and low[2:].isdigit()):
+        return "br"
     return None
 
 # VOCALOID V2/V3/V4/V5 English X-SAMPA -> SynthV R2 English `arpabet` phoneset
@@ -609,6 +612,9 @@ def xsampa_to_r2_es(ph: str) -> Optional[str]:
     s = ph.strip().lstrip("^")
     if not s:
         return None
+    low = s.lower()
+    if low in ("br", "asp") or (low.startswith("br") and low[2:].isdigit()):
+        return "br"
     return XSAMPA_TO_R2_ES.get(s)
 
 

@@ -1471,7 +1471,7 @@ _JP_ROMAJI_UDE_41 = frozenset({
 })
 _JP_ROMAJI_CANON_MAP = {
     "pau": "sil", "sp": "sil", "R": "sil", "-": "sil",
-    "br": "sil", "br1": "sil", "br2": "sil", "br3": "sil", "br4": "sil", "br5": "sil",
+    "br1": "br", "br2": "br", "br3": "br", "br4": "br", "br5": "br",
     "fy": "f", "vy": "v", "dz": "z", "dj": "j", "zy": "j", "sy": "sh", "cy": "ch", "tu": "ts",
 }
 _JP_PURE_VOWELS = frozenset({"a", "i", "u", "e", "o"})
@@ -1515,9 +1515,9 @@ def sanitize_project_annotations(
                         phs[i] = _JP_ROMAJI_CANON_MAP[ph]
                         n_phone_mapped += 1
                     elif ph.startswith("br") and ph[2:].isdigit():
-                        phs[i] = "sil"
+                        phs[i] = "br"
                         n_phone_mapped += 1
-                    elif ph not in _JP_ROMAJI_UDE_41:
+                    elif ph != "br" and ph not in _JP_ROMAJI_UDE_41:
                         oov_hit = True
                         break
                 if oov_hit:

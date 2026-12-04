@@ -499,7 +499,8 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                 let mut oov = false;
                 for ph in &mut phs {
                     let mapped = match ph.as_str() {
-                        "pau" | "sp" | "R" | "-" | "br" | "br1" | "br2" | "br3" | "br4" | "br5" => Some("sil"),
+                        "pau" | "sp" | "R" | "-" => Some("sil"),
+                        "br1" | "br2" | "br3" | "br4" | "br5" => Some("br"),
                         "fy" => Some("f"),
                         "vy" => Some("v"),
                         "dz" => Some("z"),
@@ -512,10 +513,10 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                     if let Some(m) = mapped {
                         *ph = m.to_string();
                         rep.phones_canonicalized += 1;
-                    } else if ph.starts_with("br") && ph[2..].chars().all(|c| c.is_ascii_digit()) {
-                        *ph = "sil".to_string();
+                    } else if ph.starts_with("br") && ph.len() > 2 && ph[2..].chars().all(|c| c.is_ascii_digit()) {
+                        *ph = "br".to_string();
                         rep.phones_canonicalized += 1;
-                    } else if !valid_41.contains(ph.as_str()) {
+                    } else if ph != "br" && !valid_41.contains(ph.as_str()) {
                         oov = true;
                         break;
                     }

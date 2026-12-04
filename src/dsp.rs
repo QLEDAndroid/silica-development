@@ -341,6 +341,12 @@ fn pitch_midi(label: &str) -> i32 {
 }
 
 #[derive(Clone)]
+struct PhoneClip {
+    lcod_rows: Vec<Vec<u8>>,
+    spec64: Vec<Vec<f32>>,
+}
+
+#[derive(Clone)]
 struct PackedUnit {
     txt: Vec<u8>,
     txtp: Vec<u8>,
@@ -351,6 +357,7 @@ struct PackedUnit {
     median_f0: f32,
     n_frames: usize,
     diphones: Vec<(String, String)>,
+    extracted_clips: Vec<(String, PhoneClip)>,
 }
 
 fn make_synthetic_cl_br_unit(
@@ -480,6 +487,140 @@ fn make_synthetic_cl_br_unit(
         median_f0: f_val,
         n_frames,
         diphones,
+        extracted_clips: Vec::new(),
+    }
+}
+
+fn make_silent_or_breath_clip(n_frames: usize, f_val: f32, is_breath: bool) -> PhoneClip {
+    let n = n_frames.max(2);
+    let mut spec64 = vec![vec![-10.0f32; 64]; n];
+    if is_breath {
+        for fi in 0..n {
+            let u = fi as f32 / (n - 1).max(1) as f32;
+            let env = (std::f32::consts::PI * u.clamp(0.0, 1.0)).sin();
+            for k in 0..64 {
+                let frac = k as f32 / 63.0;
+                let base = -5.8 - 1.8 * frac;
+                spec64[fi][k] = -10.0 + (base - (-10.0)) * env;
+            }
+        }
+    }
+    let rd_u16 = ((1.20f32 / 5.0) * 65535.0).round() as u16;
+    let mut lcod_rows = Vec::with_capacity(n);
+    for fi in 0..n {
+        let mut row = vec![0u8; 98];
+        row[0] = 0;
+        row[1..5].copy_from_slice(&f_val.to_le_bytes());
+        row[5..7].copy_from_slice(&rd_u16.to_le_bytes());
+        let sp = &spec64[fi];
+        let mut cmin = f32::INFINITY;
+        let mut cmax = f32::NEG_INFINITY;
+        for &v in sp {
+            cmin = cmin.min(v);
+            cmax = cmax.max(v);
+        }
+        if (cmax - cmin) < 1e-6 {
+            cmax = cmin + 1.0;
+        }
+        row[7..11].copy_from_slice(&cmin.to_le_bytes());
+        row[11..15].copy_from_slice(&cmax.to_le_bytes());
+        let mut sp_u8 = [0u8; 64];
+        for k in 0..64 {
+            sp_u8[k] = (((sp[k] - cmin) / (cmax - cmin)) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        row[15] = sp_u8[0];
+        row[16] = 0;
+        for blk in 0..4 {
+            let off = 17 + blk * 17;
+            row[off] = 0x88;
+            row[off + 1..off + 17].copy_from_slice(&sp_u8[blk * 16..(blk + 1) * 16]);
+        }
+        row[85..89].copy_from_slice(&0.999f32.to_le_bytes());
+        row[89..93].copy_from_slice(&1.000f32.to_le_bytes());
+        for k in 0..5 {
+            row[93 + k] = 255;
+        }
+        lcod_rows.push(row);
+    }
+    PhoneClip { lcod_rows, spec64 }
+}
+
+fn make_spliced_cl_br_unit(
+    segments: &[(&str, &PhoneClip)],
+    tables: &CoderTables,
+    group_f0_hz: f32,
+) -> PackedUnit {
+    let f_val = group_f0_hz.clamp(80.0, 1200.0);
+    let mut phonemes: Vec<String> = Vec::with_capacity(segments.len());
+    let mut boundaries: Vec<f64> = Vec::with_capacity(segments.len() + 1);
+    boundaries.push(0.0);
+    let mut lcod_items: Vec<Vec<u8>> = Vec::new();
+    let mut spec64_all: Vec<Vec<f32>> = Vec::new();
+
+    for &(ph, clip) in segments {
+        phonemes.push(ph.to_string());
+        lcod_items.extend(clip.lcod_rows.iter().cloned());
+        spec64_all.extend(clip.spec64.iter().cloned());
+        boundaries.push(lcod_items.len() as f64 * HOP_SEC);
+    }
+    let n_frames = lcod_items.len();
+
+    let mut lcod_desc = Vec::new();
+    lcod_desc.extend_from_slice(&5u16.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x22, 0x12]);
+    lcod_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&1.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x22, 0x00]);
+    lcod_desc.extend_from_slice(&[0x22, 0x11]);
+    lcod_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&5.0f32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x33, 0x22]);
+    lcod_desc.extend_from_slice(&64u32.to_le_bytes());
+    lcod_desc.extend_from_slice(&[0x33, 0x02]);
+    lcod_desc.extend_from_slice(&5u32.to_le_bytes());
+    lcod_desc.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut thumb_desc = Vec::new();
+    thumb_desc.extend_from_slice(&2u16.to_le_bytes());
+    thumb_desc.extend_from_slice(&[0x33, 0x00]);
+    thumb_desc.extend_from_slice(&32u32.to_le_bytes());
+    thumb_desc.extend_from_slice(&[0x12, 0x01]);
+    thumb_desc.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut thumb_items = Vec::new();
+    for b0 in (0..n_frames).step_by(6) {
+        let b1 = (b0 + 6).min(n_frames);
+        let cnt = (b1 - b0) as f32;
+        let mut avg = [0.0f32; 32];
+        for fi in b0..b1 {
+            for r in 0..64 {
+                let s = spec64_all[fi][r];
+                for c in 0..32 {
+                    avg[c] += s * tables.thumb_mat[r * 32 + c];
+                }
+            }
+        }
+        let mut item = Vec::with_capacity(32 * 4 + 2);
+        for c in 0..32 {
+            item.extend_from_slice(&(avg[c] / cnt).to_le_bytes());
+        }
+        item.extend_from_slice(&((b1 - b0) as i16).to_le_bytes());
+        thumb_items.push(item);
+    }
+
+    let (txt, txtp) = build_txt_and_txtp(&phonemes, &boundaries);
+    let diphones: Vec<(String, String)> = phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
+    PackedUnit {
+        txt,
+        txtp,
+        thumb_desc,
+        thumb_items,
+        lcod_desc,
+        lcod_items,
+        median_f0: f_val,
+        n_frames,
+        diphones,
+        extracted_clips: Vec::new(),
     }
 }
 
@@ -1134,6 +1275,30 @@ fn analyze_and_pack_unit(
     } else {
         smp.boundaries.clone()
     };
+    let mut extracted_clips: Vec<(String, PhoneClip)> = Vec::new();
+    for (pi, ph) in smp.phonemes.iter().enumerate() {
+        if matches!(ph.as_str(), "sil" | "pau" | "sp") {
+            continue;
+        }
+        let f0 = ((final_bnds[pi] / HOP_SEC).round() as usize).min(n_frames);
+        let f1 = ((final_bnds[pi + 1] / HOP_SEC).round() as usize).min(n_frames);
+        let flen = f1.saturating_sub(f0);
+        if flen >= 4 && flen <= 55 {
+            let take_len = flen.min(24);
+            let s0 = f0 + (flen - take_len) / 2;
+            let s1 = (s0 + take_len).min(n_frames);
+            if s1 > s0 {
+                extracted_clips.push((
+                    ph.clone(),
+                    PhoneClip {
+                        lcod_rows: lcod_items[s0..s1].to_vec(),
+                        spec64: spec64_all[s0..s1].to_vec(),
+                    },
+                ));
+            }
+        }
+    }
+
     let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &final_bnds);
     Ok(PackedUnit {
         txt,
@@ -1145,6 +1310,7 @@ fn analyze_and_pack_unit(
         median_f0: med_f0,
         n_frames,
         diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
+        extracted_clips,
     })
 }
 
@@ -1362,41 +1528,74 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     vec!["t", "d", "k", "g", "p", "b", "s", "sh", "z", "j", "ts", "ch", "h", "f", "m", "n", "r", "w", "y"],
                 ),
             };
+            // Build map of REAL recorded phone clips from this group's analyzed units
+            // so we NEVER inject fake silent vowels/consonants into the voicebank!
+            let mut real_clips: HashMap<String, PhoneClip> = HashMap::new();
+            for u in &mut units {
+                for (ph, clip) in u.extracted_clips.drain(..) {
+                    let replace = match real_clips.get(&ph) {
+                        None => true,
+                        Some(prev) => clip.lcod_rows.len() > prev.lcod_rows.len(),
+                    };
+                    if replace {
+                        real_clips.insert(ph, clip);
+                    }
+                }
+            }
+            let sil_c = make_silent_or_breath_clip(10, g_med, false);
+            let cl_c = make_silent_or_breath_clip(12, g_med, false);
+            let br_c = real_clips
+                .get("br")
+                .cloned()
+                .unwrap_or_else(|| make_silent_or_breath_clip(30, g_med, true));
+
             let mut added_syn = 0usize;
             if need_cl {
-                let phs = vec!["sil".into(), "cl".into(), "sil".into()];
-                let bnds = vec![0.0, 0.06, 0.14, 0.22];
-                units.push(make_synthetic_cl_br_unit(&phs, &bnds, &tables, g_med, false));
+                units.push(make_spliced_cl_br_unit(&[("sil", &sil_c), ("cl", &cl_c), ("sil", &sil_c)], &tables, g_med));
                 added_syn += 1;
                 for &v in &core_vowels {
-                    let phs_v = vec!["sil".into(), "cl".into(), v.into(), "cl".into(), "sil".into()];
-                    let bnds_v = vec![0.0, 0.05, 0.11, 0.22, 0.28, 0.34];
-                    units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, false));
-                    added_syn += 1;
+                    if let Some(vc) = real_clips.get(v) {
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("cl", &cl_c), (v, vc), ("cl", &cl_c), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 1;
+                    }
                 }
                 for &c in &core_consonants {
-                    let phs_c = vec!["sil".into(), "cl".into(), c.into(), "sil".into()];
-                    let bnds_c = vec![0.0, 0.05, 0.11, 0.19, 0.25];
-                    units.push(make_synthetic_cl_br_unit(&phs_c, &bnds_c, &tables, g_med, false));
-                    added_syn += 1;
+                    if let Some(cc) = real_clips.get(c) {
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("cl", &cl_c), (c, cc), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 1;
+                    }
                 }
             }
             if need_br {
-                let phs = vec!["sil".into(), "br".into(), "sil".into()];
-                let bnds = vec![0.0, 0.06, 0.24, 0.32];
-                units.push(make_synthetic_cl_br_unit(&phs, &bnds, &tables, g_med, true));
+                units.push(make_spliced_cl_br_unit(&[("sil", &sil_c), ("br", &br_c), ("sil", &sil_c)], &tables, g_med));
                 added_syn += 1;
                 for &v in &core_vowels {
-                    let phs_v = vec!["sil".into(), "br".into(), v.into(), "br".into(), "sil".into()];
-                    let bnds_v = vec![0.0, 0.05, 0.20, 0.30, 0.45, 0.52];
-                    units.push(make_synthetic_cl_br_unit(&phs_v, &bnds_v, &tables, g_med, true));
-                    added_syn += 1;
+                    if let Some(vc) = real_clips.get(v) {
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("br", &br_c), (v, vc), ("br", &br_c), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 1;
+                    }
                 }
                 for &c in &core_consonants {
-                    let phs_c = vec!["sil".into(), "br".into(), c.into(), "sil".into()];
-                    let bnds_c = vec![0.0, 0.05, 0.20, 0.28, 0.34];
-                    units.push(make_synthetic_cl_br_unit(&phs_c, &bnds_c, &tables, g_med, true));
-                    added_syn += 1;
+                    if let Some(cc) = real_clips.get(c) {
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("br", &br_c), (c, cc), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 1;
+                    }
                 }
             }
             log(format!(
@@ -1412,6 +1611,9 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             ));
         }
 
+        for u in &mut units {
+            u.extracted_clips.clear();
+        }
         // Preserve voice-color prefix (e.g. "SG_C4", "Soft_F4") or single-pitch vocal mode name (e.g. "Soft")
         let is_vc = crate::project::is_group_vocal_mode(gname, &explicit_vc);
         let final_group_label = if let Some((prefix, _tail)) = gname.rsplit_once('_') {
