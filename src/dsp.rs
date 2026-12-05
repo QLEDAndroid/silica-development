@@ -353,7 +353,25 @@ fn estimate_f0_yin(x: &[f32], n_frames: usize, voiced_gate: &[bool], f0_min: f64
             }
             found = best_val <= 0.38;
         }
-        let hz = if found { (sr_y / best_tau as f64) as f32 } else { 0.0 };
+        let hz = if found {
+            let tau_f = if best_tau > 1 && best_tau < max_tau {
+                let s0 = cmnd[best_tau - 1];
+                let s1 = cmnd[best_tau];
+                let s2 = cmnd[best_tau + 1];
+                let denom = s0 - 2.0 * s1 + s2;
+                let delta = if denom.abs() > 1e-12 {
+                    (0.5 * (s0 - s2) / denom).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                };
+                best_tau as f64 + delta
+            } else {
+                best_tau as f64
+            };
+            (sr_y / tau_f) as f32
+        } else {
+            0.0
+        };
         raw_v.push(hz);
         v_idx.push(fi);
     }
@@ -1069,7 +1087,7 @@ fn analyze_and_pack_unit(
         let uc: u8 = match p {
             "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
             | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts`" | "ts`h" => 1,
-            "f" | "fy" | "th" | "h" | "hh" | "hy" | "C" | "x" => 2,
+            "f" | "fy" | "th" | "C" | "x" => 2,
             "s" | "sh" | "s\\" | "s`" => 3,
             _ => 0,
         };
@@ -1323,7 +1341,7 @@ fn analyze_and_pack_unit(
         let target_hdb = -21.9 + reg_comp_db + (target_dbfs - (-22.0));
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.55 - 1.15).clamp(-3.5, 1.5);
+        let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
 
         for fi in 0..n_frames {
             if sil_mask[fi] {
@@ -1872,7 +1890,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 for &c in &core_consonants {
                     if let Some(cc) = real_clips.get(c) {
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("cl", &cl_c), (c, cc), ("cl", &cl_c), ("sil", &sil_c)],
+                            &[("sil", &sil_c), ("cl", &cl_c), (c, cc), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
@@ -1896,7 +1914,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 for &c in &core_consonants {
                     if let Some(cc) = real_clips.get(c) {
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("br", &br_c), (c, cc), ("br", &br_c), ("sil", &sil_c)],
+                            &[("sil", &sil_c), ("br", &br_c), (c, cc), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
