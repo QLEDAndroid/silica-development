@@ -307,6 +307,38 @@ def analyze_wav(wav_path: Path) -> Dict[str, object]:
                 dips += 1
                 last_dip = t_s
 
+    # Fine-grained vocal bands (rel 350-1000 Hz body) + deep (>12 dB) mid-phrase dips
+    hop10 = max(1, int(sr * 0.010))
+    win25 = max(64, int(sr * 0.025))
+    nfr25 = max(0, (len(x) - win25) // hop10)
+    sub_db = mid_db = himid_db = sibil_db = air_db = 0.0
+    dips12 = 0
+    if nfr25 > 6:
+        w25 = np.hanning(win25).astype(np.float32)
+        rms10 = np.empty(nfr25, dtype=np.float32)
+        act_segs = []
+        for fi in range(nfr25):
+            seg = x[fi * hop10 : fi * hop10 + win25]
+            rv = 20.0 * math.log10(float(np.sqrt(np.mean(seg ** 2) + 1e-12)))
+            rms10[fi] = rv
+            if rv > -45.0:
+                act_segs.append(seg * w25)
+        for fi in range(3, nfr25 - 3):
+            if rms10[fi - 3] > -45.0 and rms10[fi + 3] > -45.0 and (min(rms10[fi - 3], rms10[fi + 3]) - rms10[fi]) > 12.0:
+                dips12 += 1
+        if act_segs:
+            sp2 = (np.abs(np.fft.rfft(np.stack(act_segs, axis=0), n=2048, axis=1)) ** 2)
+            f2 = np.fft.rfftfreq(2048, 1.0 / sr)
+            def _bdb(a: float, b: float) -> float:
+                m = (f2 >= a) & (f2 < b)
+                return 10.0 * math.log10(float(np.mean(sp2[:, m])) + 1e-18)
+            body = _bdb(350, 1000)
+            sub_db = _bdb(100, 350) - body
+            mid_db = _bdb(1000, 3000) - body
+            himid_db = _bdb(3000, 6000) - body
+            sibil_db = _bdb(6000, 10000) - body
+            air_db = _bdb(10000, 16000) - body
+
     return {
         "file": str(wav_path),
         "duration_s": round(len(x) / float(sr), 2),
@@ -318,6 +350,12 @@ def analyze_wav(wav_path: Path) -> Dict[str, object]:
         "tilt_8_16k_db": round(float(eb_rel[3]), 1),
         "tilt_16k_plus_db": round(float(eb_rel[4]), 1),
         "sharp_dips_gt14db": dips,
+        "deep_dips_gt12db": dips12,
+        "sub_100_350_db": round(sub_db, 2),
+        "mid_1_3k_db": round(mid_db, 2),
+        "himid_3_6k_db": round(himid_db, 2),
+        "sibil_6_10k_db": round(sibil_db, 2),
+        "air_10_16k_db": round(air_db, 2),
     }
 
 
@@ -403,10 +441,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--target", help="Path to primary target .nofs/.sfpk (e.g. Python build)")
     ap.add_argument("--target2", help="Optional second target .nofs/.sfpk (e.g. Native Rust build) for 3-way parity check")
     ap.add_argument("--project", help="Auto-build this project folder in BOTH Python and Native Rust (silica-cli) and run 3-way benchmark!")
-    ap.add_argument("--cli", help="Optional explicit path to silica-cli.exe (auto-detected if omitted)")
-    ap.add_argument("--ref", nargs="*", default=[], help="One or more official R2 STD .nofs files or folders (e.g. D:\\SilicaTrainBanks)")
-    ap.add_argument("--wav", help="Optional rendered .wav file to measure")
-    ap.add_argument("--ref-wav", help="Optional official reference .wav render for A/B comparison")
+    ap.add_argument("--cli", "--rust-cli", dest="cli", help="Optional explicit path to silica-cli.exe (auto-detected if omitted)")
+    ap.add_argument("--ref", "--official-dir", dest="ref", nargs="*", default=[], help="One or more official R2 STD .nofs files or folders (e.g. D:\\SilicaTrainBanks)")
+    ap.add_argument("--keep-nofs", help="Optional folder to save auto-built python_build.nofs and rust_build.nofs instead of deleting temp files")
+    ap.add_argument("--wav", help="Optional rendered .wav file (e.g. Python MixDown) to measure")
+    ap.add_argument("--wav2", help="Optional second rendered .wav file (e.g. Native Rust MixDown) for 3-way WAV comparison")
+    ap.add_argument("--ref-wav", help="Optional reference .wav render (e.g. v100 MixDown) for A/B or 3-way comparison")
     ap.add_argument("--max-units", type=int, default=60, help="Max sampled units per pitch group (default: 60)")
     ap.add_argument("--json-out", help="Optional path to save full JSON benchmark report")
     args = ap.parse_args(argv)
@@ -441,8 +481,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if cli_bin is None:
             raise SystemExit("Could not auto-locate silica-cli binary; pass --cli <path/to/silica-cli.exe>")
 
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="silica_bench_")
-        tmp_dir = Path(tmp_ctx.name)
+        if args.keep_nofs:
+            tmp_dir = Path(args.keep_nofs).resolve()
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="silica_bench_")
+            tmp_dir = Path(tmp_ctx.name)
         py_nofs = tmp_dir / "python_build.nofs"
         rs_nofs = tmp_dir / "rust_build.nofs"
 
@@ -531,18 +575,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if k != "file":
                     print(f"  {k:<22s}: {v}")
 
-    if args.wav:
-        w_m = analyze_wav(Path(args.wav))
-        report["target_wav"] = w_m
-        print(f"\n=== WAV Render QA: {Path(args.wav).name} ===")
-        print(f"  Peak={w_m['peak_dbfs']} dBFS | Clipped={w_m['clipped_samples']} | ActiveMed={w_m['active_med_dbfs']} dBFS | SharpDips(>14dB)={w_m['sharp_dips_gt14db']}")
-        print(f"  Spectral Tilt (rel 0.1-1k): 1-4k={w_m['tilt_1_4k_db']:+.1f} dB | 4-8k={w_m['tilt_4_8k_db']:+.1f} dB | 8-16k={w_m['tilt_8_16k_db']:+.1f} dB | 16k+={w_m['tilt_16k_plus_db']:+.1f} dB")
+    if args.wav or args.wav2:
+        wav_rows: List[Tuple[str, Dict[str, object]]] = []
         if args.ref_wav:
             rw_m = analyze_wav(Path(args.ref_wav))
             report["ref_wav"] = rw_m
-            print(f"=== Reference WAV QA: {Path(args.ref_wav).name} ===")
-            print(f"  Peak={rw_m['peak_dbfs']} dBFS | Clipped={rw_m['clipped_samples']} | ActiveMed={rw_m['active_med_dbfs']} dBFS | SharpDips(>14dB)={rw_m['sharp_dips_gt14db']}")
-            print(f"  Spectral Tilt (rel 0.1-1k): 1-4k={rw_m['tilt_1_4k_db']:+.1f} dB | 4-8k={rw_m['tilt_4_8k_db']:+.1f} dB | 8-16k={rw_m['tilt_8_16k_db']:+.1f} dB | 16k+={rw_m['tilt_16k_plus_db']:+.1f} dB")
+            wav_rows.append((f"Ref ({Path(args.ref_wav).name[:18]})", rw_m))
+        if args.wav:
+            w1_m = analyze_wav(Path(args.wav))
+            report["target_wav"] = w1_m
+            wav_rows.append((f"W1 ({Path(args.wav).name[:19]})", w1_m))
+        if args.wav2:
+            w2_m = analyze_wav(Path(args.wav2))
+            report["target2_wav"] = w2_m
+            wav_rows.append((f"W2 ({Path(args.wav2).name[:19]})", w2_m))
+
+        print(f"\n================ RENDERED WAV QA COMPARISON ({len(wav_rows)} file(s)) ================")
+        print(f"{'Render':<26s} {'Peak':>7s} {'Clip':>5s} {'ActMed':>7s} {'Dip12':>6s} {'Sub':>7s} {'Mid':>7s} {'HiMid':>7s} {'Sibil':>7s} {'Air':>7s}")
+        print("-" * 96)
+        for lbl, wm in wav_rows:
+            print(
+                f"{lbl:<26s} {wm['peak_dbfs']:>7.2f} {wm['clipped_samples']:>5d} {wm['active_med_dbfs']:>7.2f} "
+                f"{wm['deep_dips_gt12db']:>6d} {wm['sub_100_350_db']:>+7.2f} {wm['mid_1_3k_db']:>+7.2f} "
+                f"{wm['himid_3_6k_db']:>+7.2f} {wm['sibil_6_10k_db']:>+7.2f} {wm['air_10_16k_db']:>+7.2f}"
+            )
+        if args.ref_wav:
+            ref_m = report["ref_wav"]
+            print("-" * 96)
+            for lbl, wm in wav_rows[1:]:
+                clip_pen = min(35.0, float(wm["clipped_samples"]) * 0.5)
+                med_pen = max(0.0, abs(float(wm["active_med_dbfs"]) - float(ref_m["active_med_dbfs"])) - 1.0) * 3.0
+                dip_pen = max(0.0, float(wm["deep_dips_gt12db"]) - float(ref_m["deep_dips_gt12db"]) - 4.0) * 0.8
+                tilt_pen = sum(
+                    max(0.0, abs(float(wm[k]) - float(ref_m[k])) - 1.0) * 1.5
+                    for k in ("sub_100_350_db", "mid_1_3k_db", "himid_3_6k_db", "sibil_6_10k_db", "air_10_16k_db")
+                )
+                w_score = max(0.0, round(100.0 - clip_pen - med_pen - dip_pen - tilt_pen, 1))
+                print(
+                    f"  vs Ref -> {lbl:<22s} Match={w_score:5.1f}/100 | "
+                    f"dMed={wm['active_med_dbfs'] - ref_m['active_med_dbfs']:+.2f} dB | "
+                    f"dSub={wm['sub_100_350_db'] - ref_m['sub_100_350_db']:+.2f} | "
+                    f"dAir={wm['air_10_16k_db'] - ref_m['air_10_16k_db']:+.2f} | "
+                    f"dDips={wm['deep_dips_gt12db'] - ref_m['deep_dips_gt12db']:+d}"
+                )
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")

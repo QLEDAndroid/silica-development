@@ -633,15 +633,16 @@ def analyze_wav_to_features(
                 np.float32(0.0),
                 np.float32(1.0),
             )
-        _vocal_bap_ceil = np.array([0.18, 0.65, 0.86, 0.93, 0.98], dtype=np.float32)
+        _vocal_bap_ceil = np.array([0.55, 0.85, 0.95, 0.98, 0.99], dtype=np.float32)
         bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
 
-        # Vectorized glottal Rd in natural singing range [0.85, 1.15] across all registers
+        # Glottal Rd: crisp [0.85, 1.15] for Normal/Clear, naturally opens to [1.20, 1.85] for breathy/Whisper voice colors
         low_e = env_v[:, 10:48].mean(axis=1) + np.float32(1e-18)
         mid_e = env_v[:, 70:186].mean(axis=1) + np.float32(1e-18)
         tilt_db = np.float32(10.0) * np.log10(low_e / mid_e)
         low_f0_warmth = np.clip((np.float32(230.0) - f0[v_idx]) / np.float32(90.0), np.float32(0.0), np.float32(1.0)) * np.float32(0.14)
-        rd[v_idx] = np.clip(np.float32(0.88) + low_f0_warmth + np.float32(0.010) * np.maximum(np.float32(0.0), tilt_db), np.float32(0.85), np.float32(1.15))
+        breathy_rd = np.maximum(np.float32(0.0), bap5[v_idx, 0] - np.float32(0.12)) * np.float32(1.40)
+        rd[v_idx] = np.clip(np.float32(0.88) + low_f0_warmth + np.float32(0.010) * np.maximum(np.float32(0.0), tilt_db) + breathy_rd, np.float32(0.85), np.float32(1.85))
 
     # Silence frames: dead quiet -100 dB floor
     if np.any(silence_mask):

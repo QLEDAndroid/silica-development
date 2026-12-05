@@ -3750,7 +3750,7 @@ def _parse_utau_alias_to_r2(alias: str) -> Optional[Tuple[Optional[str], List[st
       - Sokuon / Glottal stop: `"a っ"` -> `("a", ["cl"], False)`
       - Breaths: `"息"` / `"吸"` / `"br"` -> `(None, ["br"], True)`
     """
-    a = katakana_to_hiragana(alias.strip()).rstrip("'’")
+    a = katakana_to_hiragana(alias.strip()).rstrip("'’↑↓☆★♪")
     if not a or "・" in a:
         return None
     a = re.sub(r"(?<=[^\s\d])\d+$", "", a).strip()
@@ -4594,6 +4594,7 @@ def load_utau_bank_project(
     colors_include: Optional[Sequence[str]] = None,
     colors_exclude: Optional[Sequence[str]] = None,
     color_aliases: Optional[Dict[str, str]] = None,
+    base_colors: Optional[Sequence[str]] = None,
     export_lab_dir: Optional[Path] = None,
     include_extras: bool = False,
     aligner: str = "hybrid",
@@ -4975,7 +4976,28 @@ def load_utau_bank_project(
         groups_order=groups_order,
         samples_by_group=samples_by_group,
     )
-    return proj, (detected_colors if len(detected_colors) >= 1 and any(not e.color for e in entries) else (detected_colors if len(detected_colors) >= 2 else None))
+    _default_base = {"", "MAIN", "N", "NORMAL", "BASE", "DEFAULT", "STD"}
+    if base_colors:
+        base_set = {b.strip().upper() for b in base_colors if b.strip()}
+    else:
+        base_set = _default_base
+    # Resolve aliased color names when classifying Voice Colors vs Base Pitch Layers
+    vc_groups_out: List[str] = []
+    for gn in proj.groups_order:
+        pref = gn.split("_", 1)[0].upper() if "_" in gn else gn.upper()
+        # Check both aliased prefix and original color name against base_set
+        is_base_grp = (gn.upper() in base_set) or (pref in base_set)
+        if not is_base_grp and color_aliases:
+            for orig_k, al_v in color_aliases.items():
+                if al_v.strip().upper() == pref and orig_k.strip().upper() in base_set:
+                    is_base_grp = True
+                    break
+        if not is_base_grp:
+            vc_groups_out.append(gn)
+    # Only emit voice_color_groups if at least one group remains as Base!
+    if len(vc_groups_out) >= len(proj.groups_order):
+        vc_groups_out = []
+    return proj, (vc_groups_out if vc_groups_out else None)
 
 
 # =============================================================================
@@ -5029,6 +5051,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_utau.add_argument("--language", default="auto", help="Target language (default: auto)")
     p_utau.add_argument("--scan-colors", action="store_true", help="Scan oto.ini and print detected Voice Colors as JSON without building")
     p_utau.add_argument("--color-alias", action="append", default=[], help="Repeatable 'OrigColor=Alias' to rename/alias a detected UTAU Voice Color (e.g. 'Whisper=W')")
+    p_utau.add_argument("--base-color", default=None, help="Comma-separated color name(s) to use as Main/Base pitch layers (others become Voice Colors)")
     p_utau.add_argument("--vocal-mode", "--voice-color", dest="vocal_mode", action="append", default=[], help="Repeatable 'ColorName=path/to/utau_bank' to merge additional UTAU voicebanks as Voice Colors")
     p_utau.add_argument("--export-project-only", action="store_true", help="Export an editable Silica Creator project folder (.sldb + .wav + .lab) without building .nofs")
     _add_common_build_args(p_utau, output_required=False)
@@ -5038,7 +5061,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode == "utau" and getattr(args, "scan_colors", False):
         colors = scan_utau_voice_colors(Path(args.bank), include_extras=bool(args.include_extras))
         meta = read_utau_character_metadata(Path(args.bank))
-        print(json.dumps({"colors": colors, "meta": meta}, ensure_ascii=False))
+        print(json.dumps({"colors": colors, "meta": meta}, ensure_ascii=True))
         return 0
     if not args.output:
         parser.error("the following arguments are required: --output/-o")
@@ -5251,6 +5274,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 colors_include=([s.strip() for s in args.color.split(",") if s.strip()] if args.color else None),
                 colors_exclude=([s.strip() for s in args.exclude_color.split(",") if s.strip()] if args.exclude_color else None),
                 color_aliases=(parsed_color_aliases or None),
+                base_colors=([s.strip() for s in args.base_color.split(",") if s.strip()] if getattr(args, "base_color", None) else None),
                 export_lab_dir=eff_export_lab,
                 include_extras=bool(args.include_extras),
                 aligner=args.aligner,

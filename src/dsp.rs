@@ -800,7 +800,7 @@ fn analyze_and_pack_unit(
     let mut rd_all = vec![1.12f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
     let bap_floor = [0.050f32, 0.38, 0.68, 0.84, 0.93];
-    let bap_ceil = [0.18f32, 0.65, 0.86, 0.93, 0.98];
+    let bap_ceil = [0.55f32, 0.85, 0.95, 0.98, 0.99];
 
     let mut hrms_dbs = Vec::new();
     let mut hrms_np_all = vec![-12.0f32; n_frames];
@@ -940,7 +940,8 @@ fn analyze_and_pack_unit(
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
             let tilt_db = 10.0 * (low_e / mid_e).log10();
             let low_f0_warmth = ((230.0 - f as f32) / 90.0).clamp(0.0, 1.0) * 0.14;
-            rd_all[fi] = (0.88 + low_f0_warmth + 0.010 * tilt_db.max(0.0)).clamp(0.85, 1.15);
+            let breathy_rd = (bap5_all[fi][0] - 0.12).max(0.0) * 1.40;
+            rd_all[fi] = (0.88 + low_f0_warmth + 0.010 * tilt_db.max(0.0) + breathy_rd).clamp(0.85, 1.85);
         }
 
         // Project 0.5 * ln(sm) onto 64 Mel bins

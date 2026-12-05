@@ -887,11 +887,28 @@ impl SilicaStudioApp {
                                         format!("{} [{}] ({} oto)", col.orig_name, col.pitches.join(","), col.entries)
                                     };
                                     ui.label(RichText::new(p_info).size(11.5));
+                                    let role_btn = egui::Button::new(
+                                        RichText::new(if col.is_base { "Main" } else { "Color" })
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(if col.is_base {
+                                        Color32::from_rgb(56, 128, 86)
+                                    } else {
+                                        Color32::from_rgb(122, 74, 186)
+                                    });
+                                    if ui
+                                        .add(role_btn)
+                                        .on_hover_text("Click to toggle whether this color is Main (Base pitch layers) or a Voice Color")
+                                        .clicked()
+                                    {
+                                        col.is_base = !col.is_base;
+                                    }
                                     ui.label(RichText::new("Alias:").size(11.0).color(Color32::from_gray(170)));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut col.alias)
-                                            .hint_text(if col.is_base { "Base" } else { "e.g. W / C" })
-                                            .desired_width(68.0),
+                                            .hint_text(if col.is_base { "Main" } else { "e.g. W / C" })
+                                            .desired_width(58.0),
                                     );
                                 });
                             }
@@ -976,6 +993,19 @@ impl SilicaStudioApp {
                         if !enabled_names.is_empty() && enabled_names.len() < self.addon_utau_colors.len() {
                             run_mode.extra_args.push("--color".to_string());
                             run_mode.extra_args.push(enabled_names.join(","));
+                        }
+                        let base_names: Vec<String> = self
+                            .addon_utau_colors
+                            .iter()
+                            .filter(|c| c.enabled && c.is_base)
+                            .map(|c| {
+                                let al = c.alias.trim();
+                                if !al.is_empty() { al.to_string() } else { c.orig_name.clone() }
+                            })
+                            .collect();
+                        if !base_names.is_empty() {
+                            run_mode.extra_args.push("--base-color".to_string());
+                            run_mode.extra_args.push(base_names.join(","));
                         }
                         for c in &self.addon_utau_colors {
                             if c.enabled {
