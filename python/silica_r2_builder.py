@@ -644,7 +644,7 @@ def analyze_wav_to_features(
             _h_log = np.sum(np.where(_hm, _log_pb, np.float32(0.0)), axis=1) / _h_cnt
             _v_log = np.sum(np.where(_vm, _log_pb, np.float32(0.0)), axis=1) / _v_cnt
             nhr[:, _bi] = np.clip(np.exp(np.float32(0.5) * (_v_log - _h_log)), np.float32(0.0), np.float32(1.0))
-        _vocal_bap_floor = np.array([0.03, 0.22, 0.55, 0.75, 0.88], dtype=np.float32)
+        _vocal_bap_floor = np.array([0.06, 0.40, 0.70, 0.85, 0.93], dtype=np.float32)
         _vocal_bap_ceil = np.array([0.65, 0.88, 0.96, 0.98, 0.99], dtype=np.float32)
         bap5[v_idx] = np.clip(nhr, _vocal_bap_floor[None, :], _vocal_bap_ceil[None, :])
 
@@ -743,7 +743,7 @@ def analyze_wav_to_features(
     _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
     # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
-    target_hrms_db = -18.9 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
+    target_hrms_db = -17.1 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)

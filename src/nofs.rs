@@ -404,7 +404,7 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_npsd".into(), vec![256.0]),
         FeffRow::F64("voc_fnyq".into(), vec![if use_enc_only { sample_rate as f64 * 0.5 } else { 24000.0 }]),
         FeffRow::F64("voc_nchannel".into(), vec![4.0]),
-        FeffRow::F64("voc_chanfreq".into(), vec![3000.0, 6000.0, 10000.0]),
+        FeffRow::F64("voc_chanfreq".into(), vec![2000.0, 4000.0, 8000.0]),
         FeffRow::F64("voc_nspec".into(), vec![1025.0]),
         FeffRow::F64("voc_lipradius".into(), vec![1.5]),
         FeffRow::F64("voc_order_spec".into(), vec![64.0]),
@@ -427,15 +427,15 @@ pub fn build_root_config_x91(
     rows.extend(vec![
         FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
         FeffRow::F64("concat_reg_warp".into(), vec![1.0]),
-        FeffRow::F64("concat_reg_fade".into(), vec![0.30]),
-        FeffRow::I32("concat_force_ct".into(), vec![1]),
+        FeffRow::F64("concat_reg_fade".into(), vec![0.5]),
+        FeffRow::I32("concat_force_ct".into(), vec![0]),
         FeffRow::Str(
             "ude_ensemble".into(),
             vec!["0".into(), "1".into(), "2".into(), "3".into(), "4".into()],
         ),
         FeffRow::Str("ude_arch".into(), vec!["factorized".into()]),
         FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
-        FeffRow::F64("res_db_ceil".into(), vec![24.0]),
+        FeffRow::F64("res_db_ceil".into(), vec![9.0]),
         FeffRow::F64("res_db_floor".into(), vec![-24.0]),
         FeffRow::Str(
             "unitsynth".into(),

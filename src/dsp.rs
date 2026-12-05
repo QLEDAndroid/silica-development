@@ -781,9 +781,27 @@ fn analyze_and_pack_unit(
         }
         y
     };
-    let mut pos_f0: Vec<f32> = f0.iter().copied().filter(|&v| v > 65.0).collect();
+    let mut f0 = f0;
+    let mut pos_f0: Vec<f32> = Vec::new();
+    for fi in 0..n_frames {
+        if v_mask[fi] && f0[fi] > 65.0 {
+            pos_f0.push(f0[fi]);
+        } else {
+            // CRITICAL (matching Python L538): never mark unvoiced/closure frames with f0==0 as voiced!
+            v_mask[fi] = false;
+        }
+    }
     pos_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med_f0 = if pos_f0.is_empty() { 220.0 } else { pos_f0[pos_f0.len() / 2] };
+    // Fill unvoiced frames with last valid F0 / med_f0 (NEVER 50 Hz bass mud!)
+    let mut last_v = med_f0;
+    for fi in 0..n_frames {
+        if v_mask[fi] {
+            last_v = f0[fi];
+        } else {
+            f0[fi] = last_v;
+        }
+    }
 
     // STFT + CheapTrick-smoothed 64-dim Mel-DCT + 5-band SFM bap5
     let mut planner = FftPlanner::<f32>::new();
@@ -799,7 +817,7 @@ fn analyze_and_pack_unit(
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![1.12f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.030f32, 0.22, 0.55, 0.75, 0.88];
+    let bap_floor = [0.060f32, 0.40, 0.70, 0.85, 0.93];
     let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
 
     let mut hrms_dbs = Vec::new();
@@ -855,6 +873,12 @@ fn analyze_and_pack_unit(
 
         // Smooth PSD by f0 width for voiced frames using pitch-adaptive 3.0 * T0 window
         let mut sm = pwr.clone();
+        if !v_mask[fi] {
+            // Light 3-bin variance smoothing on unvoiced consonants (matching Python L569)
+            for i in 1..1024 {
+                sm[i] = ((pwr[i - 1] + pwr[i] + pwr[i + 1]) / 3.0).max(1e-12);
+            }
+        }
         if v_mask[fi] {
             for b in &mut buf_v {
                 *b = Complex::new(0.0, 0.0);
@@ -1059,7 +1083,7 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -21.9 + reg_comp_db + (target_dbfs - (-22.0));
+        let target_hdb = -17.1 + reg_comp_db + (target_dbfs - (-22.0));
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.15).clamp(-3.5, 1.5);
@@ -1533,7 +1557,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         }
         let supports_cl = matches!(work_proj.language.to_lowercase().as_str(), "japanese" | "english");
         let need_cl = supports_cl && real_cl_cnt == 0;
-        let need_br = real_br_cnt == 0;
+        let need_br = real_br_cnt < 10;
 
         if real_cl_cnt > 0 || real_br_cnt > 0 {
             log(format!(
