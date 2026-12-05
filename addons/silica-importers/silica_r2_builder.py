@@ -1827,6 +1827,40 @@ def build_r2_std_from_project(
         if not merged_into:
             analyzed_groups.append((final_gname, raw_gname, group_units, med_g_f0))
 
+    # Fold tiny stray outlier sub-groups (<10 real WAV takes, e.g. 2-WAV 'P_As4' next to 160-WAV 'P_C5')
+    # into their nearest pitch neighbor within the same Voice Color / Base family so SynthV's Expression Group
+    # dropdown stays clean with zero tiny duplicate layers!
+    if len(analyzed_groups) > 1:
+        def _fam_key(gn: str) -> str:
+            return gn.split("_", 1)[0].upper() if "_" in gn else "__BASE__"
+        # Real take count approximated by units before synthetic cl/br or total units < 80
+        real_counts = [len(project_spec.samples_by_group.get(g[1], [])) for g in analyzed_groups]
+        kept_ag = []
+        tiny_ag = []
+        for idx_ag, ag in enumerate(analyzed_groups):
+            fk = _fam_key(ag[0])
+            has_bigger_sibling = any(
+                j != idx_ag and _fam_key(analyzed_groups[j][0]) == fk and real_counts[j] >= 10
+                for j in range(len(analyzed_groups))
+            )
+            if real_counts[idx_ag] < 10 and has_bigger_sibling:
+                tiny_ag.append(ag)
+            else:
+                kept_ag.append(ag)
+        for t_gn, t_raw, t_units, t_f0 in tiny_ag:
+            fk = _fam_key(t_gn)
+            cands = [i for i, k in enumerate(kept_ag) if _fam_key(k[0]) == fk]
+            if cands:
+                best_i = min(cands, key=lambda i: abs(math.log2(max(50.0, kept_ag[i][3]) / max(50.0, t_f0))))
+                base_u = len(kept_ag[best_i][2])
+                for u_tup in t_units:
+                    kept_ag[best_i][2].append((str(base_u), u_tup[1], u_tup[2], u_tup[3], u_tup[4], u_tup[5], u_tup[6], u_tup[7]))
+                    base_u += 1
+                _log(f"[{t_raw}] Folded tiny outlier group '{t_gn}' into nearest sibling '{kept_ag[best_i][0]}'.")
+            else:
+                kept_ag.append((t_gn, t_raw, t_units, t_f0))
+        analyzed_groups = kept_ag
+
     # Sort pitch groups low -> high by true median F0 (e.g. Gs3 -> Ds4 -> Fs4 -> B4) for clean multi-pitch mapping
     analyzed_groups.sort(key=lambda g: g[3])
     f0_by_final_group: Dict[str, float] = {g[0]: float(g[3]) for g in analyzed_groups}

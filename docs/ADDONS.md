@@ -98,3 +98,7 @@ Both the **VOCALOID** and **UTAU** modes in `addons/silica-importers/` support r
 - **VOCALOID**: Pass a base `.ddi`/`.ddb` as `--input` and add one or more `--vocal-mode "Soft=path/to/soft.ddi"` (or bank directory) entries. Each mode's pitch layers are prefixed (`Soft_B3`, `Soft_G4`, ...) and compiled into a single Yamine Renri R2 STD `.nofs`/`.sfpk` or `.sldb` project with `is_vocal_mode: true`.
 - **UTAU**: Supports both automatic Henkan-style multi-color subfolder detection inside a single UTAU bank and merging extra standalone UTAU voicebanks via `--vocal-mode "Whisper=path/to/whisper_bank"`.
 - **CLI & MCP**: `silica-cli addons run silica-importers vocaloid --input base.ddi --out out.nofs --name "Miku" --vocal-mode "Soft=soft.ddi" --vocal-mode "Dark=dark.ddi"` (or `vocal_modes: ["Soft=soft.ddi"]` in MCP `run_addon`).
+
+## UTAU Voice Color Scanner & `character.txt` Auto-Fill (v1.5.0)
+
+- Selecting an UTAU folder in the Addons modal runs an async `--scan-colors` pass that detects all Voice Colors (handling glued pitch suffixes like `C_A3/CA3`, `W_D4/WD4`, Japanese kanji/kana romanization, and `↑`/`↓` aliases), lets you toggle **Main (Base)** vs **Color** and edit Expression Group aliases, and auto-fills **Voice Name**, **Vendor**, **Profile PNG**, and **Background PNG** from `character.txt` / `character.yaml` (auto-converting `.bmp`/non-PNG icons to `.png`).

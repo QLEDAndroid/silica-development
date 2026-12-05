@@ -31,3 +31,8 @@ Calibrated directly against 11 official Dreamtonics R2 STD voicebanks (`AIKO`, `
 - Calibrated against 11 official Dreamtonics R2 STD reference voicebanks (`Voiced Mean Level = -35.42 +/- 1.60 dB`).
 - Both `python/silica_r2_builder.py` (`-20.0` at `-22.0 dBFS`) and `src/dsp.rs` (`-20.6` at `-22.0 dBFS`) now share the same `-22.0 dBFS` reference point and center directly on `-35.42 dB`, eliminating the previous `+7.7 dB` voiced-level offset and aligning both `Voiced Mean Level` and `Consonant-to-Vowel` ratio across Python and Native Rust.
 - Multi-expression Vocal Modes (`voice_color_groups`) run isolated nearest-neighbor diphone backfill per expression family (`__BASE__` vs `VC:<MODE>`) so vocal modes never contaminate base pitch layers or cross-borrow across different modes.
+
+## Harmonic-Comb Valley-to-Peak BAP5 & Separate FEFF Rows (v1.5.0)
+
+- **Harmonic-Comb `BAP5` + Breathiness-Coupled `Rd`**: Both `python/silica_r2_builder.py` and `src/dsp.rs` measure inter-harmonic valley-to-peak power (`0.35 < frac < 0.65` vs `frac < 0.22 | frac > 0.78`) across all 5 bands (`[0.03, 0.22, 0.55, 0.75, 0.88]` floor / `[0.65, 0.88, 0.96, 0.98, 0.99]` ceil) and couple `BAP0` into glottal `Rd` (`[0.85, 1.85]`), preserving genuine acoustic contrast between Clear, Normal, and Whisper Voice Colors.
+- **Exact R2 STD FEFF Row Schema**: Both `r1_to_r2_std_converter.py` and `src/nofs.rs` emit one separate 3-element `group_mapdir` row and one separate 2-element `pt_model` row per group, with base-only `pitch_map` and `pt_group` rows matching official R2 STD `.nofs` binaries.
