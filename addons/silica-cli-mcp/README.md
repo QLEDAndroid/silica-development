@@ -12,8 +12,9 @@ silica-cli coverage "D:\Voicebanks\Otomachi Una"
 silica-cli sanitize-preview "D:\Voicebanks\Otomachi Una"
 silica-cli sample-info "D:\Voicebanks\Otomachi Una" "C4" "C41_01_sample"
 
-# Build & inspect .nofs
-silica-cli build "D:\Voicebanks\Otomachi Una" --out "D:\Out\Otomachi_Una_STD.nofs" --pitch swiftf0 --threads 8
+# Build & inspect .nofs (defaults to parabolic YIN `harmonic` for full Python DSP parity; optional `--pitch swiftf0`)
+silica-cli build "D:\Voicebanks\Otomachi Una" --out "D:\Out\Otomachi_Una_STD.nofs" --name "Otomachi Una" --vendor "Internet Co." --version "100" --threads 8
+silica-cli build "D:\Voicebanks\Yamine_Renri" --out "D:\Out\Yamine_Renri_STD.nofs" --voice-colors "C_D4,W_D4" --no-sfpk
 silica-cli inspect-nofs "D:\Out\Otomachi_Una_STD.nofs" --json
 
 # Render & analyze .SVP preview (via addons/silica-preview)
