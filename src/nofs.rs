@@ -314,8 +314,8 @@ pub fn build_root_config_x91(
         voice_color_groups.iter().map(|s| s.as_str()).collect();
     let mut all_labels: Vec<String> = Vec::with_capacity(group_names.len());
     let mut base_group_labels: Vec<String> = Vec::new();
-    let mut group_mapdir_flat = Vec::new();
-    let mut pt_flat = Vec::new();
+    let mut group_mapdir_rows = Vec::new();
+    let mut pt_model_rows = Vec::new();
     let mut pitch_map_rows = Vec::new();
 
     for (g_idx, (g_dir, p_str)) in group_names.iter().zip(pitch_names.iter()).enumerate() {
@@ -326,9 +326,12 @@ pub fn build_root_config_x91(
             .unwrap_or_else(|| g_dir.clone());
         all_labels.push(g_lbl.clone());
         let is_base_g = !vc_set.contains(g_lbl.as_str()) && !vc_set.contains(g_dir.as_str());
-        group_mapdir_flat.push(g_lbl.clone());
-        group_mapdir_flat.push(g_dir.clone());
-        group_mapdir_flat.push(String::new());
+        // CRITICAL (verified against official yamine_renri.nofs rows 30-33 & 37-40):
+        // Each group_mapdir MUST be a separate 3-element row, and each pt_model MUST be a separate 2-element row!
+        group_mapdir_rows.push(FeffRow::Str(
+            "group_mapdir".to_string(),
+            vec![g_lbl.clone(), g_dir.clone(), String::new()],
+        ));
 
         if is_base_g {
             base_group_labels.push(g_lbl.clone());
@@ -346,11 +349,15 @@ pub fn build_root_config_x91(
             }
         }
 
-        pt_flat.push(g_lbl.clone());
-        pt_flat.push(format!("pt_model_{g_idx}"));
+        pt_model_rows.push(FeffRow::Str(
+            "pt_model".to_string(),
+            vec![g_lbl.clone(), format!("pt_model_{g_idx}")],
+        ));
         if g_dir != &g_lbl {
-            pt_flat.push(g_dir.clone());
-            pt_flat.push(format!("pt_model_{g_idx}"));
+            pt_model_rows.push(FeffRow::Str(
+                "pt_model".to_string(),
+                vec![g_dir.clone(), format!("pt_model_{g_idx}")],
+            ));
         }
     }
 
@@ -417,16 +424,17 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_default_formant_scale".into(), vec![1.0]),
         FeffRow::Str("default_group".into(), vec![default_group]),
         FeffRow::Str("group_priority".into(), group_priority),
-        FeffRow::Str("group_mapdir".into(), group_mapdir_flat),
     ];
+    rows.extend(group_mapdir_rows);
 
     if group_names.len() > 1 {
         rows.extend(pitch_map_rows);
     }
 
+    rows.push(FeffRow::Str("pt_group".into(), base_group_labels));
+    rows.extend(pt_model_rows);
+
     rows.extend(vec![
-        FeffRow::Str("pt_group".into(), base_group_labels),
-        FeffRow::Str("pt_model".into(), pt_flat),
         FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
         FeffRow::F64("concat_reg_warp".into(), vec![1.0]),
         FeffRow::F64("concat_reg_fade".into(), vec![0.30]),

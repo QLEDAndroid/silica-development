@@ -2015,15 +2015,18 @@ def build_root_config_x91(
     vc_set = {str(v).strip() for v in (voice_color_groups or []) if str(v).strip()}
     group_labels: List[str] = []
     base_group_labels: List[str] = []
-    group_mapdir_flat: List[str] = []
+    group_mapdir_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = []
     pitch_map_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = []
-    pt_flat: List[str] = []
+    pt_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = []
     embd_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = []
 
     for g_idx, (g_dir, p_str) in enumerate(zip(group_names, pitch_names)):
         g_label = g_dir.strip() if g_dir and g_dir.strip() else (p_str.strip() if p_str else f"G{g_idx}")
         group_labels.append(g_label)
-        group_mapdir_flat.extend([g_label, g_dir, ""])
+        # CRITICAL (verified against official yamine_renri.nofs rows 30-33 & 37-40):
+        # Each group_mapdir entry MUST be a separate 3-element row [group_label, dir_name, ""],
+        # and each pt_model entry MUST be a separate 2-element row [group_label, pt_model_i]!
+        group_mapdir_rows.append((0, "group_mapdir", [g_label, g_dir, ""]))
         is_base_g = (g_label not in vc_set and g_dir not in vc_set)
         if is_base_g:
             base_group_labels.append(g_label)
@@ -2031,9 +2034,9 @@ def build_root_config_x91(
             # never compete during automatic pitch selection (selected strictly via Expression Group)!
             canon_p = _to_canonical_pitch(p_str if p_str else g_label)
             pitch_map_rows.append((0, "pitch_map", [g_label, canon_p]))
-        pt_flat.extend([g_label, f"pt_model_{g_idx}"])
+        pt_rows.append((0, "pt_model", [g_label, f"pt_model_{g_idx}"]))
         if g_dir != g_label:
-            pt_flat.extend([g_dir, f"pt_model_{g_idx}"])
+            pt_rows.append((0, "pt_model", [g_dir, f"pt_model_{g_idx}"]))
         # CRITICAL (RynthV directional.rs:20): each unitsynth_embd entry MUST be a separate 3-element row!
         embd_rows.append((0, "unitsynth_embd", [g_label, f"embd_{g_idx}_0", f"embd_{g_idx}_1"]))
         if g_dir != g_label:
@@ -2065,8 +2068,7 @@ def build_root_config_x91(
     else:
         priority_labels = list(group_labels)
 
-    group_mapdir_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = [(0, "group_mapdir", group_mapdir_flat)]
-    pt_rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = [(0, "pt_model", pt_flat)]
+    # group_mapdir_rows and pt_rows already built as separate per-group rows above
 
     d_f64 = donor_cfg.get(1, {}) if donor_cfg else {}
     d_i32 = donor_cfg.get(2, {}) if donor_cfg else {}
