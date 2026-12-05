@@ -74,6 +74,7 @@ pub struct SilicaStudioApp {
     addon_utau_colors: Vec<crate::addons::DetectedVoiceColor>,
     addon_utau_scanned_path: String,
     addon_utau_scan_status: String,
+    addon_utau_scan_rx: Option<Receiver<Result<crate::addons::UtauScanResult, String>>>,
     addon_export_sfpk: bool,
     addon_store_llsm: bool,
     addon_create_project: bool,
@@ -164,6 +165,7 @@ impl SilicaStudioApp {
             addon_utau_colors: Vec::new(),
             addon_utau_scanned_path: String::new(),
             addon_utau_scan_status: String::new(),
+            addon_utau_scan_rx: None,
             addon_export_sfpk: true,
             addon_store_llsm: false,
             addon_create_project: false,
@@ -834,18 +836,45 @@ impl SilicaStudioApp {
                             ui.label(RichText::new(&self.addon_utau_scan_status).size(11.0).color(Color32::from_gray(170)));
                         }
                     });
-                    if trigger_scan {
-                        self.addon_utau_scanned_path = cur_in.clone();
-                        match crate::addons::scan_utau_colors_via_addon(&addon, Path::new(&cur_in)) {
-                            Ok(cols) => {
-                                self.addon_utau_scan_status = format!("{} color(s) found", cols.len());
-                                self.addon_utau_colors = cols;
+                    if let Some(rx) = &self.addon_utau_scan_rx {
+                        if let Ok(scan_res) = rx.try_recv() {
+                            self.addon_utau_scan_rx = None;
+                            match scan_res {
+                                Ok(res) => {
+                                    self.addon_utau_scan_status = format!("{} color(s) found", res.colors.len());
+                                    self.addon_utau_colors = res.colors;
+                                    if !res.name.is_empty() {
+                                        self.addon_voice_name = if res.name.ends_with("STD") {
+                                            res.name.clone()
+                                        } else {
+                                            format!("{} STD", res.name)
+                                        };
+                                    }
+                                    if !res.vendor.is_empty() {
+                                        self.addon_vendor = res.vendor;
+                                    }
+                                    if !res.profile_png.is_empty() {
+                                        self.addon_profile_png = res.profile_png;
+                                    }
+                                    if !res.background_png.is_empty() {
+                                        self.addon_background_png = res.background_png;
+                                    }
+                                }
+                                Err(e) => {
+                                    self.addon_utau_scan_status = e;
+                                    self.addon_utau_colors.clear();
+                                }
                             }
-                            Err(e) => {
-                                self.addon_utau_scan_status = e;
-                                self.addon_utau_colors.clear();
-                            }
+                        } else {
+                            ctx.request_repaint();
                         }
+                    }
+                    if trigger_scan && self.addon_utau_scan_rx.is_none() {
+                        self.addon_utau_scanned_path = cur_in.clone();
+                        self.addon_utau_scan_status = "Scanning...".to_string();
+                        let (tx_s, rx_s) = mpsc::channel();
+                        self.addon_utau_scan_rx = Some(rx_s);
+                        crate::addons::scan_utau_colors_async(addon.clone(), PathBuf::from(&cur_in), tx_s);
                     }
                     if !self.addon_utau_colors.is_empty() {
                         egui::ScrollArea::vertical().max_height(110.0).id_salt("utau_vc_scroll").show(ui, |ui| {
@@ -1761,10 +1790,34 @@ impl eframe::App for SilicaStudioApp {
                 let mut toggle_vm_group: Option<String> = None;
                 let mut alias_edit: Option<(String, String)> = None;
                 let mut rename_commit: Option<(String, String)> = None;
+                let mut import_color_folder: Option<PathBuf> = None;
+                let mut dup_alias_warning: Option<String> = None;
                 if let Some(proj) = &self.project {
                     if !proj.groups_order.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Pitch / Voice Color Groups:").strong().size(12.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Pitch / Voice Color Groups:").strong().size(12.0));
+                            if ui.small_button("+ Import Color Folder...").on_hover_text("Import a folder of WAVs as a new Voice Color group").clicked() {
+                                import_color_folder = rfd::FileDialog::new().pick_folder();
+                            }
+                        });
+                        let mut seen_al: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for g in &proj.groups_order {
+                            if !self.build_selected_groups.contains(g) {
+                                continue;
+                            }
+                            let eff = proj.group_aliases.get(g).filter(|s| !s.trim().is_empty()).unwrap_or(g).trim().to_string();
+                            if !seen_al.insert(eff.clone()) {
+                                dup_alias_warning = Some(eff);
+                            }
+                        }
+                        if let Some(dup) = &dup_alias_warning {
+                            ui.label(
+                                RichText::new(format!("Warning: duplicate alias '{}' (will auto-suffix pitch on build)", dup))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(240, 185, 70)),
+                            );
+                        }
                         for g in &proj.groups_order {
                             let is_vm = proj.vocal_mode_groups.contains(g);
                             let is_renaming = self.rename_group_target.as_deref() == Some(g.as_str());
@@ -1845,6 +1898,44 @@ impl eframe::App for SilicaStudioApp {
                             proj.group_aliases.insert(g_key, new_al.trim().to_string());
                         }
                         let _ = crate::project::save_project_manifest(proj);
+                    }
+                }
+                if let Some(folder) = import_color_folder {
+                    let gname = folder
+                        .file_name()
+                        .map(|s| s.to_string_lossy().trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "VoiceColor".to_string());
+                    let wavs: Vec<PathBuf> = std::fs::read_dir(&folder)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false))
+                        .collect();
+                    if wavs.is_empty() {
+                        self.log(format!("No .wav files found in {}", folder.display()));
+                    } else if let Some(proj) = self.project.as_mut() {
+                        let wav_root = if proj.root_dir.join("wav").is_dir() {
+                            proj.root_dir.join("wav")
+                        } else {
+                            proj.root_dir.clone()
+                        };
+                        let _ = std::fs::create_dir_all(wav_root.join(&gname));
+                        if !proj.groups_order.contains(&gname) {
+                            proj.groups_order.push(gname.clone());
+                            proj.samples_by_group.insert(gname.clone(), Vec::new());
+                        }
+                        proj.vocal_mode_groups.insert(gname.clone());
+                        match import_wavs_into_group(proj, &gname, &wavs) {
+                            Ok(n) => {
+                                let _ = crate::project::save_project_manifest(proj);
+                                self.build_selected_groups.insert(gname.clone());
+                                self.selected_group = gname.clone();
+                                self.log(format!("Imported {} WAV(s) as Voice Color '{}'.", n, gname));
+                            }
+                            Err(e) => self.log(format!("Import Color Folder error: {e}")),
+                        }
                     }
                 }
                 if let Some((old_g, new_g)) = rename_commit {

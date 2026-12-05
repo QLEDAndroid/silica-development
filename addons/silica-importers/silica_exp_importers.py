@@ -3626,21 +3626,36 @@ def _strip_utau_affixes(alias: str, affixes: set) -> Tuple[str, str]:
     return alias, ""
 
 
+_NOTE_GLUED_END_RE = re.compile(r"([A-G][#b]?[1-8])(?![0-9])$")
+
+
 def _henkan_split_label(label: str) -> Tuple[str, str]:
-    """Henkan `oto.py:split_label` -> `(pitch, color)` cleaned of recording-method noise."""
+    """Henkan `oto.py:split_label` -> `(pitch, color)` cleaned of recording-method noise & glued pitch suffixes (e.g. C_A3/CA3 -> A3, C)."""
     cleaned = _UTAU_NUMBERING_RE.sub(r"\1", label)
-    m = _NOTE_ANY_RE.search(cleaned)
-    if m:
-        pitch = m.group(1)
-        rest = _NOTE_ANY_RE.sub("", cleaned)
-    else:
-        pitch = ""
-        rest = cleaned
-    parts = []
-    for p_seg in rest.split("/"):
-        p_seg = _UTAU_METHOD_WORDS_RE.sub("", p_seg).strip(" _-./")
-        if p_seg and not _UTAU_MAIN_COLOR_RE.match(p_seg):
-            parts.append(p_seg)
+    pitch = ""
+    parts: List[str] = []
+    seen_lower: set = set()
+    for raw_seg in cleaned.split("/"):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        m = _NOTE_ANY_RE.search(seg)
+        if m:
+            if not pitch:
+                pitch = m.group(1)
+            seg = _NOTE_ANY_RE.sub("", seg)
+        else:
+            m2 = _NOTE_GLUED_END_RE.search(seg)
+            if m2 and len(seg) <= 8:
+                if not pitch:
+                    pitch = m2.group(1)
+                seg = seg[: m2.start()]
+        seg = _UTAU_METHOD_WORDS_RE.sub("", seg).strip(" _-./")
+        if seg and not _UTAU_MAIN_COLOR_RE.match(seg):
+            key = seg.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                parts.append(seg)
     color = "_".join(parts)
     return pitch, color
 
@@ -3661,6 +3676,7 @@ _JP_UTAU_COLOR_MAP: Tuple[Tuple[str, str], ...] = (
     ("大人", "Adult"), ("艶", "Tsuya"), ("元気", "Genki"), ("泣き", "Cry"), ("泣", "Cry"),
     ("笑い", "Smile"), ("笑", "Smile"), ("硬", "Hard"), ("柔", "Gentle"), ("濃", "Deep"), ("淡", "Light"),
     ("男", "Male"), ("女", "Female"), ("中性", "Neutral"), ("少年", "Boy"), ("少女", "Girl"),
+    ("↑", "Up"), ("↓", "Down"), ("☆", "Star"), ("★", "Star"), ("♪", "Song"),
 )
 
 _KANA_SIMPLE_MAP = {
@@ -4359,6 +4375,155 @@ def _autolabel_full_vcv_wav_utar1(
         return None
     return x_out, phs, out_bnds
 
+def _convert_image_to_png(src_path: Path, out_png: Path) -> Optional[Path]:
+    """Converts BMP/JPG/WEBP/GIF/etc. to PNG (uses Pillow if available, plus pure-Python BMP->PNG fallback)."""
+    if not src_path.is_file():
+        return None
+    if src_path.suffix.lower() == ".png":
+        return src_path
+    try:
+        from PIL import Image  # type: ignore
+        with Image.open(src_path) as im:
+            im.convert("RGBA").save(out_png, format="PNG")
+        return out_png
+    except Exception:
+        pass
+    # Pure-Python BMP (24-bit / 32-bit / 8-bit palette) -> PNG fallback
+    if src_path.suffix.lower() == ".bmp":
+        try:
+            import zlib
+            data = src_path.read_bytes()
+            if len(data) < 54 or data[:2] != b"BM":
+                return None
+            px_off = struct.unpack_from("<I", data, 10)[0]
+            dib_sz = struct.unpack_from("<I", data, 14)[0]
+            w, h = struct.unpack_from("<ii", data, 18)
+            bpp = struct.unpack_from("<H", data, 28)[0]
+            comp = struct.unpack_from("<I", data, 30)[0]
+            if comp != 0 or w <= 0 or h == 0 or bpp not in (8, 24, 32):
+                return None
+            top_down = h < 0
+            h_abs = abs(h)
+            row_stride = ((w * bpp + 31) // 32) * 4
+            palette = None
+            if bpp == 8:
+                pal_off = 14 + dib_sz
+                palette = data[pal_off:px_off]
+            raw_rows = bytearray()
+            for y in range(h_abs):
+                src_y = y if top_down else (h_abs - 1 - y)
+                r0 = px_off + src_y * row_stride
+                raw_rows.append(0)  # PNG filter type 0
+                if bpp == 24:
+                    for x in range(w):
+                        p = r0 + x * 3
+                        raw_rows.extend((data[p + 2], data[p + 1], data[p], 255))
+                elif bpp == 32:
+                    for x in range(w):
+                        p = r0 + x * 4
+                        a = data[p + 3]
+                        raw_rows.extend((data[p + 2], data[p + 1], data[p], a if a > 0 else 255))
+                else:
+                    for x in range(w):
+                        idx = data[r0 + x] * 4
+                        if palette and idx + 3 <= len(palette):
+                            raw_rows.extend((palette[idx + 2], palette[idx + 1], palette[idx], 255))
+                        else:
+                            raw_rows.extend((0, 0, 0, 255))
+            def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+                return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+            ihdr = struct.pack(">IIBBBBB", w, h_abs, 8, 6, 0, 0, 0)
+            png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + _png_chunk(b"IEND", b"")
+            out_png.write_bytes(png)
+            return out_png
+        except Exception:
+            return None
+    return None
+
+
+def read_utau_character_metadata(bank_root: Path) -> Dict[str, str]:
+    """Reads UTAU character.txt (Shift-JIS/UTF-8) & OpenUtau character.yaml and converts non-PNG icons to PNG."""
+    meta = {"name": "", "vendor": "", "profile_png": "", "background_png": ""}
+    bank_root = Path(bank_root)
+    char_txt = bank_root / "character.txt"
+    img_rel = ""
+    bg_rel = ""
+    if char_txt.is_file():
+        txt = _read_text_auto(char_txt)
+        for raw_line in txt.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kl = k.strip().lower()
+                val = v.strip()
+                if kl == "name" and val:
+                    meta["name"] = val
+                elif kl in ("author", "vendor", "creator", "voice", "cv") and val and not meta["vendor"]:
+                    meta["vendor"] = val
+                elif kl == "image" and val:
+                    img_rel = val
+                elif kl in ("portrait", "background") and val:
+                    bg_rel = val
+            elif ":" in line or "：" in line:
+                sep = ":" if ":" in line else "："
+                k, v = line.split(sep, 1)
+                kl = re.sub(r"\s+", "", k).lower()
+                val = v.strip()
+                if kl in ("cv", "author", "vendor", "音声提供", "中の人") and val and not meta["vendor"]:
+                    meta["vendor"] = val
+    char_yaml = bank_root / "character.yaml"
+    if char_yaml.is_file():
+        ytxt = _read_text_auto(char_yaml)
+        for raw_line in ytxt.splitlines():
+            s = raw_line.strip()
+            if not s or s.startswith("#") or s.startswith("-"):
+                continue
+            if ":" in s:
+                k, v = s.split(":", 1)
+                kl = k.strip().lower()
+                val = v.strip().strip("'\"")
+                if kl == "name" and val and not meta["name"]:
+                    meta["name"] = val
+                elif kl in ("author", "vendor") and val and not meta["vendor"]:
+                    meta["vendor"] = val
+                elif kl == "image" and val and not img_rel:
+                    img_rel = val
+                elif kl == "portrait" and val and not bg_rel:
+                    bg_rel = val
+    if img_rel:
+        src_img = (bank_root / img_rel.replace("\\", "/")).resolve()
+        conv = _convert_image_to_png(src_img, bank_root / ".silica_profile.png")
+        if conv is not None:
+            meta["profile_png"] = str(conv)
+    if bg_rel:
+        src_bg = (bank_root / bg_rel.replace("\\", "/")).resolve()
+        conv_bg = _convert_image_to_png(src_bg, bank_root / ".silica_background.png")
+        if conv_bg is not None:
+            meta["background_png"] = str(conv_bg)
+    return meta
+
+
+def _disambiguate_color_label(raw_color: str, seen_raw_to_clean: Dict[str, str], used_clean_lower: set) -> str:
+    """Ensures two distinct non-Latin folder names that romanize to the same word never silently collide."""
+    rk = raw_color.strip()
+    if not rk:
+        return "Main"
+    if rk in seen_raw_to_clean:
+        return seen_raw_to_clean[rk]
+    base = _sanitize_group_label(rk)
+    cand = base
+    n = 2
+    while cand.lower() in used_clean_lower:
+        cand = f"{base}{n}"
+        n += 1
+    seen_raw_to_clean[rk] = cand
+    used_clean_lower.add(cand.lower())
+    return cand
+
+
 def scan_utau_voice_colors(
     bank_root: Path,
     include_extras: bool = False,
@@ -4370,6 +4535,8 @@ def scan_utau_voice_colors(
     affixes = _read_utau_prefix_map(bank_root)
     pitch_tags = {pre + suf for pre, suf in affixes if pre + suf}
     by_color: Dict[str, Dict[str, object]] = {}
+    seen_raw_to_clean: Dict[str, str] = {}
+    used_clean_lower: set = set()
     for dirpath, _, files in os.walk(bank_root):
         for fn in files:
             if fn.lower() != "oto.ini":
@@ -4400,9 +4567,10 @@ def scan_utau_voice_colors(
                 pitch, color = _henkan_split_label(label_for_split if label_for_split != "Main" else "")
                 if not pitch and tag in pitch_tags:
                     pitch = tag
-                c_key = _sanitize_group_label(color) if color else "Main"
+                c_key = _disambiguate_color_label(color, seen_raw_to_clean, used_clean_lower) if color else "Main"
                 p_clean = _sanitize_group_label(pitch) if pitch else ""
-                rec = by_color.setdefault(c_key, {"name": c_key, "pitches": set(), "entries": 0, "is_base": (c_key == "Main")})
+                is_base_c = c_key.upper() in ("MAIN", "N", "NORMAL", "BASE", "DEFAULT", "STD")
+                rec = by_color.setdefault(c_key, {"name": c_key, "pitches": set(), "entries": 0, "is_base": is_base_c})
                 if p_clean:
                     rec["pitches"].add(p_clean)
                 rec["entries"] = int(rec["entries"]) + 1
@@ -4445,6 +4613,8 @@ def load_utau_bank_project(
     affixes = _read_utau_prefix_map(bank_root)
     pitch_tags = {pre + suf for pre, suf in affixes if pre + suf}
     entries: List[OtoEntry] = []
+    seen_raw_to_clean: Dict[str, str] = {}
+    used_clean_lower: set = set()
 
     for dirpath, _, files in os.walk(bank_root):
         for fn in files:
@@ -4489,10 +4659,11 @@ def load_utau_bank_project(
                 if not pitch and tag in pitch_tags:
                     pitch = tag
 
+                clean_color = _disambiguate_color_label(color, seen_raw_to_clean, used_clean_lower) if color else ""
                 # Apply optional custom Voice Color alias (e.g. Whisper -> W so group becomes W_D4)
-                eff_color = color
+                eff_color = clean_color
                 if color_aliases:
-                    c_lookup = (_sanitize_group_label(color) if color else "Main").lower()
+                    c_lookup = (clean_color if clean_color else "Main").lower()
                     if c_lookup in color_aliases and color_aliases[c_lookup]:
                         eff_color = color_aliases[c_lookup]
                 # Clean group name: `<Color>_<Pitch>` or `<Pitch>` or `<Color>` or `Main`
@@ -4515,7 +4686,7 @@ def load_utau_bank_project(
                         raw_alias=raw_alias,
                         group=gname,
                         pitch=_sanitize_group_label(pitch) if pitch else "",
-                        color=_sanitize_group_label(color) if color else "",
+                        color=clean_color,
                         dup=dup,
                         offset=off_ms / 1000.0,
                         consonant=(off_ms + con_ms) / 1000.0,
@@ -4866,7 +5037,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.mode == "utau" and getattr(args, "scan_colors", False):
         colors = scan_utau_voice_colors(Path(args.bank), include_extras=bool(args.include_extras))
-        print(json.dumps({"colors": colors}, ensure_ascii=False))
+        meta = read_utau_character_metadata(Path(args.bank))
+        print(json.dumps({"colors": colors, "meta": meta}, ensure_ascii=False))
         return 0
     if not args.output:
         parser.error("the following arguments are required: --output/-o")

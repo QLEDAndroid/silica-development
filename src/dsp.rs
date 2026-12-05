@@ -1780,15 +1780,31 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     let mut group_f0s = Vec::new();
     let mut base_pitch_groups = Vec::new();
     let mut voice_color_groups = Vec::new();
+    let mut used_labels: HashSet<String> = HashSet::new();
     for (dir_n, disp_l, p, hz, is_vc, _) in &built_groups {
+        let mut final_lbl = disp_l.clone();
+        if used_labels.contains(&final_lbl) {
+            let with_p = format!("{disp_l}_{p}");
+            if !used_labels.contains(&with_p) {
+                final_lbl = with_p;
+            } else {
+                let mut idx = 2usize;
+                while used_labels.contains(&format!("{disp_l}_{p}_{idx}")) {
+                    idx += 1;
+                }
+                final_lbl = format!("{disp_l}_{p}_{idx}");
+            }
+            log(format!("[VoiceColor] Disambiguated duplicate Expression Group alias '{}' -> '{}'.", disp_l, final_lbl));
+        }
+        used_labels.insert(final_lbl.clone());
         group_names.push(dir_n.clone());
-        group_labels.push(disp_l.clone());
+        group_labels.push(final_lbl.clone());
         pitch_names.push(p.clone());
         group_f0s.push(*hz);
         if *is_vc {
-            voice_color_groups.push(disp_l.clone());
+            voice_color_groups.push(final_lbl);
         } else {
-            base_pitch_groups.push(disp_l.clone());
+            base_pitch_groups.push(final_lbl);
         }
     }
     if base_pitch_groups.is_empty() {

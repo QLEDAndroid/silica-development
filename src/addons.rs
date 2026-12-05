@@ -452,10 +452,19 @@ pub struct DetectedVoiceColor {
     pub is_base: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UtauScanResult {
+    pub colors: Vec<DetectedVoiceColor>,
+    pub name: String,
+    pub vendor: String,
+    pub profile_png: String,
+    pub background_png: String,
+}
+
 pub fn scan_utau_colors_via_addon(
     addon: &DiscoveredAddon,
     bank_dir: &Path,
-) -> Result<Vec<DetectedVoiceColor>, String> {
+) -> Result<UtauScanResult, String> {
     if !bank_dir.is_dir() {
         return Err("UTAU bank folder not found.".to_string());
     }
@@ -474,7 +483,7 @@ pub fn scan_utau_colors_via_addon(
     let stdout = String::from_utf8_lossy(&out.stdout);
     let val: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("Invalid UTAU color scan JSON: {e}"))?;
-    let mut res = Vec::new();
+    let mut colors = Vec::new();
     if let Some(arr) = val.get("colors").and_then(|v| v.as_array()) {
         for item in arr {
             let orig = item
@@ -500,12 +509,9 @@ pub fn scan_utau_colors_via_addon(
             let default_alias = if is_base {
                 String::new()
             } else {
-                orig.chars()
-                    .next()
-                    .map(|c| c.to_ascii_uppercase().to_string())
-                    .unwrap_or_default()
+                orig.clone()
             };
-            res.push(DetectedVoiceColor {
+            colors.push(DetectedVoiceColor {
                 orig_name: orig.clone(),
                 enabled: true,
                 display_name: orig,
@@ -516,5 +522,30 @@ pub fn scan_utau_colors_via_addon(
             });
         }
     }
-    Ok(res)
+    let meta = val.get("meta");
+    let mstr = |k: &str| {
+        meta.and_then(|m| m.get(k))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Ok(UtauScanResult {
+        colors,
+        name: mstr("name"),
+        vendor: mstr("vendor"),
+        profile_png: mstr("profile_png"),
+        background_png: mstr("background_png"),
+    })
+}
+
+pub fn scan_utau_colors_async(
+    addon: DiscoveredAddon,
+    bank_dir: PathBuf,
+    tx: Sender<Result<UtauScanResult, String>>,
+) {
+    std::thread::spawn(move || {
+        let res = scan_utau_colors_via_addon(&addon, &bank_dir);
+        let _ = tx.send(res);
+    });
 }
