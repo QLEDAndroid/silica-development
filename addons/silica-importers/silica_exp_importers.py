@@ -4309,9 +4309,14 @@ def _autolabel_full_vcv_wav_hybrid(
                     phs.extend(tgt)
 
     if phs[-1] != "sil":
+        _tail_is_cons = _r2_pclass(phs[-1]) != "vowel"
+        _tail_lo = max(bnds[-1] + 0.030, raw_last - (0.45 if _tail_is_cons else 0.08))
+        _tail_hi = min(wav_dur, bnds[-1] + 0.24 if _tail_is_cons else raw_last + 0.10)
+        _tail_hi = max(_tail_lo + 0.015, _tail_hi)
+        _tail_hint = min(_tail_hi, bnds[-1] + 0.11) if _tail_is_cons else min(_tail_hi, raw_last)
         t_tail, _ = _henkan_find_boundary(
             ft, _r2_pclass(phs[-1]), "sil",
-            hint=raw_last, lo=max(bnds[-1] + 0.025, raw_last - 0.06), hi=min(wav_dur, raw_last + 0.10),
+            hint=_tail_hint, lo=_tail_lo, hi=_tail_hi,
         )
         bnds.append(max(bnds[-1] + 0.020, min(wav_dur, t_tail)))
         phs.append("sil")
@@ -4809,18 +4814,92 @@ def load_utau_bank_project(
             skipped += len(rows)
             continue
 
-        # Path A: Multi-entry continuous VCV WAV -> split ONLY at skipped oto.ini moras (gap or vowel mismatch)
-        # so contiguous VCV runs stay 100% intact with ZERO mislabeled merged-mora vowels!
+        # Path A: Multi-entry continuous VCV / CVVC WAV ->
+        # Step 1: Deduplicate alternate-spelling aliases at the same recording timestamp
+        #         (e.g. `- bE`/`- be`, `- D3`/`- D`, `3 D`/`r D`, `@ @`/`@`, `- baU`/`- ba`).
+        # Step 2: Merge overlapping CVVC half-consonant pairs `VC(V, C)` + `CV(C, V2)`
+        #         into a single true VCV mora `(V, [C, V2])` with VC.preutter as overlap anchor
+        #         and CV.preutter as C->V anchor — eliminates doubled `C C` consonants!
+        # Step 3: Partition into strictly contiguous runs (split on vowel mismatch or time gap).
         if len(rows) >= 2:
             wav_dur_all = len(x_full) / float(sr)
-            ordered_r = sorted(rows, key=lambda r: (r[0].preutter, r[0].offset))
-            # Partition into strictly contiguous runs (no skipped moras in oto.ini!)
+
+            def _entry_richness(it: Tuple[OtoEntry, Optional[str], List[str], bool]) -> Tuple[int, int, int, int]:
+                e_it, ld_it, tg_it, _ = it
+                # Prefer: non-sil, has vowel, has lead (VCV), more phonemes, longer raw alias (diphthong over split)
+                is_sil = 0 if tg_it == ["sil"] else 1
+                has_v = 1 if any(ph in active_vowels for ph in tg_it) else 0
+                has_l = 1 if ld_it is not None else 0
+                return (is_sil, has_v, len(tg_it), has_l * 10 + len(e_it.alias))
+
+            # Step 1: Offset + preutterance deduplication (alternate spellings of same audio segment)
+            by_off = sorted(rows, key=lambda r: (r[0].offset, r[0].preutter))
+            deduped: List[Tuple[OtoEntry, Optional[str], List[str], bool]] = []
+            for item in by_off:
+                if deduped:
+                    pe, pld, ptg, _ = deduped[-1]
+                    ce, cld, ctg, _ = item
+                    same_off = abs(ce.offset - pe.offset) < 0.045
+                    same_pre = abs(ce.preutter - pe.preutter) < 0.032
+                    # Don't collapse a true VC (`@ b`, off=410) + CV (`b@`, off=668) here; those are >45ms apart in offset
+                    if same_off or same_pre:
+                        # Keep whichever is richer (e.g. `- D3` over `- D`, `@ @` over `@`, `- baU` over `- ba`, `a か` over `か`)
+                        if _entry_richness(item) > _entry_richness(deduped[-1]):
+                            deduped[-1] = item
+                        continue
+                deduped.append(item)
+
+            # Step 2: Merge adjacent CVVC VC + CV pairs sharing the same consonant (`@ b` + `b@` -> `(@, [b, @])`)
+            ordered_d = sorted(deduped, key=lambda r: (r[0].preutter, r[0].offset))
+            merged_r: List[Tuple[OtoEntry, Optional[str], List[str], bool]] = []
+            idx_m = 0
+            while idx_m < len(ordered_d):
+                cur_it = ordered_d[idx_m]
+                if idx_m + 1 < len(ordered_d):
+                    nxt_it = ordered_d[idx_m + 1]
+                    ce, cld, ctg, cis_init = cur_it
+                    ne, nld, ntg, nis_init = nxt_it
+                    # VC (`lead=V`, `tgt=[C]` consonant) followed by CV (`lead=None`, `tgt=[C, V2...]` starting with same C)
+                    # where CV starts near VC's preutterance (same physical consonant!)
+                    if (
+                        cld is not None
+                        and len(ctg) == 1
+                        and ctg[0] != "sil"
+                        and ctg[0] not in active_vowels
+                        and nld is None
+                        and len(ntg) >= 2
+                        and ntg[0] == ctg[0]
+                        and abs(ne.offset - ce.preutter) < 0.120
+                        and (ne.preutter - ce.preutter) < 0.250
+                    ):
+                        # Build unified VCV OtoEntry: overlap = VC.preutter (V->C anchor!), preutter = CV.preutter (C->V anchor!)
+                        comb_ent = OtoEntry(
+                            wav_path=ne.wav_path,
+                            alias=f"{ce.alias}+{ne.alias}",
+                            raw_alias=ne.raw_alias,
+                            group=ne.group,
+                            pitch=ne.pitch,
+                            color=ne.color,
+                            dup=0,
+                            offset=ce.offset,
+                            consonant=ne.consonant,
+                            cutoff_raw=-max(50.0, (ne.end_sec(wav_dur_all) - ce.offset) * 1000.0),
+                            preutter=ne.preutter,
+                            overlap=min(ce.preutter, max(ce.offset + 0.015, ne.preutter - 0.020)),
+                        )
+                        merged_r.append((comb_ent, cld, list(ntg), False))
+                        idx_m += 2
+                        continue
+                merged_r.append(cur_it)
+                idx_m += 1
+
+            # Step 3: Partition into strictly contiguous runs (no skipped moras in oto.ini!)
             runs: List[List[Tuple[OtoEntry, Optional[str], List[str], bool]]] = []
             cur_run: List[Tuple[OtoEntry, Optional[str], List[str], bool]] = []
-            for item in ordered_r:
+            for item in merged_r:
                 if cur_run:
                     prev_e, _, prev_tgt, _ = cur_run[-1]
-                    cur_e, cur_lead, _, _ = item
+                    cur_e, cur_lead, cur_tgt, _ = item
                     if abs(cur_e.preutter - prev_e.preutter) < 0.025:
                         if cur_lead is not None and cur_run[-1][1] is None:
                             cur_run[-1] = item
@@ -4832,6 +4911,10 @@ def load_utau_bank_project(
                     # 2. Next entry starts well after previous entry ended (gap > 80 ms) or preutter jump > 680 ms
                     vowel_mismatch = (cur_lead is not None and prev_last_ph and cur_lead != prev_last_ph)
                     time_gap = (cur_e.offset > prev_end + 0.08) or ((cur_e.preutter - prev_e.preutter) > 0.68)
+                    # Avoid emitting identical repeated phoneme if an unmerged duplicate slipped through
+                    dup_same_single = (len(cur_tgt) == 1 and cur_tgt[0] == prev_last_ph and cur_lead is None)
+                    if dup_same_single:
+                        continue
                     if vowel_mismatch or time_gap or prev_tgt == ["sil"]:
                         runs.append(cur_run)
                         cur_run = [item]
@@ -4912,7 +4995,7 @@ def load_utau_bank_project(
                 continue
 
             # Trim decayed trailing silence inside vowel-ending CV/V slices so held notes never stretch silence
-            if tgt_phs and tgt_phs[-1] in active_vowels and len(seg_x) > int(0.090 * sr):
+            if tgt_phs and tgt_phs[-1] != "sil" and len(seg_x) > int(0.090 * sr):
                 hop_t = max(64, int(0.010 * sr))
                 nf_t = len(seg_x) // hop_t
                 if nf_t >= 6:
