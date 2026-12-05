@@ -87,6 +87,18 @@ _ES_XSAMPA_CONSONANTS = (
     "I", "U", "y", "ll", "b", "B", "d", "D", "g", "k", "p", "t",
     "l", "rr", "r", "m", "n", "N", "J", "f", "s", "C", "sh", "ch", "x",
 )
+_YUE_XSAMPA_VOWELS = (
+    "a", "6", "E", "e", "i", "I", "O", "o", "u", "U", "9", "8", "y", "m=", "N=", ":i", ":u",
+)
+_YUE_XSAMPA_CONSONANTS = (
+    "p", "ph", ":p_}", "t", "th", ":t_}", "k", "kh", ":k_}", "kw", "kwh",
+    "ts", "tsh", "f", "s", "h", "m", ":m", "n", ":n", "N", ":N", "l", "w", "j",
+)
+_KO_XSAMPA_VOWELS = ("6", "V", "o", "u", "M", "M_", "i", "e_o")
+_KO_XSAMPA_CONSONANTS = (
+    "4", "b", "d", "dz\\", "g", "h", "j", "ts\\h", "k", "k_t", "l",
+    "m", "n", "N", "p", "p_t", "s", "s_t", "t", "t_t", "ts\\_h", "w",
+)
 _DEFAULT_CONSONANTS = (
     "t", "d", "k", "g", "p", "b", "s", "sh", "z", "j",
     "ts", "ch", "h", "f", "m", "n", "r", "w", "y",
@@ -482,7 +494,7 @@ def analyze_wav_to_features(
             voiced_gate[f0_i:f1_i] = True
             # Gentle 15ms (3-frame) anti-click tail before trailing silence ONLY for vowels
             # (50ms / -17.4 dB created fake glottal-stop dips on legato transitions like "te i"!)
-            _is_vowel_taper = (ph in _DEFAULT_VOWELS) or (ph in _EN_ARPABET_VOWELS) or (ph in _ZH_XSAMPA_VOWELS)
+            _is_vowel_taper = (ph in _DEFAULT_VOWELS) or (ph in _EN_ARPABET_VOWELS) or (ph in _ZH_XSAMPA_VOWELS) or (ph in _YUE_XSAMPA_VOWELS) or (ph in _KO_XSAMPA_VOWELS)
             if _is_vowel_taper and si + 1 < n_segs and phonemes[si + 1] in _DEFAULT_SILENCE_PHONES:
                 t_start = max(f0_i, f1_i - 3)
                 span = max(1, f1_i - t_start)
@@ -1751,8 +1763,8 @@ def build_r2_std_from_project(
             # Collect representative short clips for synthetic cl/br diphone coverage
             for si, ph in enumerate(smp_phs):
                 present_phones.add(ph)
-                _act_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
-                _act_c = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))
+                _act_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
+                _act_c = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_YUE_XSAMPA_CONSONANTS if language.lower() == "cantonese" else (_KO_XSAMPA_CONSONANTS if language.lower() == "korean" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))))
                 if ph not in phone_clips and (ph in _act_v or ph in _act_c):
                     f_a = max(0, int(round(smp_bnds[si] / HOP_SIZE)))
                     f_b = min(len(v), int(round(smp_bnds[si + 1] / HOP_SIZE)))
@@ -1779,8 +1791,8 @@ def build_r2_std_from_project(
         med_g_f0 = float(np.median(group_f0_samples)) if group_f0_samples else 261.63
 
         # Add complete synthetic cl/br diphone units if missing from the recordings
-        _act_v_cl = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
-        _act_c_cl = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))
+        _act_v_cl = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
+        _act_c_cl = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_YUE_XSAMPA_CONSONANTS if language.lower() == "cantonese" else (_KO_XSAMPA_CONSONANTS if language.lower() == "korean" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))))
         extra_units = [] if language.lower() == "mandarin" else build_complete_cl_br_units(present_phones, phone_clips, med_g_f0, start_unit_idx=len(group_units), store_llsm=store_llsm, vowels=_act_v_cl, consonants=_act_c_cl)
         if extra_units:
             _log(f"[{raw_gname}] Added {len(extra_units)} synthetic cl/br units (full vowel + consonant diphone coverage).")
@@ -2030,7 +2042,7 @@ def build_r2_std_from_project(
                 if 0.01 <= d <= 0.60:
                     ph_durs.setdefault(ph, []).append(d)
 
-    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))
+    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
     cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES for d in ds]
     # Use responsive 40th-percentile consonant duration (clamped 40-58 ms) so fast 29-59 ms
     # chopped notes (VOCALOID-style SVPs) articulate crisply without over-stretching consonants.

@@ -43,6 +43,7 @@ if str(_THIS_DIR) not in sys.path:
 
 import r1_to_r2_std_converter as r2conv
 import silica_r2_builder as srb
+import utau_multilang as _utau_ml
 
 
 # =============================================================================
@@ -3354,15 +3355,15 @@ _R2_V_CONS = frozenset({"m", "my", "n", "ny", "r", "ry", "w", "y", "z", "j", "v"
 def _r2_pclass(ph: str) -> str:
     if ph in ("sil", "pau", "cl"):
         return "sil"
-    if ph in (":n", "N", "ng"):
+    if ph in (":n", ":m", ":N", "N", "ng"):
         return "vcons"
-    if ph in R2_JA_VOWELS or ph in R2_EN_VOWELS or ph in R2_ZH_VOWELS:
+    if ph in _utau_ml.ALL_R2_VOWELS:
         return "vowel"
-    if ph in _R2_UNV_PLOSIVE or ph in ("ph", "th", "kh", "q"):
+    if ph in _R2_UNV_PLOSIVE or ph in ("ph", "th", "kh", "q", "kw", "kwh", ":p_}", ":t_}", ":k_}", "k_t", "t_t", "p_t"):
         return "uplos"
-    if ph in _R2_UNV_FRIC or ph in _R2_UNV_AFFR or ph in ("ts\\", "ts\\h", "ts`", "ts`h", "tsh", "x", "s\\", "s`", "hh", "tr", "C"):
+    if ph in _R2_UNV_FRIC or ph in _R2_UNV_AFFR or ph in ("ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h", "tsh", "x", "s\\", "s`", "s_t", "hh", "tr", "C", "th"):
         return "ufric"
-    if ph in _R2_V_PLOSIVE or ph in ("dx", "dr", "jh"):
+    if ph in _R2_V_PLOSIVE or ph in ("dx", "dr", "jh", "dz\\", "B", "D"):
         return "vplos"
     return "vcons"
 
@@ -3609,7 +3610,7 @@ def _henkan_common_suffix(aliases: List[str], share: float = 0.9) -> str:
         if tails.count(s) < share * len(aliases):
             break
         best = s
-    if re.fullmatch(r"[\u3040-\u30ffー\s]*|[a-z]", best):
+    if re.fullmatch(r"[\u3040-\u30ffー\s\-_]*|[a-zA-Z0-9\-_]", best):
         return ""
     return best.lstrip() if best.strip() else ""
 
@@ -3954,6 +3955,26 @@ def _autolabel_full_vcv_wav(
             if t_split > prev_t + 0.010:
                 bnds.append(t_split)
                 phs.append(p_new)
+        elif len(tgt) >= 3:
+            # Multi-phoneme syllable/cluster (e.g. EN `str`, ZH `p A N`, YUE `s a :k_}`, KO `h 6 n`)
+            span_lo = max(prev_t + 0.015, ent.offset)
+            span_hi = min(wav_dur - 0.02, nxt_limit)
+            if span_hi > span_lo + 0.015 * len(tgt):
+                w_list = [1.0 if _r2_pclass(p) == "vowel" else 0.45 for p in tgt]
+                w_tot = sum(w_list) or 1.0
+                t_c = span_lo
+                ok_multi = True
+                new_bs = []
+                for pi, p_item in enumerate(tgt):
+                    if pi == 0:
+                        t_b = max(prev_t + 0.012, min(span_hi - 0.012 * len(tgt), span_lo))
+                    else:
+                        t_c += (span_hi - span_lo) * (w_list[pi - 1] / w_tot)
+                        t_b = max(new_bs[-1] + 0.012, min(span_hi - 0.012 * (len(tgt) - pi), t_c))
+                    new_bs.append(t_b)
+                if new_bs and new_bs[0] > prev_t + 0.010:
+                    bnds.extend(new_bs)
+                    phs.extend(tgt)
 
     # 3. Trailing silence boundary
     if phs[-1] != "sil":
@@ -3989,6 +4010,7 @@ def _append_cv_to_vcv_chains(
     stage_dir: Path,
     export_lab_dir: Optional[Path],
     sr: int = 44100,
+    vowels_set: Optional[Set[str]] = None,
 ) -> int:
     """
     Upgrades pure-CV UTAU banks (which have 0 VCV WAVs and therefore lack `V->C` and `V->V`
@@ -4018,10 +4040,11 @@ def _append_cv_to_vcv_chains(
             continue
         core = x[s0:s1].copy()
         rel_b = [b - t0 for b in smp.boundaries[1:-1]]
-        if len(inner) == 1 and inner[0] in R2_JA_VOWELS:
+        _vset_ch = vowels_set if vowels_set is not None else R2_JA_VOWELS
+        if len(inner) == 1 and inner[0] in _vset_ch:
             if inner[0] not in vowels or len(core) > len(vowels[inner[0]][0]):
                 vowels[inner[0]] = (core, inner, rel_b)
-        elif len(inner) == 2 and inner[0] not in R2_JA_VOWELS and inner[1] in R2_JA_VOWELS:
+        elif len(inner) == 2 and inner[0] not in _vset_ch and inner[1] in _vset_ch:
             cv_units.append((core, inner, rel_b))
 
     if len(vowels) < 3 or not cv_units:
@@ -4072,7 +4095,7 @@ def _append_cv_to_vcv_chains(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Full V->V vowel-to-vowel transition chains (covers all V1->V2 & '-' slurs!)
-    v_order = [v for v in ("a", "i", "u", "e", "o", "N") if v in vowels]
+    v_order = [v for v in ("a", "i", "u", "e", "o", "N") if v in vowels] or sorted(vowels.keys())
     vv_seqs = [
         ["a", "i", "u", "e", "o", "a"],
         ["a", "u", "i", "o", "e", "a"],
@@ -4266,6 +4289,24 @@ def _autolabel_full_vcv_wav_hybrid(
             if t_split > prev_t + 0.010:
                 bnds.append(t_split)
                 phs.append(p_new)
+        elif len(tgt) >= 3:
+            span_lo = max(prev_t + 0.015, ent.overlap if ent.overlap > prev_t + 0.012 else ent.offset)
+            span_hi = min(wav_dur - 0.02, nxt_limit)
+            if span_hi > span_lo + 0.014 * len(tgt):
+                w_list = [1.0 if _r2_pclass(p) == "vowel" else 0.45 for p in tgt]
+                w_tot = sum(w_list) or 1.0
+                t_c = span_lo
+                new_bs = []
+                for pi, p_item in enumerate(tgt):
+                    if pi == 0:
+                        t_b = max(prev_t + 0.012, min(span_hi - 0.012 * len(tgt), span_lo))
+                    else:
+                        t_c += (span_hi - span_lo) * (w_list[pi - 1] / w_tot)
+                        t_b = max(new_bs[-1] + 0.012, min(span_hi - 0.012 * (len(tgt) - pi), t_c))
+                    new_bs.append(t_b)
+                if new_bs and new_bs[0] > prev_t + 0.010:
+                    bnds.extend(new_bs)
+                    phs.extend(tgt)
 
     if phs[-1] != "sil":
         t_tail, _ = _henkan_find_boundary(
@@ -4339,6 +4380,15 @@ def _autolabel_full_vcv_wav_utar1(
                 c_start = max(0.0, v_start - c_dur)
             mono_pts.append((max(0.0, min(wav_dur - 0.025, c_start)), c_ph))
             mono_pts.append((max(0.0, min(wav_dur - 0.015, v_start)), v_ph))
+        elif len(tgt) >= 3:
+            c_start = t_ov if (0.0 <= t_ov < t_end - 0.015 * len(tgt)) else max(0.0, ent.offset)
+            span = max(0.015 * len(tgt), t_end - c_start)
+            w_list = [1.0 if _r2_pclass(p) == "vowel" else 0.45 for p in tgt]
+            w_tot = sum(w_list) or 1.0
+            t_cur = c_start
+            for pi, p_item in enumerate(tgt):
+                mono_pts.append((max(0.0, min(wav_dur - 0.015, t_cur)), p_item))
+                t_cur += span * (w_list[pi] / w_tot)
 
     if len(mono_pts) < 2:
         return None
@@ -4598,6 +4648,7 @@ def load_utau_bank_project(
     export_lab_dir: Optional[Path] = None,
     include_extras: bool = False,
     aligner: str = "hybrid",
+    language: str = "auto",
 ) -> Tuple[srb.ProjectSpec, Optional[List[str]]]:
     """
     Henkan + UTAR1-style Japanese UTAU voicebank importer:
@@ -4649,7 +4700,7 @@ def load_utau_bank_project(
                 else:
                     alias, tag = _strip_utau_affixes(raw_alias, affixes)
                 dup = 0
-                m_dup = re.search(r"(?<=[^\s\d])(\d+)$", alias)
+                m_dup = re.search(r"(?:_|\s)(\d+)$", alias)
                 if m_dup:
                     dup = int(m_dup.group(1))
                     alias = alias[: m_dup.start()]
@@ -4709,13 +4760,30 @@ def load_utau_bank_project(
     detected_pitches = sorted({e.pitch for e in entries if e.pitch})
     print(f"[UTAU/Henkan] Found {len(entries)} oto.ini entries across {len(detected_pitches) or 1} pitch(es) {detected_pitches or ['auto']} & colors={detected_colors or ['Main']}.")
 
+    # Detect UTAU language & reclist style across all aliases (supports JP, EN X-SAMPA/ARPAsing/VCCV, ZH, YUE, ES, KO)
+    resolved_lang, resolved_style = _utau_ml.detect_utau_language_and_style(
+        [e.alias for e in entries], requested_language=language
+    )
+    resolved_phoneset = _utau_ml.phoneset_for_language(resolved_lang)
+    active_vowels = _utau_ml.vowels_for_language(resolved_lang)
+    utau_alias_parser = _utau_ml.make_utau_alias_parser(resolved_lang, resolved_style, _parse_utau_alias_to_r2)
+    allow_bare_digit_dup = not _utau_ml.language_uses_digit_phonemes(resolved_lang, resolved_style)
+    print(f"[UTAU/Henkan] Language='{resolved_lang}' (reclist='{resolved_style}', phoneset='{resolved_phoneset}')")
+
     # Group parsed entries by (group, wav_path) to detect continuous full-length VCV WAVs!
     by_group_wav: Dict[Tuple[str, Path], List[Tuple[OtoEntry, Optional[str], List[str], bool]]] = {}
     skipped_parse = 0
     for ent in entries:
-        if ent.dup > 1:
+        eff_alias = ent.alias
+        eff_dup = ent.dup
+        if allow_bare_digit_dup and eff_dup == 0 and resolved_lang not in ("mandarin", "cantonese", "korean"):
+            m_d2 = re.search(r"(?<=[^\s\d])(\d+)$", eff_alias)
+            if m_d2:
+                eff_dup = int(m_d2.group(1))
+                eff_alias = eff_alias[: m_d2.start()]
+        if eff_dup > 1:
             continue
-        parsed = _parse_utau_alias_to_r2(ent.alias)
+        parsed = utau_alias_parser(eff_alias)
         if parsed is None:
             skipped_parse += 1
             continue
@@ -4844,7 +4912,7 @@ def load_utau_bank_project(
                 continue
 
             # Trim decayed trailing silence inside vowel-ending CV/V slices so held notes never stretch silence
-            if tgt_phs and tgt_phs[-1] in R2_JA_VOWELS and len(seg_x) > int(0.090 * sr):
+            if tgt_phs and tgt_phs[-1] in active_vowels and len(seg_x) > int(0.090 * sr):
                 hop_t = max(64, int(0.010 * sr))
                 nf_t = len(seg_x) // hop_t
                 if nf_t >= 6:
@@ -4910,6 +4978,32 @@ def load_utau_bank_project(
             elif lead_v is None and len(tgt_phs) == 1 and tgt_phs[0] != "sil":
                 phs.extend([tgt_phs[0], "sil"])
                 bnds.extend([pad_sec + dur, total_sec])
+            elif len(tgt_phs) >= 1 and tgt_phs != ["sil"]:
+                # General multi-phoneme CVVC/VCCV/cluster alignment (len >= 3 or lead + >=3)
+                seq_all = ([lead_v] if lead_v is not None else []) + list(tgt_phs)
+                w_all = [1.0 if p in active_vowels else 0.45 for p in seq_all]
+                w_sum = sum(w_all) or 1.0
+                # Anchor the first vowel (or second phoneme) near ent.preutter if inside window
+                t_cursor = t_start
+                inner_bnds = []
+                for pi in range(len(seq_all) - 1):
+                    t_cursor += dur * (w_all[pi] / w_sum)
+                    hint_i = t_cursor
+                    if (pi == 0 and lead_v is not None) or (seq_all[pi + 1] in active_vowels and seq_all[pi] not in active_vowels):
+                        if t_start + 0.012 < ent.preutter < t_end - 0.012:
+                            hint_i = ent.preutter
+                    lo_i = (inner_bnds[-1] + 0.010) if inner_bnds else (t_start + 0.010)
+                    hi_i = t_end - 0.010 * (len(seq_all) - 1 - pi)
+                    if hi_i > lo_i + 0.004:
+                        t_b, _ = _henkan_find_boundary(
+                            ft, _r2_pclass(seq_all[pi]), _r2_pclass(seq_all[pi + 1]),
+                            hint=max(lo_i, min(hi_i, hint_i)), lo=lo_i, hi=hi_i, y_ph=seq_all[pi + 1],
+                        )
+                    else:
+                        t_b = max(lo_i, min(hi_i, hint_i))
+                    inner_bnds.append(t_b)
+                phs.extend(seq_all + ["sil"])
+                bnds.extend([pad_sec + (tb - t_start) for tb in inner_bnds] + [pad_sec + dur, total_sec])
             else:
                 skipped += 1
                 continue
@@ -4921,7 +5015,8 @@ def load_utau_bank_project(
             if gname not in samples_by_group:
                 samples_by_group[gname] = []
                 groups_order.append(gname)
-            wav_out = stage_dir / gname / f"u_{total_out:05d}_{'_'.join(phs[1:-1])}.wav"
+            safe_ph_tag = re.sub(r"[^A-Za-z0-9_]+", "_", "_".join(phs[1:-1])).strip("_")[:40] or "seg"
+            wav_out = stage_dir / gname / f"u_{total_out:05d}_{safe_ph_tag}.wav"
             _write_mono16_wav(wav_out, padded, sr)
             if export_lab_dir is not None:
                 lab_wav = export_lab_dir / gname / wav_out.name
@@ -4944,7 +5039,7 @@ def load_utau_bank_project(
     cv_chains_added = 0
     if full_vcv_count == 0 and single_slice_count >= 20:
         for gn in groups_order:
-            cv_chains_added += _append_cv_to_vcv_chains(gn, samples_by_group[gn], stage_dir, export_lab_dir, sr=44100)
+            cv_chains_added += _append_cv_to_vcv_chains(gn, samples_by_group[gn], stage_dir, export_lab_dir, sr=44100, vowels_set=active_vowels)
         if cv_chains_added > 0:
             total_out += cv_chains_added
             print(f"[UTAU/CV->VCV] Synthesized {cv_chains_added} smooth V->V & V->C->V legato chains for pure-CV bank.")
@@ -4956,22 +5051,13 @@ def load_utau_bank_project(
     if export_lab_dir is not None:
         print(f"[UTAU/Henkan] Exported UTAR1-style .wav + .lab dataset to: {export_lab_dir}")
     if total_out == 0:
-        raise RuntimeError("No valid Japanese UTAU oto.ini entries could be parsed.")
+        raise RuntimeError(f"No valid {resolved_lang} ({resolved_style}) UTAU oto.ini entries could be parsed.")
 
     proj = srb.ProjectSpec(
         name=voice_name or bank_root.name,
-        language="japanese",
-        phoneset="romaji",
-        voiced_map={
-            "a": True, "i": True, "u": True, "e": True, "o": True, "N": True,
-            "b": True, "by": True, "d": True, "dy": True, "g": True, "gy": True,
-            "j": True, "m": True, "my": True, "n": True, "ny": True, "r": True,
-            "ry": True, "v": True, "vy": True, "w": True, "y": True, "z": True,
-            "ch": False, "f": False, "fy": False, "h": False, "hy": False,
-            "k": False, "ky": False, "p": False, "py": False, "s": False,
-            "sh": False, "t": False, "ts": False, "ty": False,
-            "sil": False, "pau": False, "cl": False, "br": False,
-        },
+        language=resolved_lang,
+        phoneset=resolved_phoneset,
+        voiced_map=_utau_ml.voiced_map_for_language(resolved_lang),
         category_map={},
         groups_order=groups_order,
         samples_by_group=samples_by_group,
@@ -5217,7 +5303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         (gdir / f"{smp.sample_name}.lab").write_text("\n".join(lab_lines) + "\n", encoding="utf-8")
                 phones_json = []
                 for pnm, is_v in sorted(proj.voiced_map.items()):
-                    cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in ("a","e","i","o","u","N") else "consonant")
+                    cat = "silence" if pnm in ("sil", "pau", "sp", "cl", "br") else ("vowel" if pnm in _utau_ml.vowels_for_language(proj.language) else "consonant")
                     phones_json.append({"name": pnm, "category": cat, "voiced": bool(is_v)})
                 vc_set = {str(v).strip().upper() for v in (detected_vcolors or []) if str(v).strip()}
                 base_gs = [g for g in proj.groups_order if g.strip().upper() not in vc_set]
@@ -5278,6 +5364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 export_lab_dir=eff_export_lab,
                 include_extras=bool(args.include_extras),
                 aligner=args.aligner,
+                language=getattr(args, "language", "auto"),
             )
             for vm_spec in (getattr(args, "vocal_mode", None) or []):
                 if "=" not in vm_spec:
@@ -5300,6 +5387,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     export_lab_dir=None,
                     include_extras=bool(args.include_extras),
                     aligner=args.aligner,
+                    language=(proj.language if getattr(args, "language", "auto") == "auto" else args.language),
                 )
                 proj.voiced_map.update(vm_proj.voiced_map)
                 if detected_vcolors is None:
