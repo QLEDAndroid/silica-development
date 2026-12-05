@@ -180,32 +180,99 @@ pub struct CoderTables {
 
 impl CoderTables {
     pub fn new(fnyq: f64) -> Self {
-        let mel_low = (1.0_f64 + 50.0 / 700.0).ln() * 1127.01048;
-        let mel_high = (1.0 + fnyq / 700.0).ln() * 1127.01048;
-        let mut lin_to_mel = vec![0.0f64; 1025];
-        for i in 0..1025 {
-            let hz = i as f64 * fnyq / 1024.0;
-            lin_to_mel[i] = (1.0 + hz / 700.0).ln() * 1127.01048;
+        // Exact libllsm2/coder.c Mel-DCT64 anti-aliased projection (IDCT64 @ C1024 @ W_mel)
+        // and exact inverse (W_mel_inv @ I1025_inv @ C64_inv) matching Python _get_llsm_coder_tables!
+        const NS: usize = 1025;
+        let mel_floor = 1127.01048 * (1.0_f64 + 50.0 / 700.0).ln();
+        let mel_ceil = 1127.01048 * (1.0_f64 + fnyq / 700.0).ln();
+        let mut melaxis = vec![0.0f64; NS];
+        for i in 0..NS {
+            let m = mel_floor + (mel_ceil - mel_floor) * (i as f64 / NS as f64);
+            melaxis[i] = 700.0 * ((m / 1127.01048).exp() - 1.0);
         }
-        // Build 64-point Mel sampling weights from 1025 linear bins
-        let mut proj = vec![0.0f32; 1025 * 64];
+
+        // C1024 (64 x 1024) and IDCT64 (64 x 64)
+        let mut c1024 = vec![0.0f64; 64 * 1024];
         for k in 0..64 {
-            let m = mel_low + (k as f64 / 63.0) * (mel_high - mel_low);
-            let hz = 700.0 * ((m / 1127.01048).exp() - 1.0);
-            let pos = (hz / fnyq * 1024.0).clamp(0.0, 1024.0);
-            let i0 = (pos.floor() as usize).min(1023);
-            let frac = pos - i0 as f64;
-            proj[i0 * 64 + k] = (1.0 - frac) as f32;
-            proj[(i0 + 1) * 64 + k] = frac as f32;
+            let scale = if k == 0 { 0.5 } else { 1.0 };
+            for n in 0..1024 {
+                c1024[k * 1024 + n] = scale * (PI * k as f64 * (n as f64 + 0.5) / 1024.0).cos();
+            }
         }
-        let mut recon = vec![0.0f32; 64 * 1025];
-        for i in 0..1025 {
-            let m = lin_to_mel[i];
-            let pos = ((m - mel_low) / (mel_high - mel_low) * 63.0).clamp(0.0, 63.0);
-            let k0 = (pos.floor() as usize).min(62);
-            let frac = pos - k0 as f64;
-            recon[k0 * 1025 + i] = (1.0 - frac) as f32;
-            recon[(k0 + 1) * 1025 + i] = frac as f32;
+        let mut idct64 = vec![0.0f64; 64 * 64];
+        for m in 0..64 {
+            for k in 0..64 {
+                idct64[m * 64 + k] = (PI * k as f64 * (m as f64 + 0.5) / 64.0).cos() * (2.0 / 1024.0);
+            }
+        }
+        // M = IDCT64 @ C1024 (64 x 1024)
+        let mut idct_c = vec![0.0f64; 64 * 1024];
+        for m in 0..64 {
+            for n in 0..1024 {
+                let mut acc = 0.0f64;
+                for k in 0..64 {
+                    acc += idct64[m * 64 + k] * c1024[k * 1024 + n];
+                }
+                idct_c[m * 1024 + n] = acc;
+            }
+        }
+        // proj_spec64 = (M @ W_mel).T (1025 x 64): sparse accumulation over W_mel's 2 nonzeros per row
+        let mut proj_f64 = vec![0.0f64; NS * 64];
+        let bin_hz = fnyq / 1024.0;
+        for i in 0..1024 {
+            let pos = (melaxis[i] / bin_hz).clamp(0.0, 1024.0);
+            let idx0 = (pos.floor() as usize).min(1023);
+            let frac = pos - idx0 as f64;
+            let w0 = 1.0 - frac;
+            let w1 = frac;
+            for m in 0..64 {
+                let v = idct_c[m * 1024 + i];
+                proj_f64[idx0 * 64 + m] += v * w0;
+                proj_f64[(idx0 + 1) * 64 + m] += v * w1;
+            }
+        }
+        let proj: Vec<f32> = proj_f64.iter().map(|&v| v as f32).collect();
+
+        // Exact inverse: C64_inv (64 x 64) -> I1025_inv (1025 x 64) -> W_mel_inv (1025 x 1025)
+        let mut c64_inv = vec![0.0f64; 64 * 64];
+        for k in 0..64 {
+            let scale = if k == 0 { 0.5 } else { 1.0 };
+            for m in 0..64 {
+                c64_inv[k * 64 + m] = scale * (PI * k as f64 * (m as f64 + 0.5) / 64.0).cos() * (2.0 / 64.0);
+            }
+        }
+        let mut ic = vec![0.0f64; NS * 64];
+        for n in 0..NS {
+            let nn = n.min(1023);
+            for m in 0..64 {
+                let mut acc = 0.0f64;
+                for k in 0..64 {
+                    let i_nk = (PI * k as f64 * (nn as f64 + 0.5) / 1024.0).cos();
+                    acc += i_nk * c64_inv[k * 64 + m];
+                }
+                ic[n * 64 + m] = acc;
+            }
+        }
+        let mut recon = vec![0.0f32; 64 * NS];
+        for j in 0..NS {
+            let fv = j as f64 * bin_hz;
+            if fv <= melaxis[0] {
+                for m in 0..64 {
+                    recon[m * NS + j] = ic[m] as f32;
+                }
+            } else if fv >= melaxis[NS - 1] {
+                for m in 0..64 {
+                    recon[m * NS + j] = ic[(NS - 1) * 64 + m] as f32;
+                }
+            } else {
+                let mut idx = melaxis.partition_point(|&mv| mv < fv).saturating_sub(1);
+                idx = idx.min(NS - 2);
+                let fw = (fv - melaxis[idx]) / (melaxis[idx + 1] - melaxis[idx]).max(1e-12);
+                for m in 0..64 {
+                    let v = (1.0 - fw) * ic[idx * 64 + m] + fw * ic[(idx + 1) * 64 + m];
+                    recon[m * NS + j] = v as f32;
+                }
+            }
         }
         let mut thumb = vec![0.0f32; 64 * 32];
         for r in 0..64 {
@@ -904,12 +971,11 @@ fn analyze_and_pack_unit(
                 let b = (i + hw + 1).min(1025);
                 sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;
             }
-            // Gently taper sub-F0 bins (0..f0) toward H1 envelope level without booming sub-bass mud
+            // Fill sub-F0 bins (0..f0) with H1 envelope level (matching Python L602 for warm fundamental support)
             let f0_b = ((f / df).round() as usize).clamp(1, 1024);
             let h1_lvl = sm[f0_b];
             for i in 0..f0_b {
-                let frac = i as f32 / f0_b as f32;
-                sm[i] = (h1_lvl * (0.45 + 0.55 * frac)).max(1e-12);
+                sm[i] = h1_lvl.max(1e-12);
             }
             // Stage 2: Per-frame WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09, q*f0 < 0.75)
             // Removes source-pitch harmonic comb ripples so pitch-shifted notes never sound metallic/buzzy!
@@ -994,7 +1060,7 @@ fn analyze_and_pack_unit(
             }
         }
         if v_mask[fi] {
-            let f = f0[fi].max(med_f0).max(65.0) as f64;
+            let f = f0[fi].max(65.0) as f64;
             let nh = ((16000.0 / f) as usize).max(1);
             let mut hp = 0.0f64;
             for h in 1..=nh {
@@ -1083,7 +1149,7 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -17.1 + reg_comp_db + (target_dbfs - (-22.0));
+        let target_hdb = -21.9 + reg_comp_db + (target_dbfs - (-22.0));
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.15).clamp(-3.5, 1.5);
@@ -1515,7 +1581,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             log(format!("[{gname}] Locked YIN pitch window around group median {m:.1} Hz ({} WAVs via Rayon)", smps.len()));
         }
         let reg_comp_db = if let Some(m) = exp_f0 {
-            (-2.0 * (m / ref_f0_hz).log2()).clamp(-2.5, 2.5)
+            (-1.2 * (m / ref_f0_hz).log2()).clamp(-1.5, 1.5)
         } else {
             0.0
         };
