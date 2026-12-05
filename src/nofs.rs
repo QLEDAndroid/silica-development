@@ -325,24 +325,25 @@ pub fn build_root_config_x91(
             .cloned()
             .unwrap_or_else(|| g_dir.clone());
         all_labels.push(g_lbl.clone());
-        if !vc_set.contains(g_lbl.as_str()) && !vc_set.contains(g_dir.as_str()) {
-            base_group_labels.push(g_lbl.clone());
-        }
+        let is_base_g = !vc_set.contains(g_lbl.as_str()) && !vc_set.contains(g_dir.as_str());
         group_mapdir_flat.push(g_lbl.clone());
         group_mapdir_flat.push(g_dir.clone());
         group_mapdir_flat.push(String::new());
 
-        let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
-        pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), canon_p.clone()]));
-        if let Some(alt) = match canon_p.get(0..2) {
-            Some("C#") => Some(format!("Db{}", &canon_p[2..])),
-            Some("D#") => Some(format!("Eb{}", &canon_p[2..])),
-            Some("F#") => Some(format!("Gb{}", &canon_p[2..])),
-            Some("G#") => Some(format!("Ab{}", &canon_p[2..])),
-            Some("A#") => Some(format!("Bb{}", &canon_p[2..])),
-            _ => None,
-        } {
-            pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), alt]));
+        if is_base_g {
+            base_group_labels.push(g_lbl.clone());
+            let canon_p = to_canonical_pitch(if p_str.is_empty() { g_dir } else { p_str });
+            pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), canon_p.clone()]));
+            if let Some(alt) = match canon_p.get(0..2) {
+                Some("C#") => Some(format!("Db{}", &canon_p[2..])),
+                Some("D#") => Some(format!("Eb{}", &canon_p[2..])),
+                Some("F#") => Some(format!("Gb{}", &canon_p[2..])),
+                Some("G#") => Some(format!("Ab{}", &canon_p[2..])),
+                Some("A#") => Some(format!("Bb{}", &canon_p[2..])),
+                _ => None,
+            } {
+                pitch_map_rows.push(FeffRow::Str("pitch_map".to_string(), vec![g_lbl.clone(), alt]));
+            }
         }
 
         pt_flat.push(g_lbl.clone());

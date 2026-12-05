@@ -2024,12 +2024,13 @@ def build_root_config_x91(
         g_label = g_dir.strip() if g_dir and g_dir.strip() else (p_str.strip() if p_str else f"G{g_idx}")
         group_labels.append(g_label)
         group_mapdir_flat.extend([g_label, g_dir, ""])
-        if g_label not in vc_set and g_dir not in vc_set:
+        is_base_g = (g_label not in vc_set and g_dir not in vc_set)
+        if is_base_g:
             base_group_labels.append(g_label)
-        # CRITICAL (RynthV release_modifier.rs:27): EVERY group MUST have a separate 2-element
-        # `pitch_map` row `[group_label, canonical_pitch]` using `#`/`b` so SynthV never hits a NULL lookup!
-        canon_p = _to_canonical_pitch(p_str if p_str else g_label)
-        pitch_map_rows.append((0, "pitch_map", [g_label, canon_p]))
+            # Match official yamine_renri.nofs: only base pitch layers go into pitch_map so voice colors
+            # never compete during automatic pitch selection (selected strictly via Expression Group)!
+            canon_p = _to_canonical_pitch(p_str if p_str else g_label)
+            pitch_map_rows.append((0, "pitch_map", [g_label, canon_p]))
         pt_flat.extend([g_label, f"pt_model_{g_idx}"])
         if g_dir != g_label:
             pt_flat.extend([g_dir, f"pt_model_{g_idx}"])

@@ -799,8 +799,8 @@ fn analyze_and_pack_unit(
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![1.12f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.050f32, 0.38, 0.68, 0.84, 0.93];
-    let bap_ceil = [0.55f32, 0.85, 0.95, 0.98, 0.99];
+    let bap_floor = [0.030f32, 0.22, 0.55, 0.75, 0.88];
+    let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
 
     let mut hrms_dbs = Vec::new();
     let mut hrms_np_all = vec![-12.0f32; n_frames];
@@ -922,19 +922,32 @@ fn analyze_and_pack_unit(
             for i in 0..1025 {
                 sm[i] = cep_buf[i].re.clamp(-22.0, 10.0).exp();
             }
-            // 5-band SFM aperiodicity
+            // 5-band Harmonic-Comb Valley-to-Peak Aperiodicity (BAP5) matching Python:
+            // Directly separates Clear (low BAP), Normal (mid BAP), and Whisper (high BAP)!
             let bap_edges: [(usize, usize); 5] = [(1, 140), (140, 279), (279, 465), (465, 743), (743, 1024)];
+            let f0_bap = f.max(65.0);
             for (b, &(s0, s1)) in bap_edges.iter().enumerate() {
-                let cnt = (s1 - s0) as f64;
-                let mut log_s = 0.0f64;
-                let mut ari = 0.0f64;
+                let mut h_log = 0.0f64;
+                let mut h_cnt = 0usize;
+                let mut v_log = 0.0f64;
+                let mut v_cnt = 0usize;
                 for k in s0..s1 {
-                    let pv = (pwr[k] as f64).max(1e-20);
-                    log_s += pv.ln();
-                    ari += pv;
+                    let frac = ((k as f64 * df) / f0_bap).fract();
+                    let lp = (pwr[k] as f64).max(1e-20).ln();
+                    if frac < 0.22 || frac > 0.78 {
+                        h_log += lp;
+                        h_cnt += 1;
+                    } else if frac > 0.35 && frac < 0.65 {
+                        v_log += lp;
+                        v_cnt += 1;
+                    }
                 }
-                let sfm = ((log_s / cnt).exp() / (ari / cnt).max(1e-20)).clamp(0.0, 1.0) as f32;
-                bap5_all[fi][b] = sfm.max(bap_floor[b]).min(bap_ceil[b]);
+                let nhr = if h_cnt > 0 && v_cnt > 0 {
+                    (0.5 * (v_log / v_cnt as f64 - h_log / h_cnt as f64)).exp().clamp(0.0, 1.0) as f32
+                } else {
+                    bap_floor[b]
+                };
+                bap5_all[fi][b] = nhr.max(bap_floor[b]).min(bap_ceil[b]);
             }
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;

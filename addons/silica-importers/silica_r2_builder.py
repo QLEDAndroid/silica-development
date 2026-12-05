@@ -622,19 +622,31 @@ def analyze_wav_to_features(
         env_v = np.exp(np.clip(log_env, np.float32(-22.0), np.float32(10.0)))
         spec_psd[v_idx] = env_v
 
-        # True libllsm2 channel-aligned 5-band Spectral Flatness aperiodicity:
-        # [0-3 kHz, 3-6 kHz, 6-10 kHz, 10-16 kHz, 16-22 kHz] matching voc_chanfreq=[3k, 6k, 10k]
+        # True Harmonic-Comb Valley-to-Peak Aperiodicity (BAP5) across [0-3k, 3-6k, 6-10k, 10-16k, 16-22k]:
+        # Directly measures inter-harmonic breath noise vs harmonic peak power so Clear (low BAP),
+        # Normal (mid BAP), and Whisper (high BAP) preserve their genuine voice-color contrast!
         _bap_edges = ((1, 140), (140, 279), (279, 465), (465, 743), (743, 1024))
-        sfm = np.empty((len(v_idx), 5), dtype=np.float32)
+        _freqs_all = (np.arange(1025, dtype=np.float32) * np.float32(df))[None, :]
+        _f0_v = np.maximum(f0[v_idx], np.float32(65.0))[:, None]
+        _h_frac = np.mod(_freqs_all / _f0_v, np.float32(1.0))
+        _is_harm = (_h_frac < np.float32(0.22)) | (_h_frac > np.float32(0.78))
+        _is_val = (_h_frac > np.float32(0.35)) & (_h_frac < np.float32(0.65))
+        _p_hi_v = np.maximum(pwr_hi[v_idx], np.float32(1e-20))
+        nhr = np.empty((len(v_idx), 5), dtype=np.float32)
         for _bi, (_b0, _b1) in enumerate(_bap_edges):
-            _pb = np.maximum(pwr_hi[v_idx, _b0:_b1], np.float32(1e-20))
-            sfm[:, _bi] = np.clip(
-                np.exp(np.mean(np.log(_pb), axis=1)) / np.maximum(np.mean(_pb, axis=1), np.float32(1e-20)),
-                np.float32(0.0),
-                np.float32(1.0),
-            )
-        _vocal_bap_ceil = np.array([0.55, 0.85, 0.95, 0.98, 0.99], dtype=np.float32)
-        bap5[v_idx] = np.clip(np.maximum(sfm, _VOCAL_BAP_FLOOR[None, :]), _VOCAL_BAP_FLOOR[None, :], _vocal_bap_ceil[None, :])
+            _pb = _p_hi_v[:, _b0:_b1]
+            _hm = _is_harm[:, _b0:_b1]
+            _vm = _is_val[:, _b0:_b1]
+            # Geometric-mean valley power / geometric-mean harmonic power (robust to single outliers, vectorized)
+            _log_pb = np.log(_pb)
+            _h_cnt = np.maximum(np.sum(_hm, axis=1), np.int32(1)).astype(np.float32)
+            _v_cnt = np.maximum(np.sum(_vm, axis=1), np.int32(1)).astype(np.float32)
+            _h_log = np.sum(np.where(_hm, _log_pb, np.float32(0.0)), axis=1) / _h_cnt
+            _v_log = np.sum(np.where(_vm, _log_pb, np.float32(0.0)), axis=1) / _v_cnt
+            nhr[:, _bi] = np.clip(np.exp(np.float32(0.5) * (_v_log - _h_log)), np.float32(0.0), np.float32(1.0))
+        _vocal_bap_floor = np.array([0.03, 0.22, 0.55, 0.75, 0.88], dtype=np.float32)
+        _vocal_bap_ceil = np.array([0.65, 0.88, 0.96, 0.98, 0.99], dtype=np.float32)
+        bap5[v_idx] = np.clip(nhr, _vocal_bap_floor[None, :], _vocal_bap_ceil[None, :])
 
         # Glottal Rd: crisp [0.85, 1.15] for Normal/Clear, naturally opens to [1.20, 1.85] for breathy/Whisper voice colors
         low_e = env_v[:, 10:48].mean(axis=1) + np.float32(1e-18)
@@ -1781,8 +1793,11 @@ def build_r2_std_from_project(
         if "_" in raw_clean:
             vc_prefix = raw_clean.split("_", 1)[0].strip()
 
-        # Resolve final R2 group name (honoring explicit .sldb alias or preserving voice-color prefix like W_D4, C_D4!)
+        # Resolve final R2 group name (honoring explicit .sldb alias or preserving voice-color prefix like W_D4, C_D4, P_C5!)
         custom_al = (getattr(project_spec, "group_aliases", {}) or {}).get(raw_gname, "").strip()
+        _pre_explicit_vc = {v.strip().upper() for v in (voice_colors or []) if v.strip()}
+        if not vc_prefix and raw_clean.upper() in _pre_explicit_vc and not re.fullmatch(r"[A-G][#bs]?[0-8]", raw_clean, re.I):
+            vc_prefix = raw_clean
         if custom_al:
             det_pitch = hz_to_r2_pitch_name(med_g_f0)
             final_gname = custom_al
