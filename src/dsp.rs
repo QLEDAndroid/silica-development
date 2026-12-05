@@ -28,6 +28,7 @@ pub enum PitchEstimatorMode {
     SwiftF0Onnx,
 }
 
+
 pub struct LoadedAudio {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
@@ -274,11 +275,14 @@ impl CoderTables {
                 }
             }
         }
+        // Exact Python _get_thumb32_dct_mat(): normalized DCT-II k=1..32 (zero-mean, excludes DC c=0) * 0.25
+        // Matches SynthV Studio's Viterbi unit-selection & DTW concatenation cost scale 1-to-1!
         let mut thumb = vec![0.0f32; 64 * 32];
+        let scale = (2.0 / 64.0_f64).sqrt() * 0.25;
         for r in 0..64 {
             for c in 0..32 {
-                let scale = if c == 0 { (1.0 / 64.0_f64).sqrt() } else { (2.0 / 64.0_f64).sqrt() };
-                thumb[r * 32 + c] = (scale * (PI * (r as f64 + 0.5) * c as f64 / 64.0).cos()) as f32;
+                let k = (c + 1) as f64;
+                thumb[r * 32 + c] = (scale * (PI * k * (r as f64 + 0.5) / 64.0).cos()) as f32;
             }
         }
         Self {
@@ -301,22 +305,37 @@ fn estimate_f0_yin(x: &[f32], n_frames: usize, voiced_gate: &[bool], f0_min: f64
         return f0;
     }
 
+    let seg_len = w_len + max_tau + 2;
+    let half_s = seg_len / 2;
+    let mut x_pad = vec![0.0f32; half_s + xd.len() + half_s + seg_len];
+    x_pad[half_s..half_s + xd.len()].copy_from_slice(&xd);
+
     let mut raw_v = Vec::new();
     let mut v_idx = Vec::new();
+    let mut seg = vec![0.0f64; seg_len];
     for fi in 0..n_frames {
         if !voiced_gate[fi] {
             continue;
         }
-        let center = fi * hop_y;
-        let start = center.saturating_sub(w_len / 2);
-        if start + w_len + max_tau >= xd.len() {
+        let start = fi * hop_y;
+        if start + seg_len > x_pad.len() {
             continue;
+        }
+        let mut mean = 0.0f64;
+        for j in 0..seg_len {
+            let v = x_pad[start + j] as f64;
+            seg[j] = v;
+            mean += v;
+        }
+        mean /= seg_len as f64;
+        for j in 0..seg_len {
+            seg[j] -= mean;
         }
         let mut diff = vec![0.0f64; max_tau + 1];
         for tau in 1..=max_tau {
             let mut s = 0.0f64;
             for j in 0..w_len {
-                let d = xd[start + j] as f64 - xd[start + j + tau] as f64;
+                let d = seg[j] - seg[j + tau];
                 s += d * d;
             }
             diff[tau] = s;
@@ -382,14 +401,50 @@ fn estimate_f0_yin(x: &[f32], n_frames: usize, voiced_gate: &[bool], f0_min: f64
     }
     pos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med = pos[pos.len() / 2];
-    for v in &mut raw_v {
+    let lo_ok = (f0_min as f32).max(med * 0.78);
+    let hi_ok = (f0_max as f32).min(med * 1.28);
+    let mut good_pos: Vec<usize> = Vec::new();
+    for (k, v) in raw_v.iter_mut().enumerate() {
         if *v > 0.0 && *v < med * 0.62 {
             *v *= 2.0;
         } else if *v > med * 1.65 {
             *v *= 0.5;
         }
-        if *v < (f0_min as f32).max(med * 0.78) || *v > (f0_max as f32).min(med * 1.28) {
+        if *v >= lo_ok && *v <= hi_ok {
+            good_pos.push(k);
+        }
+    }
+    if good_pos.is_empty() {
+        for v in &mut raw_v {
             *v = med;
+        }
+    } else {
+        for k in 0..raw_v.len() {
+            if raw_v[k] < lo_ok || raw_v[k] > hi_ok {
+                let p = good_pos.partition_point(|&g| g < k);
+                raw_v[k] = if p == 0 {
+                    raw_v[good_pos[0]]
+                } else if p >= good_pos.len() {
+                    raw_v[good_pos[good_pos.len() - 1]]
+                } else {
+                    let g0 = good_pos[p - 1];
+                    let g1 = good_pos[p];
+                    let frac = (k - g0) as f32 / (g1 - g0).max(1) as f32;
+                    raw_v[g0] * (1.0 - frac) + raw_v[g1] * frac
+                };
+            }
+        }
+    }
+    if raw_v.len() >= 5 {
+        let orig = raw_v.clone();
+        for k in 0..raw_v.len() {
+            let mut w = [0.0f32; 5];
+            for d in 0..5 {
+                let j = (k as isize + d as isize - 2).clamp(0, orig.len() as isize - 1) as usize;
+                w[d] = orig[j];
+            }
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            raw_v[k] = w[2];
         }
     }
     for (k, &fi) in v_idx.iter().enumerate() {
@@ -630,6 +685,65 @@ fn make_silent_or_breath_clip(n_frames: usize, f_val: f32, is_breath: bool) -> P
     PhoneClip { lcod_rows, spec64 }
 }
 
+
+fn repack_lcod_spec64(row: &mut [u8], sp: &[f32]) {
+    let mut cmin = f32::INFINITY;
+    let mut cmax = f32::NEG_INFINITY;
+    for &v in sp {
+        let vc = v.clamp(-120.0, 60.0);
+        cmin = cmin.min(vc);
+        cmax = cmax.max(vc);
+    }
+    if (cmax - cmin) < 1e-6 {
+        cmax = cmin + 1.0;
+    }
+    row[7..11].copy_from_slice(&cmin.to_le_bytes());
+    row[11..15].copy_from_slice(&cmax.to_le_bytes());
+    let mut sp_u8 = [0u8; 64];
+    for k in 0..64 {
+        sp_u8[k] = (((sp[k].clamp(-120.0, 60.0) - cmin) / (cmax - cmin)) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    row[15] = sp_u8[0];
+    row[16] = 0;
+    for blk in 0..4 {
+        let off = 17 + blk * 17;
+        row[off] = 0x88;
+        row[off + 1..off + 17].copy_from_slice(&sp_u8[blk * 16..(blk + 1) * 16]);
+    }
+}
+
+fn taper_clip_to_cl(clip: &PhoneClip) -> PhoneClip {
+    let mut out = clip.clone();
+    let n = out.spec64.len();
+    let k = n.min(3);
+    for j in 0..k {
+        let fi = n - k + j;
+        let frac = if k > 1 { j as f32 / (k - 1) as f32 } else { 1.0 };
+        let att = -0.35 + (-2.40 - (-0.35)) * frac;
+        for v in &mut out.spec64[fi] {
+            *v = (*v + att).max(-12.0);
+        }
+        repack_lcod_spec64(&mut out.lcod_rows[fi], &out.spec64[fi]);
+    }
+    out
+}
+
+fn taper_clip_from_cl(clip: &PhoneClip) -> PhoneClip {
+    let mut out = clip.clone();
+    let k = out.spec64.len().min(2);
+    for j in 0..k {
+        let frac = if k > 1 { j as f32 / (k - 1) as f32 } else { 0.0 };
+        let att = -1.80 + (-0.45 - (-1.80)) * frac;
+        for v in &mut out.spec64[j] {
+            *v = (*v + att).max(-12.0);
+        }
+        repack_lcod_spec64(&mut out.lcod_rows[j], &out.spec64[j]);
+    }
+    out
+}
+
 fn make_spliced_cl_br_unit(
     segments: &[(&str, &PhoneClip)],
     tables: &CoderTables,
@@ -861,7 +975,7 @@ fn refine_f0_harmonic_continuity(f0: &mut [f32], v_mask: &[bool]) {
     }
     let orig = f0.to_vec();
     for i in 2..(n - 2) {
-        if v_mask[i] {
+        if v_mask[i] && orig[i] > 65.0 {
             let mut w: Vec<f32> = (i - 2..=i + 2)
                 .filter(|&k| v_mask[k] && orig[k] > 65.0)
                 .map(|k| orig[k])
@@ -919,18 +1033,62 @@ fn analyze_and_pack_unit(
     let mut v_mask = vec![false; n_frames];
     let mut sil_mask = vec![false; n_frames];
     let mut h_mask = vec![false; n_frames];
+    let is_vob_ph = |p: &str| {
+        matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh")
+    };
+    let n_segs = smp.phonemes.len();
     for (i, ph) in smp.phonemes.iter().enumerate() {
         let fa = ((smp.boundaries[i] / HOP_SEC).round() as usize).min(n_frames);
         let fb = ((smp.boundaries[i + 1] / HOP_SEC).round() as usize).min(n_frames);
-        let is_s = is_silence(ph) || ph == "cl";
+        if fb <= fa {
+            continue;
+        }
+        let is_sil_only = is_silence(ph);
+        let is_s = is_sil_only || ph == "cl";
         let is_v = *voiced_map.get(ph).unwrap_or(&(!is_s));
-        for fi in fa..fb {
-            if is_s {
+        if is_s {
+            // Keep last 2 frames (10ms) of leading sil before next sound for crisp consonant pre-attack (matching Python L469)
+            let sil_end = if is_sil_only && i + 1 < n_segs {
+                fb.saturating_sub(2).max(fa)
+            } else {
+                fb
+            };
+            for fi in fa..sil_end {
                 sil_mask[fi] = true;
-            } else if is_v {
+            }
+        } else if is_vob_ph(ph.as_str()) {
+            // Trim noisy interior voicing on voiced stops/affricates (SVDBCreator trimObstruentVoicing, Python L471-480)
+            if fb - fa <= 4 {
+                for fi in fa..fb {
+                    v_mask[fi] = true;
+                }
+            } else {
+                if i > 0 {
+                    let prev_p = smp.phonemes[i - 1].as_str();
+                    let prev_v = *voiced_map.get(prev_p).unwrap_or(&(!is_silence(prev_p) && prev_p != "cl"));
+                    if prev_v && !is_vob_ph(prev_p) {
+                        for fi in fa..(fa + 2).min(fb) {
+                            v_mask[fi] = true;
+                        }
+                    }
+                }
+                if i + 1 < n_segs {
+                    let next_p = smp.phonemes[i + 1].as_str();
+                    let next_v = *voiced_map.get(next_p).unwrap_or(&(!is_silence(next_p) && next_p != "cl"));
+                    if next_v && !is_vob_ph(next_p) {
+                        for fi in fb.saturating_sub(2).max(fa)..fb {
+                            v_mask[fi] = true;
+                        }
+                    }
+                }
+            }
+        } else if is_v {
+            for fi in fa..fb {
                 v_mask[fi] = true;
             }
-            if ph == "h" || ph == "hy" || ph == "hh" {
+        }
+        if ph == "h" || ph == "hy" || ph == "hh" {
+            for fi in fa..fb {
                 h_mask[fi] = true;
             }
         }
@@ -1248,27 +1406,6 @@ fn analyze_and_pack_unit(
                 }
             }
         }
-        if v_mask[fi] {
-            let f = f0[fi].max(65.0) as f64;
-            let nh = ((16000.0 / f) as usize).max(1);
-            let mut hp = 0.0f64;
-            for h in 1..=nh {
-                let bin = ((h as f64 * f / df).round() as usize).min(1024);
-                let mut lv = 0.0f64;
-                for k in 0..64 {
-                    let w = tables.recon_spec64[k * 1025 + bin];
-                    if w != 0.0 {
-                        lv += sp[k] as f64 * w as f64;
-                    }
-                }
-                let amp = lv.clamp(-18.0, 6.0).exp();
-                hp += amp * amp;
-            }
-            let hpwr = 0.5 * hp * (f * 4.0 / SAMPLE_RATE as f64);
-            let hdb = 10.0 * (hpwr + 1e-18).log10();
-            hrms_dbs.push(hdb);
-            hrms_np_all[fi] = (hdb / 8.6858896) as f32;
-        }
         spec64_all[fi] = sp;
     }
 
@@ -1330,6 +1467,32 @@ fn analyze_and_pack_unit(
                         + 0.06 * orig_bp[fi + 3][b];
                 }
             }
+        }
+    }
+
+    // Compute exact post-smoothing harmonic RMS (matching Python L750-762)
+    for fi in 0..n_frames {
+        if v_mask[fi] && !sil_mask[fi] {
+            let sp = &spec64_all[fi];
+            let f = f0[fi].max(65.0) as f64;
+            let nh = ((16000.0 / f) as usize).max(1);
+            let mut hp = 0.0f64;
+            for h in 1..=nh {
+                let bin = ((h as f64 * f / df).round() as usize).min(1024);
+                let mut lv = 0.0f64;
+                for k in 0..64 {
+                    let w = tables.recon_spec64[k * 1025 + bin];
+                    if w != 0.0 {
+                        lv += sp[k] as f64 * w as f64;
+                    }
+                }
+                let amp = lv.clamp(-18.0, 6.0).exp();
+                hp += amp * amp;
+            }
+            let hpwr = 0.5 * hp * (f * 4.0 / SAMPLE_RATE as f64);
+            let hdb = 10.0 * (hpwr + 1e-18).log10();
+            hrms_dbs.push(hdb);
+            hrms_np_all[fi] = (hdb / 8.6858896) as f32;
         }
     }
 
@@ -1445,6 +1608,47 @@ fn analyze_and_pack_unit(
                 }
             }
         }
+    } else {
+        // Pure-unvoiced units (e.g. standalone br/s/h/k-s): still apply -1.10 Np alignment, h_mask de-hiss, and consonant balancing (Python L790-866)
+        for fi in 0..n_frames {
+            if sil_mask[fi] || v_mask[fi] {
+                continue;
+            }
+            for v in &mut spec64_all[fi] {
+                *v -= 1.10;
+            }
+            if h_mask[fi] {
+                for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                    *v += -0.95 - 1.10 * (k as f32 / 63.0);
+                }
+            }
+            let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
+            match u_class[fi] {
+                1 => {
+                    let lift = (-4.80 - u_mean).clamp(0.0, 0.50);
+                    for v in &mut spec64_all[fi] { *v += lift; }
+                }
+                2 => {
+                    let cut = (-5.30 - u_mean).clamp(-1.40, 0.0);
+                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                        *v += cut - 0.60 * (k as f32 / 63.0);
+                    }
+                }
+                3 => {
+                    let cut = (-4.60 - u_mean).clamp(-1.20, 0.0);
+                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                        *v += cut - 0.40 * (k as f32 / 63.0);
+                    }
+                }
+                _ => {}
+            }
+            let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
+            if u_mean2 > -4.50 {
+                let u_lim = -4.50 + 0.40 * ((u_mean2 + 4.50) / 0.40).tanh();
+                let u_att = u_lim - u_mean2;
+                for v in &mut spec64_all[fi] { *v += u_att; }
+            }
+        }
     }
 
     // Smooth per-bin soft ceiling (-0.30 Np knee / 0.35 Np head) for heavy-parameter R2 headroom
@@ -1473,7 +1677,8 @@ fn analyze_and_pack_unit(
                 let t_start = f1_i - taper_n;
                 for fi in t_start..f1_i {
                     let u = (fi - t_start + 1) as f32 / taper_n as f32;
-                    let t_val = 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+                    let dip_scale = if matches!(ph, "oy" | "ay" | "ey" | "ow" | "aw") { 0.35f32 } else { 1.0f32 };
+                    let t_val = 0.5 * (1.0 - (std::f32::consts::PI * u).cos()) * dip_scale;
                     for v in &mut spec64_all[fi] {
                         *v = (*v - 0.70 * t_val).max(-12.0);
                     }
@@ -1607,10 +1812,22 @@ fn analyze_and_pack_unit(
         let f0 = ((final_bnds[pi] / HOP_SEC).round() as usize).min(n_frames);
         let f1 = ((final_bnds[pi + 1] / HOP_SEC).round() as usize).min(n_frames);
         let flen = f1.saturating_sub(f0);
-        if flen >= 4 && flen <= 55 {
-            let take_len = flen.min(24);
-            let s0 = f0 + (flen - take_len) / 2;
-            let s1 = (s0 + take_len).min(n_frames);
+        let is_v = is_vowel(ph);
+        let clip_range = if is_v && flen >= 12 {
+            if matches!(ph.as_str(), "ay" | "ey" | "oy" | "aw" | "ow") {
+                Some((f0, f1.min(f0 + 36).min(n_frames)))
+            } else {
+                let mid = (f0 + f1) / 2;
+                let s0 = mid.saturating_sub(10).max(f0);
+                let s1 = (mid + 10).min(f1).min(n_frames);
+                Some((s0, s1))
+            }
+        } else if !is_v && flen >= 4 {
+            Some((f0, f1.min(f0 + 28).min(n_frames)))
+        } else {
+            None
+        };
+        if let Some((s0, s1)) = clip_range {
             if s1 > s0 {
                 extracted_clips.push((
                     ph.clone(),
@@ -1849,7 +2066,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 ),
                 _ => (
                     vec!["a", "i", "u", "e", "o", "N"],
-                    vec!["t", "d", "k", "g", "p", "b", "s", "sh", "z", "j", "ts", "ch", "h", "f", "m", "n", "r", "w", "y"],
+                    vec!["t", "ty", "d", "dy", "k", "ky", "kw", "g", "gy", "gw", "p", "py", "b", "by", "s", "sh", "z", "j", "ts", "ch", "h", "hy", "f", "fy", "v", "m", "my", "n", "ny", "r", "ry", "w", "y"],
                 ),
             };
             // Build map of REAL recorded phone clips from this group's analyzed units
@@ -1867,11 +2084,11 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 }
             }
             let sil_c = make_silent_or_breath_clip(10, g_med, false);
-            let cl_c = make_silent_or_breath_clip(12, g_med, false);
+            let cl_c = make_silent_or_breath_clip(8, g_med, false);
             let br_c = real_clips
                 .get("br")
                 .cloned()
-                .unwrap_or_else(|| make_silent_or_breath_clip(30, g_med, true));
+                .unwrap_or_else(|| make_silent_or_breath_clip(20, g_med, true));
 
             let mut added_syn = 0usize;
             if need_cl {
@@ -1879,12 +2096,19 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 added_syn += 1;
                 for &v in &core_vowels {
                     if let Some(vc) = real_clips.get(v) {
+                        let vc_to = taper_clip_to_cl(vc);
+                        let vc_from = taper_clip_from_cl(vc);
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("cl", &cl_c), (v, vc), ("cl", &cl_c), ("sil", &sil_c)],
+                            &[("sil", &sil_c), (v, &vc_to), ("cl", &cl_c), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
-                        added_syn += 1;
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("cl", &cl_c), (v, &vc_from), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 2;
                     }
                 }
                 for &c in &core_consonants {
@@ -1904,11 +2128,16 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 for &v in &core_vowels {
                     if let Some(vc) = real_clips.get(v) {
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("br", &br_c), (v, vc), ("br", &br_c), ("sil", &sil_c)],
+                            &[("sil", &sil_c), (v, vc), ("br", &br_c), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
-                        added_syn += 1;
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), ("br", &br_c), (v, vc), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 2;
                     }
                 }
                 for &c in &core_consonants {
@@ -2119,7 +2348,10 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
 
     // Serialize NOFS v10
     let mut writer = NofsWriter::new();
-    let use_enc_only = !cfg.store_llsm;
+    if cfg.store_llsm {
+        log("[Note] Native Rust compiler uses LCOD72 (use_enc_only=1); ignoring --hq/store_llsm to guarantee playable .nofs output.".into());
+    }
+    let use_enc_only = true;
     let x91 = build_root_config_x91(
         &work_proj.language,
         &work_proj.phoneset,
@@ -2148,10 +2380,17 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         .flat_map(|(_, ds)| ds.iter().copied())
         .collect();
     cons_durs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let base_dur = if cons_durs.is_empty() {
-        0.038
+    let is_arpabet = work_proj.phoneset.eq_ignore_ascii_case("arpabet");
+    let base_dur = if is_arpabet {
+        if cons_durs.is_empty() {
+            0.050
+        } else {
+            cons_durs[(cons_durs.len() * 45 / 100).min(cons_durs.len() - 1)].clamp(0.044, 0.062)
+        }
+    } else if cons_durs.is_empty() {
+        0.044
     } else {
-        cons_durs[(cons_durs.len() * 30 / 100).min(cons_durs.len() - 1)].clamp(0.032, 0.044)
+        cons_durs[(cons_durs.len() * 40 / 100).min(cons_durs.len() - 1)].clamp(0.038, 0.056)
     };
     for m_idx in 0..5 {
         let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];

@@ -68,34 +68,30 @@ pub fn estimate_f0_swiftf0(
         return Err("SwiftF0 returned 0 frames".into());
     }
 
-    // Exact SwiftF0 frame alignment: hop=256 @ 16kHz, center_offset=127.5, conf_thresh=0.90
+    // Exact SwiftF0 frame alignment with linear interpolation (no 16ms stair-step!)
+    // Returns 0.0 on unvoiced/low-confidence frames so dsp.rs cleanly gates v_mask before filling fallback F0!
     let mut out_f0 = vec![0.0f32; n_frames];
-    let mut valid_vals = Vec::new();
     for fi in 0..n_frames {
-        let t_sec = fi as f64 * HOP_SEC;
-        let idx_f = (t_sec * 16000.0 - 127.5) / 256.0;
-        let k = idx_f.round().clamp(0.0, (m_frames - 1) as f64) as usize;
-        let hz = pitch_hz[k];
-        let c = conf[k];
-        if v_mask[fi] && c >= 0.85 && hz >= f0_min as f32 && hz <= f0_max as f32 {
-            out_f0[fi] = hz;
-            valid_vals.push(hz);
+        if !v_mask[fi] {
+            continue;
         }
-    }
-
-    // Fill unvoiced / low-confidence frames with smooth unit median fallback
-    valid_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med = if valid_vals.is_empty() {
-        ((f0_min + f0_max) * 0.5) as f32
-    } else {
-        valid_vals[valid_vals.len() / 2]
-    };
-    let mut last = med;
-    for fi in 0..n_frames {
-        if out_f0[fi] > 0.0 {
-            last = out_f0[fi];
-        } else {
-            out_f0[fi] = last;
+        let t_sec = fi as f64 * HOP_SEC;
+        let idx_f = ((t_sec * 16000.0 - 127.5) / 256.0).clamp(0.0, (m_frames - 1) as f64);
+        let k0 = idx_f.floor() as usize;
+        let k1 = (k0 + 1).min(m_frames - 1);
+        let frac = (idx_f - k0 as f64) as f32;
+        let c0 = conf[k0];
+        let c1 = conf[k1];
+        let hz0 = pitch_hz[k0];
+        let hz1 = pitch_hz[k1];
+        let ok0 = c0 >= 0.85 && hz0 >= f0_min as f32 && hz0 <= f0_max as f32;
+        let ok1 = c1 >= 0.85 && hz1 >= f0_min as f32 && hz1 <= f0_max as f32;
+        if ok0 && ok1 {
+            out_f0[fi] = hz0 * (1.0 - frac) + hz1 * frac;
+        } else if ok0 {
+            out_f0[fi] = hz0;
+        } else if ok1 {
+            out_f0[fi] = hz1;
         }
     }
     Ok(out_f0)

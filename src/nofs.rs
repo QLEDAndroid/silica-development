@@ -510,7 +510,7 @@ pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
         }
     };
     push_comp(f0_ref, f0_ref * 0.5, 0.04, &vt_down);
-    push_comp(f0_ref, f0_ref * 2.0, 0.18, &vt_up);
+    push_comp(f0_ref, f0_ref * 2.0, 0.16, &vt_up);
 
     let mut bytes = Vec::with_capacity(floats.len() * 4);
     for f in floats {
@@ -576,8 +576,17 @@ pub fn build_scratch_ude(
             if !ds.is_empty() {
                 let mut sorted = ds.clone();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let med = sorted[sorted.len() / 2];
-                let delta = (med - base_dur).clamp(-0.035, 0.065) as f32;
+                let mut med = sorted[sorted.len() / 2];
+                if matches!(pnm, "k" | "t" | "p" | "ky" | "ty" | "py" | "g" | "d" | "b" | "gy" | "dy" | "by") {
+                    med = med.clamp(0.046, 0.068);
+                } else if matches!(pnm, "ts" | "ch" | "jh" | "tr" | "dr") {
+                    med = med.clamp(0.058, 0.084);
+                } else if matches!(pnm, "s" | "sh" | "f" | "th" | "z" | "zh" | "v" | "dh" | "C" | "x") {
+                    med = med.clamp(0.052, 0.090);
+                } else if matches!(pnm, "m" | "n" | "my" | "ny" | "J") {
+                    med = med.clamp(0.040, 0.058);
+                }
+                let delta = (med - base_dur).clamp(-0.035, 0.048) as f32;
                 emb32[pi * 32] = delta;
             }
         }

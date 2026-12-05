@@ -1815,7 +1815,6 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
-                ui.checkbox(&mut self.store_llsm, "High-Detail Mode");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
                 let mut toggle_vm_group: Option<String> = None;
                 let mut alias_edit: Option<(String, String)> = None;

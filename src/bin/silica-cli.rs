@@ -905,7 +905,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
     let out = flag_val(args, "--out").ok_or("Missing --out <output.nofs>")?;
     let pitch = match flag_val(args, "--pitch") {
         Some(p) => parse_pitch_mode(&p)?,
-        None => dsp::PitchEstimatorMode::SwiftF0Onnx,
+        None => dsp::PitchEstimatorMode::HarmonicRefined,
     };
     let threads = flag_val(args, "--threads")
         .and_then(|s| s.parse::<usize>().ok())
