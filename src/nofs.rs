@@ -636,3 +636,390 @@ pub fn build_unitsynth_encoder_stream(num_phones: usize) -> Vec<u8> {
     }
     bytes
 }
+
+/// Encode target substitution rules (`\x92` member, `0xFDFD` magic).
+/// Matches SynthV R2 STD and Dahlia `records.py:encode_rules`.
+pub fn encode_substitution_rules(rules: &[crate::project::SubstitutionRule]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0000_FDFDi32.to_le_bytes());
+    out.extend_from_slice(&(rules.len() as i32).to_le_bytes());
+    for rule in rules {
+        out.extend_from_slice(&rule.weight.to_le_bytes());
+        out.extend_from_slice(&5i32.to_le_bytes());
+        for tok in &rule.target {
+            let b = tok.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        for tok in &rule.source {
+            let b = tok.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct NofsReport {
+    pub name: String,
+    pub version: String,
+    pub vendor: String,
+    pub language: String,
+    pub phoneset: String,
+    pub variant: String,
+    pub sample_rate_hz: f64,
+    pub file_size_bytes: usize,
+    pub groups: Vec<(String, usize)>,
+    pub ude_count: usize,
+    pub timbre_count: usize,
+    pub has_psdres: bool,
+    pub has_unitsynth: bool,
+    pub has_rules: bool,
+    pub problems: Vec<String>,
+}
+
+fn read_u16_le(data: &[u8], pos: &mut usize) -> Result<u16, String> {
+    if *pos + 2 > data.len() {
+        return Err("Unexpected EOF reading u16".into());
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, String> {
+    if *pos + 4 > data.len() {
+        return Err("Unexpected EOF reading u32".into());
+    }
+    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    if *pos + 8 > data.len() {
+        return Err("Unexpected EOF reading u64".into());
+    }
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&data[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_f64_le(data: &[u8], pos: &mut usize) -> Result<f64, String> {
+    if *pos + 8 > data.len() {
+        return Err("Unexpected EOF reading f64".into());
+    }
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&data[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(f64::from_le_bytes(buf))
+}
+
+fn read_lp_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
+    let n = read_u16_le(data, pos)? as usize;
+    if *pos + n > data.len() {
+        return Err("Unexpected EOF reading length-prefixed bytes".into());
+    }
+    let out = &data[*pos..*pos + n];
+    *pos += n;
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum DecodedVal {
+    Strs(Vec<String>),
+    F64s(Vec<f64>),
+    Flags(Vec<u32>),
+}
+
+fn decode_feff_rows(blob: &[u8]) -> Result<Vec<(String, DecodedVal)>, String> {
+    let mut pos = 0usize;
+    let magic = read_u32_le(blob, &mut pos)?;
+    if magic != 0x0000_FEFF {
+        return Err(format!("Bad FEFF magic: 0x{magic:08X}"));
+    }
+    let count = read_u32_le(blob, &mut pos)? as usize;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = read_u32_le(blob, &mut pos)?;
+        let _idx = read_u32_le(blob, &mut pos)?;
+        let enc_key = read_lp_bytes(blob, &mut pos)?;
+        let key = String::from_utf8_lossy(&lcg_xor_bytes(enc_key)).to_string();
+        let n = read_u32_le(blob, &mut pos)? as usize;
+        let val = match kind {
+            0 | 3 => {
+                let mut vs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let b = read_lp_bytes(blob, &mut pos)?;
+                    vs.push(String::from_utf8_lossy(b).to_string());
+                }
+                DecodedVal::Strs(vs)
+            }
+            1 => {
+                let mut vs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vs.push(read_f64_le(blob, &mut pos)?);
+                }
+                DecodedVal::F64s(vs)
+            }
+            _ => {
+                let mut vs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vs.push(read_u32_le(blob, &mut pos)?);
+                }
+                DecodedVal::Flags(vs)
+            }
+        };
+        rows.push((key, val));
+    }
+    Ok(rows)
+}
+
+fn is_valid_note_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 3 {
+        return false;
+    }
+    if !matches!(bytes[0], b'A'..=b'G') {
+        return false;
+    }
+    if bytes.len() == 2 {
+        bytes[1].is_ascii_digit()
+    } else {
+        matches!(bytes[1], b'#' | b'b') && bytes[2].is_ascii_digit()
+    }
+}
+
+/// Inspect and validate a compiled R2 STD `.nofs` v10 binary (ported from Dahlia `bankinfo.py`).
+pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
+    if data.len() < 16 + NOFS_PAGE_SIZE {
+        return Err("File too small to be a valid .nofs v10 archive".into());
+    }
+    let mut pos = 0usize;
+    let magic = read_u32_le(data, &mut pos)?;
+    let version = read_u32_le(data, &mut pos)?;
+    let _file_len = read_u64_le(data, &mut pos)?;
+    if magic != NOFS_MAGIC {
+        return Err(format!("Invalid NOFS magic: 0x{magic:08X} (expected 0x0000F580)"));
+    }
+    if version != NOFS_VERSION {
+        return Err(format!("Unsupported NOFS version: {version} (expected 10)"));
+    }
+
+    // Walk header pages to index all named plaintext members
+    let mut members: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut page_off = 16usize;
+    let mut visited_pages = 0usize;
+    while page_off != 0 && page_off + NOFS_PAGE_SIZE <= data.len() && visited_pages < 1024 {
+        visited_pages += 1;
+        let p_type = u16::from_le_bytes([data[page_off + 4], data[page_off + 5]]);
+        if p_type != NOFS_TYPE_FILE_HEADER_HEAD && p_type != NOFS_TYPE_FILE_HEADER_NODE {
+            break;
+        }
+        for i in 0..NOFS_HEADER_MAX_ENTRIES {
+            let e_off = page_off + 6 + i * 12;
+            let _tok = u32::from_le_bytes([
+                data[e_off],
+                data[e_off + 1],
+                data[e_off + 2],
+                data[e_off + 3],
+            ]);
+            let mut off_buf = [0u8; 8];
+            off_buf.copy_from_slice(&data[e_off + 4..e_off + 12]);
+            let blk_off = u64::from_le_bytes(off_buf) as usize;
+            if blk_off == 0 || blk_off + 10 > data.len() {
+                continue;
+            }
+            let b_type = u16::from_le_bytes([data[blk_off + 4], data[blk_off + 5]]);
+            if b_type == NOFS_TYPE_PLAINTEXT {
+                let mut bp = blk_off + 6;
+                if let Ok(raw_name) = read_lp_bytes(data, &mut bp) {
+                    if let Ok(dlen) = read_u32_le(data, &mut bp) {
+                        let dlen = dlen as usize;
+                        if bp + dlen <= data.len() {
+                            members.insert(raw_name.to_vec(), data[bp..bp + dlen].to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        let mut next_buf = [0u8; 8];
+        next_buf.copy_from_slice(&data[page_off + 0xFF4..page_off + 0xFFC]);
+        page_off = u64::from_le_bytes(next_buf) as usize;
+    }
+
+    let cfg_blob = members
+        .get(b"\x91".as_slice())
+        .ok_or_else(|| "Missing root config member 0x91".to_string())?;
+    let rows = decode_feff_rows(cfg_blob)?;
+
+    let mut single_str: HashMap<String, Vec<String>> = HashMap::new();
+    let mut single_f64: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut single_flg: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut multi_str: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+
+    for (k, v) in rows {
+        match v {
+            DecodedVal::Strs(vs) => {
+                multi_str.entry(k.clone()).or_default().push(vs.clone());
+                single_str.insert(k, vs);
+            }
+            DecodedVal::F64s(vs) => {
+                single_f64.insert(k, vs);
+            }
+            DecodedVal::Flags(vs) => {
+                single_flg.insert(k, vs);
+            }
+        }
+    }
+
+    let get_meta = |k: &[u8]| -> String {
+        members
+            .get(k)
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .unwrap_or_default()
+    };
+
+    let name = get_meta(b".name");
+    let version_str = get_meta(b".version");
+    let vendor = get_meta(b".vendor");
+    let language = single_str
+        .get("language")
+        .and_then(|v| v.first())
+        .cloned()
+        .unwrap_or_else(|| get_meta(b".language"));
+    let phoneset = single_str
+        .get("phoneset")
+        .and_then(|v| v.first())
+        .cloned()
+        .unwrap_or_else(|| get_meta(b".phoneset"));
+    let encoder = single_flg
+        .get("use_enc_only")
+        .and_then(|v| v.first())
+        .copied()
+        .unwrap_or(1)
+        != 0;
+    let variant = if encoder { "encoder" } else { "stored" }.to_string();
+    let voc_fnyq = single_f64
+        .get("voc_fnyq")
+        .and_then(|v| v.first())
+        .copied()
+        .unwrap_or(0.0);
+
+    let mut problems = Vec::new();
+
+    if (language == "japanese" && phoneset != "romaji")
+        || (language == "mandarin" && phoneset != "xsampa")
+    {
+        problems.push(format!(
+            "Language/phoneset mismatch: {language}/{phoneset}"
+        ));
+    }
+
+    let us_net = single_str
+        .get("unitsynth")
+        .and_then(|v| v.first())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    if us_net == encoder {
+        problems.push(
+            "Stored banks require unitsynth networks and encoder-only banks must leave unitsynth empty"
+                .into(),
+        );
+    }
+
+    const F0_CONFLICT: [&str; 10] = [
+        "f0model", "f0model-g2a", "f0model-g2b", "f0model-g3", "f0model-g4",
+        "f0model-g5", "f0model-g5d", "f0model-dds", "f0model-dds2", "f0model-dds3",
+    ];
+    for fk in F0_CONFLICT {
+        if members.contains_key(fk.as_bytes()) {
+            problems.push(format!(
+                "Bank-owned F0 model '{fk}' conflicts with shared R2 STD F0 model"
+            ));
+        }
+    }
+
+    let expected_geom: [(&str, f64); 9] = [
+        ("voc_order_spec", 64.0),
+        ("voc_order_bap", 5.0),
+        ("voc_nspec", 1025.0),
+        ("voc_npsd", 256.0),
+        ("voc_nchannel", 4.0),
+        ("voc_maxnhar_e", 5.0),
+        ("voc_lipradius", 1.5),
+        ("ac_order", 72.0),
+        ("voc_fnyq", if encoder { 22050.0 } else { 24000.0 }),
+    ];
+    for (gk, exp_v) in expected_geom {
+        let got = single_f64.get(gk).and_then(|v| v.first()).copied();
+        if got.map(|v| (v - exp_v).abs() > 1e-3).unwrap_or(true) {
+            problems.push(format!(
+                "Config '{gk}' is {:?}, expected {exp_v}",
+                got
+            ));
+        }
+    }
+
+    if let Some(pms) = multi_str.get("pitch_map") {
+        for row in pms {
+            if row.len() >= 2 && !is_valid_note_name(&row[1]) {
+                problems.push(format!(
+                    "pitch_map {}={} is not a valid note name",
+                    row[0], row[1]
+                ));
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    if let Some(gmaps) = multi_str.get("group_mapdir") {
+        for row in gmaps {
+            if row.len() >= 2 && row[1] != "singing" {
+                let dir_name = &row[1];
+                let mut cat_key = dir_name.as_bytes().to_vec();
+                cat_key.extend_from_slice(b"/\x93");
+                let enc_cat = nofs_encode_path_bytes(&cat_key);
+                let u_cnt = members
+                    .get(&enc_cat)
+                    .and_then(|b| decode_feff_rows(b).ok())
+                    .and_then(|r| {
+                        r.into_iter().find_map(|(_, v)| match v {
+                            DecodedVal::Strs(vs) => Some(vs.len()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(0);
+                groups.push((dir_name.clone(), u_cnt));
+            }
+        }
+    }
+
+    let ude_count = single_str
+        .get("ude_ensemble")
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let timbre_count = multi_str.get("pt_model").map(|v| v.len()).unwrap_or(0);
+    let has_psdres = members.contains_key(b"psdres.weights".as_slice());
+    let has_rules = members.contains_key(b"\x92".as_slice());
+
+    Ok(NofsReport {
+        name,
+        version: version_str,
+        vendor,
+        language,
+        phoneset,
+        variant,
+        sample_rate_hz: voc_fnyq * 2.0,
+        file_size_bytes: data.len(),
+        groups,
+        ude_count,
+        timbre_count,
+        has_psdres,
+        has_unitsynth: us_net,
+        has_rules,
+        problems,
+    })
+}

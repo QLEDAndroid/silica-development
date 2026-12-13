@@ -7,6 +7,7 @@ mod dsp;
 mod importer;
 mod nofs;
 mod project;
+mod r2_models;
 mod sfpk;
 mod swiftf0;
 mod svp_preview;

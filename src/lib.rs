@@ -6,5 +6,6 @@ pub mod dsp;
 pub mod importer;
 pub mod nofs;
 pub mod project;
+pub mod r2_models;
 pub mod sfpk;
 pub mod swiftf0;

@@ -62,11 +62,11 @@ F_NYQ = float(SAMPLE_RATE) * 0.5  # 22050.0 Hz
 
 # Default Japanese romaji voiced/unvoiced categories when no phone_table is supplied
 _DEFAULT_UNVOICED_PHONES = frozenset({
-    "sil", "pau", "br", "cl", "sp", "p", "t", "k", "s", "sh", "h", "f",
-    "ts", "ch", "py", "ty", "ky", "hy", "kw", "C", "x",
+    "sil", "pau", "br", "cl", "sp", "p", "t", "k", "s", "sh", "h", "hh", "f",
+    "ts", "ch", "th", "tr", "q", "py", "ty", "ky", "hy", "kw", "C", "x",
 })
 _DEFAULT_SILENCE_PHONES = frozenset({"sil", "pau", "sp"})
-_VOICED_OBSTRUENTS = frozenset({"b", "d", "g", "z", "j", "v", "by", "dy", "gy", "gw", "dz"})
+_VOICED_OBSTRUENTS = frozenset({"b", "d", "g", "z", "j", "v", "by", "dy", "gy", "gw", "dz", "jh", "zh", "dh", "dr"})
 _DEFAULT_VOWELS = ("a", "i", "u", "e", "o", "N")
 _EN_ARPABET_VOWELS = ("aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw")
 _EN_ARPABET_CONSONANTS = (
@@ -99,6 +99,22 @@ _KO_XSAMPA_CONSONANTS = (
     "4", "b", "d", "dz\\", "g", "h", "j", "ts\\h", "k", "k_t", "l",
     "m", "n", "N", "p", "p_t", "s", "s_t", "t", "t_t", "ts\\_h", "w",
 )
+_FR_XSAMPA_VOWELS = ("a", "e", "E", "@", "i", "o", "O", "9", "2", "u", "y", "E_~", "A_~", "O_~")
+_FR_XSAMPA_CONSONANTS = (
+    "j", "H", "w", "b", "d", "f", "g", "k", "l", "m", "n", "J", "N", "p", "R",
+    "s", "S", "t", "v", "z", "Z", "dZ",
+)
+_DE_XSAMPA_VOWELS = ("a", "2", "6", "9", "@", "e", "E", "i", "I", "o", "O", "u", "U", "y", "Y", "Oy", "aU", "ai")
+_DE_XSAMPA_CONSONANTS = (
+    "b", "d", "g", "k", "p", "t", "l", "m", "n", "N", "C", "j", "f", "h", "R",
+    "pf", "s", "S", "tS", "ts", "v", "x", "Z", "z", ":6",
+)
+_PT_XSAMPA_VOWELS = ("a", "6", "E", "{", "e", "i", "O", "o", "u", "6~", "e~", "i~", "o~", "u~")
+_PT_XSAMPA_CONSONANTS = (
+    "p", "b", "t", "d", "k", "g", "kw", "gw", "f", "v", "s", "z", "S", "Z",
+    "m", "n", "N", "J", "l", "L", "4", "R", "r\\", "rr", "X", "w", "j",
+    "w~", "j~", "tS", "dZ",
+)
 _DEFAULT_CONSONANTS = (
     "t", "d", "k", "g", "p", "b", "s", "sh", "z", "j",
     "ts", "ch", "h", "f", "m", "n", "r", "w", "y",
@@ -125,6 +141,7 @@ class ProjectSpec:
     samples_by_group: Dict[str, List[AnnotatedSample]] = field(default_factory=dict)
     vocal_mode_groups: List[str] = field(default_factory=list)
     group_aliases: Dict[str, str] = field(default_factory=dict)
+    rules: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # =============================================================================
@@ -520,9 +537,16 @@ def analyze_wav_to_features(
             )
             top_k = np.sort(frm_rms)[len(frm_rms) // 2 :]
             act_rms = float(np.median(top_k)) if len(top_k) > 0 else float(np.median(frm_rms))
+            _all_v_set = set(_DEFAULT_VOWELS) | set(_EN_ARPABET_VOWELS) | set(_ZH_XSAMPA_VOWELS) | set(_YUE_XSAMPA_VOWELS) | set(_KO_XSAMPA_VOWELS) | set(_FR_XSAMPA_VOWELS) | set(_DE_XSAMPA_VOWELS) | set(_PT_XSAMPA_VOWELS)
+            _has_any_vowel = any(p in _all_v_set for p in phonemes)
             if act_rms > 1e-5:
-                # Wide auto-gain (-30 dB .. +36 dB) so quiet home-mic UTAU & hot .ddb banks both hit -20 dBFS!
-                pre_gain = max(0.03, min(64.0, 0.10 / act_rms))
+                if _has_any_vowel:
+                    # Wide auto-gain (-30 dB .. +36 dB) so quiet home-mic UTAU & hot .ddb banks both hit -20 dBFS!
+                    pre_gain = max(0.03, min(64.0, 0.10 / act_rms))
+                else:
+                    # Consonant-only slice (e.g. `k l`, `n k`, `t m`, `s k l`): NEVER blast quiet coda consonants
+                    # up by +20 dB to full vowel loudness! Keep at gentle -30 dBFS consonant reference (max +6 dB).
+                    pre_gain = max(0.03, min(2.0, 0.032 / act_rms))
                 x *= np.float32(pre_gain)
                 # Gentle sustained-vowel dynamic leveling (50% compression toward median, clamped [-6 dB, +5 dB])
                 if len(v_frm) >= 12:
@@ -755,7 +779,9 @@ def analyze_wav_to_features(
     _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
     # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
-    target_hrms_db = -17.1 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0))
+    _all_v_hdb = set(_DEFAULT_VOWELS) | set(_EN_ARPABET_VOWELS) | set(_ZH_XSAMPA_VOWELS) | set(_YUE_XSAMPA_VOWELS) | set(_KO_XSAMPA_VOWELS) | set(_FR_XSAMPA_VOWELS) | set(_DE_XSAMPA_VOWELS) | set(_PT_XSAMPA_VOWELS)
+    _cons_only_att = 0.0 if any(p in _all_v_hdb for p in phonemes) else -7.5
+    target_hrms_db = -17.1 + _reg_comp_db + (float(target_rms_dbfs) - (-16.0)) + _cons_only_att
 
     frame_gain_np = np.zeros(n_frames, dtype=np.float32)
     hrms_np_all = np.full(n_frames, -12.0, dtype=np.float32)
@@ -2030,6 +2056,13 @@ def build_r2_std_from_project(
     writer.add_plaintext(b".groups", ",".join(group_names).encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b"\x7f\x7f\x7f\x7f", b"\xff" * 256, encode_separators=False)
 
+    _active_rules = list(getattr(project_spec, "rules", None) or [])
+    if not _active_rules:
+        _active_rules = r2conv.default_rules_for_language(language)
+    if _active_rules:
+        writer.add_plaintext(b"\x92", r2conv.encode_substitution_rules(_active_rules), encode_separators=False)
+        _log(f"[R2] Embedded {len(_active_rules)} target substitution rule(s) (0x92).")
+
     # UDE Ensemble: fitted directly from the project's own measured phoneme durations (100% donor-free!)
     # unless an explicit opt-in --donor was provided.
     phoneme_inv = r2conv.get_phoneme_inventory(language, phoneset)
@@ -2042,7 +2075,7 @@ def build_r2_std_from_project(
                 if 0.01 <= d <= 0.60:
                     ph_durs.setdefault(ph, []).append(d)
 
-    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
+    _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else (_FR_XSAMPA_VOWELS if language.lower() == "french" else (_DE_XSAMPA_VOWELS if language.lower() == "german" else (_PT_XSAMPA_VOWELS if language.lower() == "portuguese" else _DEFAULT_VOWELS)))))))
     cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES for d in ds]
     # Use responsive 40th-percentile consonant duration (clamped 40-58 ms) so fast 29-59 ms
     # chopped notes (VOCALOID-style SVPs) articulate crisply without over-stretching consonants.
@@ -2127,9 +2160,182 @@ def build_r2_std_from_project(
         midi = (int(m_hz.group(2)) + 1) * 12 + _note_semi.get(m_hz.group(1), 0)
         return 440.0 * (2.0 ** ((midi - 69) / 12.0))
 
+    def _fit_learned_gmmpt_models() -> Dict[int, bytes]:
+        """Pure-NumPy 8-cluster diagonal GMM pitch-transform trainer (matches Dahlia timbre.py / Rust r2_models.rs)."""
+        vc_set = set(voice_color_list or [])
+        pitched_idxs = [i for i, gn in enumerate(group_names) if gn not in vc_set and analyzed_groups[i][2]]
+        if len(pitched_idxs) < 2:
+            return {}
+        g_hz = {i: _pitch_to_hz(pitch_names[i]) for i in pitched_idxs}
+        pitched_idxs.sort(key=lambda i: g_hz[i])
+
+        # Decode LCOD72 frames per group and index by phone
+        _, recon_mat = _get_llsm_coder_tables(F_NYQ)
+        band_c = np.array([0.03, 0.10, 0.21, 0.42, 0.78], dtype=np.float64)
+        u_grid = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+        vt_idx = np.minimum(np.arange(256) * 4, 1024)
+
+        def _dec_lcod_row(row_b: bytes):
+            v_flag = row_b[0] > 127
+            rd_val = (struct.unpack_from("<H", row_b, 5)[0] / 65535.0) * 5.0
+            cmin, cmax = struct.unpack_from("<ff", row_b, 7)
+            sp_u8 = np.empty(64, dtype=np.float64)
+            for blk in range(4):
+                off = 17 + blk * 17
+                sp_u8[blk * 16:(blk + 1) * 16] = np.frombuffer(row_b[off + 1:off + 17], dtype=np.uint8)
+            sp64 = cmin + (sp_u8 / 255.0) * (cmax - cmin)
+            bmin, bmax = struct.unpack_from("<ff", row_b, 85)
+            bp_u8 = np.frombuffer(row_b[93:98], dtype=np.uint8).astype(np.float64)
+            bp5 = bmin + (bp_u8 / 255.0) * (bmax - bmin)
+            return v_flag, rd_val, sp64, bp5
+
+        def _dec_vt_psd(sp64, bp5):
+            vt_db = np.clip((sp64 @ recon_mat) * 8.685889638065035, -120.0, 40.0)
+            bap_i = np.interp(u_grid, band_c, bp5)
+            psd_db = np.clip(vt_db[vt_idx] + 20.0 * np.log10(np.clip(bap_i, 0.01, 0.999)), -120.0, 40.0)
+            return vt_db, psd_db
+
+        def _parse_txt_spans(txt_b: bytes, n_fr: int):
+            if len(txt_b) < 8:
+                return []
+            cnt = struct.unpack_from("<I", txt_b, 4)[0]
+            pos = 8
+            prev_t = 0.0
+            spans = []
+            for _ in range(cnt):
+                if pos + 11 > len(txt_b):
+                    break
+                ep, fl, plen = struct.unpack_from("<dBH", txt_b, pos)
+                pos += 11
+                ph = txt_b[pos:pos + plen].decode("utf-8", errors="ignore")
+                pos += plen
+                a = min(n_fr, max(0, int(round(prev_t / (HOP_SIZE / SAMPLE_RATE)))))
+                b = min(n_fr, max(0, int(round(ep / (HOP_SIZE / SAMPLE_RATE)))))
+                if fl and b > a and ph not in _DEFAULT_SILENCE_PHONES:
+                    spans.append((a, b, ph))
+                prev_t = ep
+            return spans
+
+        by_phone: Dict[int, Dict[str, List[Tuple[int, int, int]]]] = {i: {} for i in pitched_idxs}
+        for gi in pitched_idxs:
+            for ui, u in enumerate(analyzed_groups[gi][2]):
+                lcod_items = u[6]
+                for a, b, ph in _parse_txt_spans(u[1], len(lcod_items)):
+                    by_phone[gi].setdefault(ph, []).append((ui, a, b))
+
+        rng = np.random.default_rng(0x54494D42)
+        out_models: Dict[int, bytes] = {}
+        K_CL = 8
+        VAR_FLOOR = 0.05
+        PRIOR = 25.0
+
+        def _resp(x_mat, w, m, v):
+            v_c = np.maximum(v, 1e-6)
+            lp = -0.5 * np.sum(((x_mat[:, None, :] - m[None, :, :]) ** 2) / v_c[None] + np.log(2.0 * math.pi * v_c[None]), axis=2) / 64.0
+            lp += np.log(np.maximum(w, 1e-12))[None, :]
+            lp -= np.max(lp, axis=1, keepdims=True)
+            g = np.exp(lp)
+            return g / np.sum(g, axis=1, keepdims=True)
+
+        for gi in pitched_idxs:
+            others = sorted((h for h in pitched_idxs if h != gi), key=lambda h: abs(math.log(g_hz[h] / g_hz[gi])))[:2]
+            if not others:
+                continue
+            if len(others) == 1:
+                others = others * 2
+            others.sort(key=lambda h: g_hz[h])
+
+            # Sample up to 6,000 frames from group gi for GMM fitting
+            pool_sp = []
+            for ph, spans in by_phone[gi].items():
+                for ui, a, b in spans[::max(1, len(spans) // 8)]:
+                    lcod_items = analyzed_groups[gi][2][ui][6]
+                    for fi in range(a, b, max(1, (b - a) // 4)):
+                        _, _, sp64, _ = _dec_lcod_row(lcod_items[fi])
+                        pool_sp.append(sp64)
+            if len(pool_sp) < K_CL * 4:
+                continue
+            X = np.asarray(pool_sp, dtype=np.float64)
+            if len(X) > 6000:
+                X = X[rng.choice(len(X), 6000, replace=False)]
+
+            # Fit 8-cluster diagonal GMM (30 EM iterations)
+            g_var = np.maximum(X.var(axis=0), VAR_FLOOR)
+            means = X[rng.choice(len(X), K_CL, replace=False)].copy()
+            variances = np.tile(g_var, (K_CL, 1))
+            weights = np.full(K_CL, 1.0 / K_CL, dtype=np.float64)
+            for _ in range(30):
+                gam = _resp(X, weights, means, variances)
+                mass = gam.sum(axis=0)
+                alive = mass > 1.0
+                for c in np.flatnonzero(~alive):
+                    means[c] = X[int(rng.integers(len(X)))]
+                    variances[c] = g_var
+                m_safe = np.maximum(mass, 1e-6)
+                weights = np.maximum(m_safe / m_safe.sum(), 1e-4)
+                weights /= weights.sum()
+                if alive.any():
+                    means[alive] = (gam[:, alive].T @ X) / m_safe[alive, None]
+                    variances[alive] = np.maximum((gam[:, alive].T @ (X ** 2)) / m_safe[alive, None] - means[alive] ** 2, VAR_FLOOR)
+
+            parts = [
+                struct.pack("<ff", float(len(others)), 1.0),
+                struct.pack("<ffff", 1025.0, 256.0, 0.0, 0.0) + np.zeros(1 + 1025 + 256, dtype="<f4").tobytes(),
+            ]
+            ok_all = True
+            for hi in others:
+                common_ph = [ph for ph in by_phone[gi] if ph in by_phone[hi]]
+                if not common_ph:
+                    ok_all = False
+                    break
+                sums_vt = np.zeros((K_CL, 1025), dtype=np.float64)
+                sums_nm = np.zeros((K_CL, 256), dtype=np.float64)
+                sums_rd = np.zeros(K_CL, dtype=np.float64)
+                mass_v = np.zeros(K_CL, dtype=np.float64)
+                mass_n = np.zeros(K_CL, dtype=np.float64)
+                for _ in range(2500):
+                    ph = common_ph[int(rng.integers(len(common_ph)))]
+                    la, lb = by_phone[gi][ph], by_phone[hi][ph]
+                    ua, fa, fb = la[int(rng.integers(len(la)))]
+                    ub, fa2, fb2 = lb[int(rng.integers(len(lb)))]
+                    q = float(rng.random())
+                    ta = min(fb - 1, fa + int(q * (fb - fa)))
+                    tb = min(fb2 - 1, fa2 + int(q * (fb2 - fa2)))
+                    va, rda, spa, bpa = _dec_lcod_row(analyzed_groups[gi][2][ua][6][ta])
+                    vb, rdb, spb, bpb = _dec_lcod_row(analyzed_groups[hi][2][ub][6][tb])
+                    vta, psda = _dec_vt_psd(spa, bpa)
+                    vtb, psdb = _dec_vt_psd(spb, bpb)
+                    gam = _resp(spa[None, :], weights, means, variances)[0]
+                    sums_nm += gam[:, None] * (psdb - psda)
+                    mass_n += gam
+                    if va and vb:
+                        sums_vt += gam[:, None] * (vtb - vta)
+                        rd_d = math.tan(0.3 * math.pi * (max(0.05, min(2.95, rdb)) - 1.5)) - math.tan(0.3 * math.pi * (max(0.05, min(2.95, rda)) - 1.5))
+                        sums_rd += gam * rd_d
+                        mass_v += gam
+                vt_d = np.clip(sums_vt / (mass_v + PRIOR)[:, None], -12.0, 12.0)
+                nm_d = np.clip(sums_nm / (mass_n + PRIOR)[:, None], -12.0, 12.0)
+                rd_d_arr = np.clip(sums_rd / (mass_v + PRIOR), -1.5, 1.5)
+                parts.append(
+                    struct.pack("<ff", float(K_CL), 64.0)
+                    + np.maximum(weights, 1e-6).astype("<f4").tobytes()
+                    + means.astype("<f4").tobytes()
+                    + variances.astype("<f4").tobytes()
+                    + struct.pack("<ffff", 1025.0, 256.0, float(g_hz[gi]), float(g_hz[hi]))
+                    + rd_d_arr.astype("<f4").tobytes()
+                    + vt_d.astype("<f4").tobytes()
+                    + nm_d.astype("<f4").tobytes()
+                )
+            if ok_all:
+                out_models[gi] = b"".join(parts)
+        return out_models
+
+    _learned_gmmpt = _fit_learned_gmmpt_models()
+    if _learned_gmmpt:
+        _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s).")
     for g_idx, p_name in enumerate(pitch_names):
         g_f0_hz = _pitch_to_hz(p_name)
-        pt_blob = r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
+        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
         writer.add_plaintext(f"pt_model_{g_idx}", pt_blob)
 
     # ALWAYS keep neutral zero-output residual generator (`psdres.weights`):

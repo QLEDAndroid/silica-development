@@ -42,6 +42,7 @@ fn main() {
         "import-nofs" => cli_import_nofs(rest, !json_mode),
         "import-s5l" => cli_import_s5l(rest, !json_mode),
         "inspect-nofs" => cli_inspect_nofs(rest),
+        "validate-nofs" => cli_validate_nofs(rest),
         "preview-svp" => cli_preview_svp(rest),
         "analyze-wav" => cli_analyze_wav(rest),
         "addons" => cli_addons(rest, !json_mode),
@@ -960,6 +961,36 @@ fn cli_inspect_nofs(args: &[String]) -> Result<Value, String> {
     let pos = positional_args(args, &[]);
     let input = pos.first().ok_or("Missing <input.nofs>")?;
     op_inspect_nofs(Path::new(input))
+}
+
+fn cli_validate_nofs(args: &[String]) -> Result<Value, String> {
+    let pos = positional_args(args, &[]);
+    let input = pos.first().ok_or("Missing <input.nofs>")?;
+    let bytes = std::fs::read(Path::new(input)).map_err(|e| format!("Failed to read {input}: {e}"))?;
+    let rep = nofs::inspect_nofs_bytes(&bytes)?;
+    let groups_json: Vec<Value> = rep
+        .groups
+        .iter()
+        .map(|(g, cnt)| json!({ "group": g, "units": cnt }))
+        .collect();
+    Ok(json!({
+        "status": if rep.problems.is_empty() { "valid" } else { "invalid" },
+        "name": rep.name,
+        "version": rep.version,
+        "vendor": rep.vendor,
+        "language": rep.language,
+        "phoneset": rep.phoneset,
+        "variant": rep.variant,
+        "sample_rate_hz": rep.sample_rate_hz,
+        "file_size_mb": (rep.file_size_bytes as f64) / 1_000_000.0,
+        "groups": groups_json,
+        "ude_count": rep.ude_count,
+        "timbre_count": rep.timbre_count,
+        "has_psdres": rep.has_psdres,
+        "has_unitsynth": rep.has_unitsynth,
+        "has_rules": rep.has_rules,
+        "problems": rep.problems,
+    }))
 }
 
 fn cli_addons(args: &[String], stream_logs: bool) -> Result<Value, String> {

@@ -1,11 +1,14 @@
 use crate::nofs::build_unitsynth_encoder_stream;
 use crate::nofs::{
     build_group_catalogue, build_pt_model0_stream, build_res_generator_stream, build_root_config_x91,
-    build_scratch_ude, NofsWriter,
+    build_scratch_ude, encode_substitution_rules, NofsWriter,
 };
 use crate::project::{
-    is_silence, is_vowel, ude_phones_for_language, sanitize_project_for_build, AnnotatedSample,
-    VoiceProject,
+    default_rules_for_language, is_silence, is_vowel, sanitize_project_for_build,
+    ude_phones_for_language, AnnotatedSample, VoiceProject,
+};
+use crate::r2_models::{
+    train_pitch_transform_models, train_psdres_model, train_ude_ensemble, UnitTrainData,
 };
 use crate::sfpk::pack_sfpk;
 use rayon::prelude::*;
@@ -498,6 +501,7 @@ struct PackedUnit {
     n_frames: usize,
     diphones: Vec<(String, String)>,
     extracted_clips: Vec<(String, PhoneClip)>,
+    train_data: Option<UnitTrainData>,
 }
 
 fn make_synthetic_cl_br_unit(
@@ -628,6 +632,7 @@ fn make_synthetic_cl_br_unit(
         n_frames,
         diphones,
         extracted_clips: Vec::new(),
+        train_data: None,
     }
 }
 
@@ -820,6 +825,7 @@ fn make_spliced_cl_br_unit(
         n_frames,
         diphones,
         extracted_clips: Vec::new(),
+        train_data: None,
     }
 }
 
@@ -880,8 +886,10 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
         let lb = segs[i].2.as_str();
         let is_stop = matches!(
             lb,
-            "k" | "ky" | "kw" | "t" | "ty" | "p" | "py" | "b" | "by" | "d" | "dy" | "g" | "gy" | "gw"
-            | "ch" | "ts" | "tr" | "dz" | "cl" | "q" | "ph" | "kh" | "tsh"
+            "k" | "ky" | "kw" | "kwh" | "t" | "ty" | "p" | "py" | "b" | "by" | "d" | "dy" | "g" | "gy" | "gw"
+            | "ch" | "ts" | "tr" | "dr" | "dx" | "dz" | "jh" | "cl" | "q" | "ph" | "kh" | "tsh"
+            | "pf" | "tS" | "dZ" | "tSw" | "dZw" | "p_t" | "t_t" | "k_t"
+            | "ts\\" | "ts\\h" | "ts\\_h" | "dz\\" | ":p_}" | ":t_}" | ":k_}" | "?"
         );
         if !is_stop {
             continue;
@@ -1852,6 +1860,22 @@ fn analyze_and_pack_unit(
         n_frames,
         diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
         extracted_clips,
+        train_data: Some(UnitTrainData {
+            phonemes: smp.phonemes.clone(),
+            boundaries: final_bnds,
+            voiced: v_mask,
+            rd: rd_all,
+            spec64: spec64_all
+                .into_iter()
+                .map(|v| {
+                    let mut a = [0.0f32; 64];
+                    let n = v.len().min(64);
+                    a[..n].copy_from_slice(&v[..n]);
+                    a
+                })
+                .collect(),
+            bap5: bap5_all,
+        }),
     })
 }
 
@@ -2392,20 +2416,82 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     } else {
         cons_durs[(cons_durs.len() * 40 / 100).min(cons_durs.len() - 1)].clamp(0.038, 0.056)
     };
-    for m_idx in 0..5 {
-        let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
-        key.extend_from_slice(m_idx.to_string().as_bytes());
-        writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
+    // Target substitution rules (\x92 / 0xFDFD)
+    let active_rules = if !work_proj.rules.is_empty() {
+        work_proj.rules.clone()
+    } else {
+        default_rules_for_language(&work_proj.language)
+    };
+    if !active_rules.is_empty() {
+        writer.add_plaintext(b"\x92", encode_substitution_rules(&active_rules), false);
+        log(format!("[R2] Embedded {} target substitution rule(s) (0x92).", active_rules.len()));
     }
 
-    for (g_idx, &hz) in group_f0s.iter().enumerate() {
-        writer.add_plaintext(
-            format!("pt_model_{g_idx}").as_bytes(),
-            build_pt_model0_stream(hz, F_NYQ),
-            true,
-        );
+    // Gather real-unit training views for pure-Rust R2 model training
+    let group_train_units: Vec<Vec<&UnitTrainData>> = built_groups
+        .iter()
+        .map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.train_data.as_ref()).collect())
+        .collect();
+    let all_train_units: Vec<&UnitTrainData> = group_train_units
+        .iter()
+        .flat_map(|g| g.iter().copied())
+        .collect();
+    let is_vc_flags: Vec<bool> = built_groups.iter().map(|(_, _, _, _, is_vc, _)| *is_vc).collect();
+
+    // 1) Train 5-member UDE ensemble on bank's own 5-point spectral thumbnails (fallback to scratch UDE)
+    let t_mdl = std::time::Instant::now();
+    if let Some(ude_blobs) = train_ude_ensemble(&all_train_units, &inv, &tables, HOP_SEC, 1200, 512) {
+        for (m_idx, blob) in ude_blobs.into_iter().enumerate() {
+            let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
+            key.extend_from_slice(m_idx.to_string().as_bytes());
+            writer.add_plaintext(&key, blob, false);
+        }
+        log(format!("[R2] Trained 5-member UDE ensemble in {:.2}s.", t_mdl.elapsed().as_secs_f64()));
+    } else {
+        for m_idx in 0..5 {
+            let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
+            key.extend_from_slice(m_idx.to_string().as_bytes());
+            writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
+        }
     }
-    writer.add_plaintext(b"psdres.weights", build_res_generator_stream(), false);
+
+    // 2) Train 8-cluster Pitch-Transform GMMs across multi-pitch base groups (fallback per-group to model0)
+    let t_pt = std::time::Instant::now();
+    let learned_pts = train_pitch_transform_models(
+        &group_train_units,
+        &group_f0s,
+        &is_vc_flags,
+        &tables,
+        HOP_SEC,
+        6000,
+    );
+    let mut learned_pt_cnt = 0usize;
+    for (g_idx, &hz) in group_f0s.iter().enumerate() {
+        let blob = if let Some(b) = learned_pts.get(g_idx).and_then(|o| o.clone()) {
+            learned_pt_cnt += 1;
+            b
+        } else {
+            build_pt_model0_stream(hz, F_NYQ)
+        };
+        writer.add_plaintext(format!("pt_model_{g_idx}").as_bytes(), blob, true);
+    }
+    if learned_pt_cnt > 0 {
+        log(format!(
+            "[R2] Trained {learned_pt_cnt}/{} Pitch-Transform GMM model(s) in {:.2}s.",
+            group_f0s.len(),
+            t_pt.elapsed().as_secs_f64()
+        ));
+    }
+
+    // 3) Train PSD Residual Generator (256->128->768 Gaussian NLL on DCT-II residual PSD)
+    let t_psd = std::time::Instant::now();
+    let psd_blob = if let Some(b) = train_psdres_model(&all_train_units, &tables, HOP_SEC, 800, 256) {
+        log(format!("[R2] Trained PSD Residual Generator in {:.2}s.", t_psd.elapsed().as_secs_f64()));
+        b
+    } else {
+        build_res_generator_stream()
+    };
+    writer.add_plaintext(b"psdres.weights", psd_blob, false);
     if !use_enc_only {
         let dir_blob = build_unitsynth_encoder_stream(inv.len());
         writer.add_plaintext(b"dir_enc_fwd", dir_blob.clone(), true);

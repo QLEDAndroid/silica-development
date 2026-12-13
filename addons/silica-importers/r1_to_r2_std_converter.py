@@ -99,8 +99,50 @@ PHONEME_INVENTORIES: Dict[Tuple[str, str], List[str]] = {
         "k_t", "l", "M", "M_", "m", "n", "N", "o", "p", "p_t", "s", "s_t", "t",
         "t_t", "ts\\_h", "u", "V", "w", "pau", "sil", "cl",
     ],
+    ("french", "xsampa"): [
+        "a", "e", "E", "@", "i", "o", "O", "9", "2", "u", "y", "E_~", "A_~", "O_~",
+        "j", "H", "w", "b", "d", "f", "g", "k", "l", "m", "n", "J", "N", "p", "R",
+        "s", "S", "t", "v", "z", "Z", "dZ", "pau", "sil", "cl", "br",
+    ],
+    ("german", "xsampa"): [
+        "a", "2", "6", "9", "@", "e", "E", "i", "I", "o", "O", "u", "U", "y", "Y",
+        "b", "d", "g", "k", "p", "t", "l", "m", "n", "N", "C", "j", "f", "h", "R",
+        "pf", "s", "S", "tS", "ts", "v", "x", "Z", "z", "Oy", "aU", "ai", ":6",
+        "pau", "sil", "cl", "br",
+    ],
+    ("portuguese", "xsampa"): [
+        "a", "6", "E", "{", "e", "i", "O", "o", "u", "6~", "e~", "i~", "o~", "u~",
+        "p", "b", "t", "d", "k", "g", "kw", "gw", "f", "v", "s", "z", "S", "Z",
+        "m", "n", "N", "J", "l", "L", "4", "R", "r\\", "rr", "X", "w", "j",
+        "w~", "j~", "tS", "dZ", "pau", "sil", "cl", "br",
+    ],
 }
 
+def encode_substitution_rules(rules: Sequence[Dict[str, Any]]) -> bytes:
+    """Encode target substitution rules (0x92 / 0xFDFD) matching SynthV R2 STD."""
+    out = [struct.pack("<ii", 0xFDFD, len(rules))]
+    for r in rules:
+        w = float(r.get("weight", 1.0))
+        tgt = list(r.get("target") or r.get("lhs") or ["*"] * 5)[:5]
+        src = list(r.get("source") or r.get("rhs") or ["*"] * 5)[:5]
+        while len(tgt) < 5:
+            tgt.append("*")
+        while len(src) < 5:
+            src.append("*")
+        out.append(struct.pack("<di", w, 5))
+        for tok in tgt + src:
+            b = str(tok).encode("utf-8")
+            out.append(struct.pack("<H", len(b)) + b)
+    return b"".join(out)
+
+def default_rules_for_language(language: str) -> List[Dict[str, Any]]:
+    if language.lower().strip() == "english":
+        return [{
+            "weight": 1.0,
+            "target": ["*", "/iy/", "/y/", "/uw/", "*"],
+            "source": ["*", "~", "=", "=", "*"],
+        }]
+    return []
 
 def get_phoneme_inventory(language: str, phoneset: str) -> List[str]:
     key = (language.lower().strip(), phoneset.lower().strip())

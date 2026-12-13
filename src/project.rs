@@ -31,6 +31,13 @@ pub struct SubLibraryDef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstitutionRule {
+    pub weight: f64,
+    pub target: [String; 5],
+    pub source: [String; 5],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S5dbManifest {
     pub name: String,
     #[serde(default)]
@@ -47,6 +54,8 @@ pub struct S5dbManifest {
     pub phone_table: Option<PhoneTable>,
     #[serde(default)]
     pub sub_libraries: Vec<SubLibraryDef>,
+    #[serde(default)]
+    pub rules: Vec<SubstitutionRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +99,7 @@ pub struct VoiceProject {
     pub samples_by_group: BTreeMap<String, Vec<AnnotatedSample>>,
     pub vocal_mode_groups: HashSet<String>,
     pub group_aliases: HashMap<String, String>,
+    pub rules: Vec<SubstitutionRule>,
 }
 
 pub fn is_group_vocal_mode(group_name: &str, explicit_vc: &HashSet<String>) -> bool {
@@ -177,6 +187,43 @@ pub fn ko_xsampa_ude() -> Vec<&'static str> {
     vec!["4", "6", "b", "d", "dz\\", "e_o", "g", "h", "i", "j", "ts\\h", "k", "k_t", "l", "M", "M_", "m", "n", "N", "o", "p", "p_t", "s", "s_t", "t", "t_t", "ts\\_h", "u", "V", "w", "pau", "sil", "cl"]
 }
 
+pub fn fr_xsampa_ude() -> Vec<&'static str> {
+    vec![
+        "a", "e", "E", "@", "i", "o", "O", "9", "2", "u", "y", "E_~", "A_~", "O_~",
+        "j", "H", "w", "b", "d", "f", "g", "k", "l", "m", "n", "J", "N", "p", "R",
+        "s", "S", "t", "v", "z", "Z", "dZ", "pau", "sil", "cl", "br",
+    ]
+}
+
+pub fn de_xsampa_ude() -> Vec<&'static str> {
+    vec![
+        "a", "2", "6", "9", "@", "e", "E", "i", "I", "o", "O", "u", "U", "y", "Y",
+        "b", "d", "g", "k", "p", "t", "l", "m", "n", "N", "C", "j", "f", "h", "R",
+        "pf", "s", "S", "tS", "ts", "v", "x", "Z", "z", "Oy", "aU", "ai", ":6",
+        "pau", "sil", "cl", "br",
+    ]
+}
+
+pub fn pt_xsampa_ude() -> Vec<&'static str> {
+    vec![
+        "a", "6", "E", "{", "e", "i", "O", "o", "u", "6~", "e~", "i~", "o~", "u~",
+        "p", "b", "t", "d", "k", "g", "kw", "gw", "f", "v", "s", "z", "S", "Z",
+        "m", "n", "N", "J", "l", "L", "4", "R", "r\\", "rr", "X", "w", "j",
+        "w~", "j~", "tS", "dZ", "pau", "sil", "cl", "br",
+    ]
+}
+
+pub fn default_rules_for_language(language: &str) -> Vec<SubstitutionRule> {
+    match language.to_lowercase().as_str() {
+        "english" => vec![SubstitutionRule {
+            weight: 1.0,
+            target: ["*".into(), "/iy/".into(), "/y/".into(), "/uw/".into(), "*".into()],
+            source: ["*".into(), "~".into(), "=".into(), "=".into(), "*".into()],
+        }],
+        _ => Vec::new(),
+    }
+}
+
 pub fn ude_phones_for_language(language: &str) -> Vec<&'static str> {
     match language.to_lowercase().as_str() {
         "english" => en_arpabet_ude_47().to_vec(),
@@ -184,6 +231,9 @@ pub fn ude_phones_for_language(language: &str) -> Vec<&'static str> {
         "cantonese" => yue_xsampa_ude(),
         "spanish" => es_xsampa_ude(),
         "korean" => ko_xsampa_ude(),
+        "french" => fr_xsampa_ude(),
+        "german" => de_xsampa_ude(),
+        "portuguese" => pt_xsampa_ude(),
         _ => jp_romaji_ude_41().to_vec(),
     }
 }
@@ -196,6 +246,9 @@ pub fn is_vowel(ph: &str) -> bool {
             | "A" | "AU" | "aI" | "an" | "aN" | "eI" | "en" | "eN" | "@" | "@`" | "i\\" | "ia" | "iA" | "iAU"
             | "ie" | "iE" | "in" | "iN" | "io" | "iOU" | "iU" | "OU" | "ua" | "uA" | "uaI" | "uan" | "uaN"
             | "ue" | "ueI" | "u@n" | "uo" | "y" | "yE" | "yn"
+            | "E" | "O" | "9" | "2" | "E_~" | "A_~" | "O_~"
+            | "6" | "I" | "U" | "Y" | "Oy" | "aU" | "ai"
+            | "{" | "6~" | "e~" | "i~" | "o~" | "u~"
     )
 }
 
@@ -307,6 +360,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
     let mut manifest_bg: Option<String> = None;
     let mut vocal_mode_groups: HashSet<String> = HashSet::new();
     let mut group_aliases: HashMap<String, String> = HashMap::new();
+    let mut manifest_rules: Vec<SubstitutionRule> = Vec::new();
     if let Some(mp) = s5db_path {
         let raw = fs::read_to_string(&mp).map_err(|e| format!("Failed to read project manifest: {e}"))?;
         if let Ok(man) = serde_json::from_str::<S5dbManifest>(&raw) {
@@ -337,6 +391,9 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
                 for pd in pt.phones {
                     voiced_map.insert(pd.name, pd.voiced);
                 }
+            }
+            if !man.rules.is_empty() {
+                manifest_rules = man.rules;
             }
             for sl in man.sub_libraries {
                 let sname = sl.name.trim().to_string();
@@ -464,6 +521,7 @@ pub fn load_project(dir: &Path) -> Result<VoiceProject, String> {
         samples_by_group,
         vocal_mode_groups,
         group_aliases,
+        rules: manifest_rules,
     })
 }
 
@@ -687,6 +745,7 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         samples_by_group,
         vocal_mode_groups: HashSet::new(),
         group_aliases: HashMap::new(),
+        rules: Vec::new(),
     })
 }
 
