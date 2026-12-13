@@ -1289,7 +1289,7 @@ fn analyze_and_pack_unit(
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![0.80f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.060f32, 0.40, 0.70, 0.85, 0.93];
+    let bap_floor = [0.015f32, 0.16, 0.52, 0.80, 0.93];
     let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
 
     let mut hrms_dbs = Vec::new();
@@ -1594,9 +1594,11 @@ fn analyze_and_pack_unit(
                 let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
                 match u_class[fi] {
                     1 => {
-                        // Plosives: gently lift muffled bursts toward -4.80 Np (max +0.50 Np)
-                        let lift = (-4.80 - u_mean).clamp(0.0, 0.50);
-                        for v in &mut spec64_all[fi] { *v += lift; }
+                        // Plosives: only lift actual burst frames (u_mean > -6.5 Np), never silent closure noise floor
+                        if u_mean > -6.50 {
+                            let lift = (-4.80 - u_mean).clamp(0.0, 0.45);
+                            for v in &mut spec64_all[fi] { *v += lift; }
+                        }
                     }
                     2 => {
                         // Soft fricatives (f, th, h, C, x): cap harsh bursts below -5.30 Np + HF de-ess
@@ -1663,9 +1665,18 @@ fn analyze_and_pack_unit(
                     let att = lim - hrms_np_all[fi];
                     for v in &mut spec64_all[fi] { *v += att; }
                 }
+                // Gentle air restoration only on active non-dark voiced frames (never inject HF hiss into dark u/o/N!)
+                let is_dark_v = seg_id[fi] >= 0 && matches!(
+                    smp.phonemes[seg_id[fi] as usize].as_str(),
+                    "u" | "o" | "N" | "m" | "n" | "my" | "ny" | "ng" | "uw" | "uh" | "ow" | "ao" | "w"
+                );
                 let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
                 let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
-                let air_need = ((v_low - 6.35) - v_air).clamp(0.0, 0.70);
+                let air_need = if is_dark_v || v_air < -8.0 {
+                    0.0f32
+                } else {
+                    ((v_low - 6.60) - v_air).clamp(0.0, 0.35)
+                };
                 if air_need > 0.0 {
                     for k in 42..64 {
                         let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
@@ -1691,8 +1702,10 @@ fn analyze_and_pack_unit(
             let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
             match u_class[fi] {
                 1 => {
-                    let lift = (-4.80 - u_mean).clamp(0.0, 0.50);
-                    for v in &mut spec64_all[fi] { *v += lift; }
+                    if u_mean > -6.50 {
+                        let lift = (-4.80 - u_mean).clamp(0.0, 0.45);
+                        for v in &mut spec64_all[fi] { *v += lift; }
+                    }
                 }
                 2 => {
                     let cut = (-5.30 - u_mean).clamp(-1.40, 0.0);

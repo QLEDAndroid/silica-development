@@ -680,7 +680,7 @@ def analyze_wav_to_features(
             _h_log = np.sum(np.where(_hm, _log_pb, np.float32(0.0)), axis=1) / _h_cnt
             _v_log = np.sum(np.where(_vm, _log_pb, np.float32(0.0)), axis=1) / _v_cnt
             nhr[:, _bi] = np.clip(np.exp(np.float32(0.5) * (_v_log - _h_log)), np.float32(0.0), np.float32(1.0))
-        _vocal_bap_floor = np.array([0.06, 0.40, 0.70, 0.85, 0.93], dtype=np.float32)
+        _vocal_bap_floor = np.array([0.015, 0.16, 0.52, 0.80, 0.93], dtype=np.float32)
         _vocal_bap_ceil = np.array([0.65, 0.88, 0.96, 0.98, 0.99], dtype=np.float32)
         bap5[v_idx] = np.clip(nhr, _vocal_bap_floor[None, :], _vocal_bap_ceil[None, :])
 
@@ -867,10 +867,14 @@ def analyze_wav_to_features(
         # Adaptive target-band consonant balancing (bank-agnostic: works identically on Miku, Rin, JP, EN, ZH)
         _p_unv = _plosive_mask & _unv_all
         if np.any(_p_unv):
-            # Only lift muffled/soft plosives up toward -4.80 Np floor (never over-boosts already-crisp banks!)
+            # Only lift actual plosive burst frames (_p_mean > -6.5 Np), never silent closure noise floor!
             _p_idx = np.flatnonzero(_p_unv)
             _p_mean = np.mean(spec64[_p_idx], axis=1)
-            _p_lift = np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.50))
+            _p_lift = np.where(
+                _p_mean > np.float32(-6.50),
+                np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.45)),
+                np.float32(0.0),
+            )
             spec64[_p_idx] += _p_lift[:, None]
             frame_gain_np[_p_idx] += _p_lift
 
@@ -948,16 +952,28 @@ def analyze_wav_to_features(
         hrms_np_all = hrms_np_all + fmt_att
         frame_gain_np = frame_gain_np + fmt_att
 
-    # Adaptive 8-22 kHz studio air restoration (official 11-bank R2 STD air tilt = -49.4 +/- 4.4 dB rel 0-1 kHz):
-    # gently lifts overly dark VOCALOID/old-mic high-frequency rolloff in Mel bins 44..63 without boosting bright studio mics.
+    # Adaptive 8-22 kHz studio air restoration: gently lifts muffled bright vowels only,
+    # excluding naturally dark vowels/nasals (u/o/N/m/n) so high-frequency noise is never injected into 'ku'/'su'/'o'.
     if np.any(v_mask):
-        _v_low = np.mean(spec64[v_mask, 0:16], axis=1)
-        _v_air = np.mean(spec64[v_mask, 48:64], axis=1)
-        _air_need = np.clip((_v_low - np.float32(6.35)) - _v_air, np.float32(0.0), np.float32(0.70))
-        _air_ramp = np.zeros(64, dtype=np.float32)
-        _air_ramp[42:52] = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-        _air_ramp[52:] = np.float32(1.0)
-        spec64[v_mask] += _air_need[:, None] * _air_ramp[None, :]
+        _dark_v_phs = frozenset({"u", "o", "N", "m", "n", "my", "ny", "ng", "uw", "uh", "ow", "ao", "w"})
+        _air_mask = v_mask.copy()
+        for _si, _ph in enumerate(phonemes):
+            if _ph in _dark_v_phs:
+                _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+                _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+                _air_mask[_fa:_fb] = False
+        if np.any(_air_mask):
+            _v_low = np.mean(spec64[_air_mask, 0:16], axis=1)
+            _v_air = np.mean(spec64[_air_mask, 48:64], axis=1)
+            _air_need = np.where(
+                _v_air >= np.float32(-8.0),
+                np.clip((_v_low - np.float32(6.60)) - _v_air, np.float32(0.0), np.float32(0.35)),
+                np.float32(0.0),
+            )
+            _air_ramp = np.zeros(64, dtype=np.float32)
+            _air_ramp[42:52] = np.linspace(0.0, 1.0, 10, dtype=np.float32)
+            _air_ramp[52:] = np.float32(1.0)
+            spec64[_air_mask] += _air_need[:, None] * _air_ramp[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
     _bin_knee = np.float32(-0.30)
