@@ -483,19 +483,21 @@ pub fn build_pt_model0_stream(native_f0_hz: Option<f32>, nyquist_hz: f32) -> Vec
         return bytes;
     };
     let f0_ref = raw_hz.clamp(60.0, 1200.0);
-    let vt_down = vec![4.5f32; 1025];
+    // Exact libllsm2 sqrt(f0) pitch-shift loudness compensation (+/-3.0 dB/oct) so Voice Colors
+    // recorded at different pitches (e.g. Shout_A4 vs Soft_D4/Whisper_D4) stay loudness-locked!
+    let vt_down = vec![3.0f32; 1025];
     let mut vt_up = Vec::with_capacity(1025);
     for i in 0..1025 {
         let hz = (i as f64 / 1024.0) * nyquist_hz as f64;
-        let tilt = if hz <= 1200.0 {
+        let tilt = if hz <= 2000.0 {
             0.0
-        } else if hz <= 4000.0 {
-            let t = (hz - 1200.0) / 2800.0;
-            -2.0 * (0.5 - 0.5 * (PI * t).cos())
+        } else if hz <= 5000.0 {
+            let t = (hz - 2000.0) / 3000.0;
+            -1.0 * (0.5 - 0.5 * (PI * t).cos())
         } else {
-            -2.0
+            -1.0
         };
-        vt_up.push((-7.0 + tilt) as f32);
+        vt_up.push((-3.0 + tilt) as f32);
     }
     let nm_zero = vec![0.0f32; 256];
 
@@ -520,8 +522,8 @@ pub fn build_pt_model0_stream(native_f0_hz: Option<f32>, nyquist_hz: f32) -> Vec
             floats.extend_from_slice(&nm_zero);
         }
     };
-    push_comp(f0_ref, f0_ref * 0.5, 0.04, &vt_down);
-    push_comp(f0_ref, f0_ref * 2.0, 0.16, &vt_up);
+    push_comp(f0_ref, f0_ref * 0.5, 0.02, &vt_down);
+    push_comp(f0_ref, f0_ref * 2.0, 0.08, &vt_up);
 
     let mut bytes = Vec::with_capacity(floats.len() * 4);
     for f in floats {

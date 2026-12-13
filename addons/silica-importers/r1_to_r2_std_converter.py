@@ -2546,20 +2546,20 @@ def build_pt_model0_stream(
         return struct.pack(f"<{len(floats)}f", *floats)
 
     f0_ref = float(native_f0_hz)
-    # Build smooth 1025-bin vocal tract delta curves (in dB, added directly to frame.vocal_tract_db)
-    vt_down = [4.5] * 1025
+    # Exact libllsm2 sqrt(f0) pitch-shift loudness compensation (+/-3.0 dB/oct) so Voice Colors
+    # recorded at different pitches (e.g. Shout_A4 vs Soft_D4/Whisper_D4) stay loudness-locked!
+    vt_down = [3.0] * 1025
     vt_up: List[float] = []
     for i in range(1025):
         hz = (i / 1024.0) * float(nyquist_hz)
-        # Base -9.0 dB pitch-shift gain compensation + smooth -2.5 dB high-mid softening above 1.2 kHz
-        if hz <= 1200.0:
+        if hz <= 2000.0:
             tilt = 0.0
-        elif hz <= 4000.0:
-            t = (hz - 1200.0) / 2800.0
-            tilt = -2.0 * (0.5 - 0.5 * math.cos(math.pi * t))
+        elif hz <= 5000.0:
+            t = (hz - 2000.0) / 3000.0
+            tilt = -1.0 * (0.5 - 0.5 * math.cos(math.pi * t))
         else:
-            tilt = -2.0
-        vt_up.append(-7.0 + tilt)
+            tilt = -1.0
+        vt_up.append(-3.0 + tilt)
 
     nm_zero = [0.0] * 256
 
@@ -2583,9 +2583,9 @@ def build_pt_model0_stream(
     floats.extend([0.0] * 1025)
     floats.extend([0.0] * 256)
     # Component 0: -1 octave (lower = anchor = f0_ref, upper = 0.5 * f0_ref)
-    floats.extend(_pack_learned_comp(f0_ref, f0_ref * 0.5, 0.04, vt_down))
+    floats.extend(_pack_learned_comp(f0_ref, f0_ref * 0.5, 0.02, vt_down))
     # Component 1: +1 octave (lower = f0_ref, upper = 2.0 * f0_ref)
-    floats.extend(_pack_learned_comp(f0_ref, f0_ref * 2.0, 0.16, vt_up))
+    floats.extend(_pack_learned_comp(f0_ref, f0_ref * 2.0, 0.08, vt_up))
     return struct.pack(f"<{len(floats)}f", *floats)
 
 
