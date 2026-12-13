@@ -24,14 +24,9 @@ fn resample_44k_to_16k(x: &[f32]) -> Vec<f32> {
     if x.len() < 4 {
         return vec![0.0f32; 256];
     }
-    let ratio = SAMPLE_RATE as f64 / 16000.0;
-    let out_len = ((x.len() as f64) / ratio).round().max(256.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = (pos as usize).min(x.len().saturating_sub(2));
-        let frac = (pos - idx as f64) as f32;
-        out.push(x[idx] * (1.0 - frac) + x[idx + 1] * frac);
+    let mut out = crate::dsp::resample_sinc_aa(x, SAMPLE_RATE as u32, 16000);
+    if out.len() < 256 {
+        out.resize(256, 0.0);
     }
     out
 }

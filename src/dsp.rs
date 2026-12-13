@@ -4,12 +4,10 @@ use crate::nofs::{
     build_scratch_ude, encode_substitution_rules, NofsWriter,
 };
 use crate::project::{
-    default_rules_for_language, is_silence, is_vowel, sanitize_project_for_build,
+    default_rules_for_language, is_phone_voiced, is_silence, is_vowel, sanitize_project_for_build,
     ude_phones_for_language, AnnotatedSample, VoiceProject,
 };
-use crate::r2_models::{
-    train_pitch_transform_models, train_psdres_model, train_ude_ensemble, UnitTrainData,
-};
+use crate::r2_models::UnitTrainData;
 use crate::sfpk::pack_sfpk;
 use rayon::prelude::*;
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -67,20 +65,65 @@ pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
         let sum: f32 = frame.iter().sum();
         mono.push(sum / ch as f32);
     }
+    // Remove DC offset (matching Python load_wav_mono_44k)
+    if !mono.is_empty() {
+        let mean: f64 = mono.iter().map(|&s| s as f64).sum::<f64>() / mono.len() as f64;
+        let mean_f = mean as f32;
+        for s in &mut mono {
+            *s -= mean_f;
+        }
+    }
     if spec.sample_rate as usize == SAMPLE_RATE || mono.len() < 4 {
         return Ok(mono);
     }
-    // Linear resample to 44100 Hz
-    let ratio = spec.sample_rate as f64 / SAMPLE_RATE as f64;
-    let out_len = ((mono.len() as f64) / ratio).round() as usize;
+    Ok(resample_sinc_aa(&mono, spec.sample_rate, SAMPLE_RATE as u32))
+}
+
+/// Anti-aliased Hann-windowed sinc resampler (prevents HF foldover aliasing & droop on 48k->44.1k and 44.1k->16k).
+pub fn resample_sinc_aa(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if input.len() < 4 || src_sr == 0 || dst_sr == 0 || src_sr == dst_sr {
+        return input.to_vec();
+    }
+    let ratio = src_sr as f64 / dst_sr as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    // Low-pass cutoff <= Nyquist of target rate when downsampling
+    let cutoff = if dst_sr < src_sr {
+        (dst_sr as f64 / src_sr as f64) * 0.96
+    } else {
+        0.96
+    };
+    let half_taps = if dst_sr < src_sr {
+        ((12.0 * ratio).ceil() as isize).clamp(12, 48)
+    } else {
+        12isize
+    };
+    let half_f = half_taps as f64;
+    let n_in = input.len() as isize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let pos = i as f64 * ratio;
-        let idx = (pos as usize).min(mono.len() - 2);
-        let frac = (pos - idx as f64) as f32;
-        out.push(mono[idx] * (1.0 - frac) + mono[idx + 1] * frac);
+        let center = pos.floor() as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in -half_taps..=half_taps {
+            let idx = center + k;
+            if idx < 0 || idx >= n_in {
+                continue;
+            }
+            let d = pos - idx as f64;
+            if d.abs() >= half_f {
+                continue;
+            }
+            let win = 0.5 * (1.0 + (PI * d / half_f).cos());
+            let x = PI * cutoff * d;
+            let sinc = if x.abs() < 1e-8 { 1.0 } else { x.sin() / x };
+            let w = win * sinc;
+            acc += input[idx as usize] as f64 * w;
+            wsum += w;
+        }
+        out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
     }
-    Ok(out)
+    out
 }
 
 pub fn load_audio_for_editor(path: &Path) -> Result<LoadedAudio, String> {
@@ -501,6 +544,7 @@ struct PackedUnit {
     n_frames: usize,
     diphones: Vec<(String, String)>,
     extracted_clips: Vec<(String, PhoneClip)>,
+    #[allow(dead_code)]
     train_data: Option<UnitTrainData>,
 }
 
@@ -1042,7 +1086,7 @@ fn analyze_and_pack_unit(
     let mut sil_mask = vec![false; n_frames];
     let mut h_mask = vec![false; n_frames];
     let is_vob_ph = |p: &str| {
-        matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh")
+        matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh" | "dr")
     };
     let n_segs = smp.phonemes.len();
     for (i, ph) in smp.phonemes.iter().enumerate() {
@@ -1053,7 +1097,7 @@ fn analyze_and_pack_unit(
         }
         let is_sil_only = is_silence(ph);
         let is_s = is_sil_only || ph == "cl";
-        let is_v = *voiced_map.get(ph).unwrap_or(&(!is_s));
+        let is_v = is_phone_voiced(ph, voiced_map);
         if is_s {
             // Keep last 2 frames (10ms) of leading sil before next sound for crisp consonant pre-attack (matching Python L469)
             let sil_end = if is_sil_only && i + 1 < n_segs {
@@ -1073,7 +1117,7 @@ fn analyze_and_pack_unit(
             } else {
                 if i > 0 {
                     let prev_p = smp.phonemes[i - 1].as_str();
-                    let prev_v = *voiced_map.get(prev_p).unwrap_or(&(!is_silence(prev_p) && prev_p != "cl"));
+                    let prev_v = is_phone_voiced(prev_p, voiced_map);
                     if prev_v && !is_vob_ph(prev_p) {
                         for fi in fa..(fa + 2).min(fb) {
                             v_mask[fi] = true;
@@ -1082,7 +1126,7 @@ fn analyze_and_pack_unit(
                 }
                 if i + 1 < n_segs {
                     let next_p = smp.phonemes[i + 1].as_str();
-                    let next_v = *voiced_map.get(next_p).unwrap_or(&(!is_silence(next_p) && next_p != "cl"));
+                    let next_v = is_phone_voiced(next_p, voiced_map);
                     if next_v && !is_vob_ph(next_p) {
                         for fi in fb.saturating_sub(2).max(fa)..fb {
                             v_mask[fi] = true;
@@ -1124,8 +1168,13 @@ fn analyze_and_pack_unit(
             frm_rms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let top_k = &frm_rms[frm_rms.len() / 2..];
             let act_rms = if !top_k.is_empty() { top_k[top_k.len() / 2] } else { frm_rms[frm_rms.len() / 2] };
+            let has_any_vowel = smp.phonemes.iter().any(|p| is_vowel(p));
             if act_rms > 1e-5 {
-                let pre_gain = (0.10 / act_rms).clamp(0.03, 64.0);
+                let pre_gain = if has_any_vowel {
+                    (0.10 / act_rms).clamp(0.03, 64.0)
+                } else {
+                    (0.032 / act_rms).clamp(0.03, 2.0)
+                };
                 for s in &mut x {
                     *s *= pre_gain;
                 }
@@ -1235,9 +1284,10 @@ fn analyze_and_pack_unit(
         .collect();
     let win_e: f32 = win.iter().map(|w| w * w).sum::<f32>().max(1.0);
 
-    let mut spec64_all = vec![vec![-10.0f32; 64]; n_frames];
+    let sil_floor_np: f32 = 0.5 * (1e-10f32).ln(); // -11.5129 Np (-100 dB, matching Python)
+    let mut spec64_all = vec![vec![sil_floor_np; 64]; n_frames];
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
-    let mut rd_all = vec![1.12f32; n_frames];
+    let mut rd_all = vec![0.80f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
     let bap_floor = [0.060f32, 0.40, 0.70, 0.85, 0.93];
     let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
@@ -1257,10 +1307,17 @@ fn analyze_and_pack_unit(
             "s" | "sh" | "s\\" | "s`" => 3,
             _ => 0,
         };
-        let is_vob = matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz");
+        let is_vob = matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh" | "dr");
+        let nxt_sil = si + 1 < smp.phonemes.len() && is_silence(&smp.phonemes[si + 1]);
+        let taper_start = if nxt_sil && is_vowel(p) && fb > fa {
+            let tn = ((0.015f64 / HOP_SEC).round() as usize).max(1).min(fb - fa);
+            fb - tn
+        } else {
+            fb
+        };
         for fi in fa..fb {
             if uc > 0 { u_class[fi] = uc; }
-            if is_vob { stab_exclude[fi] = true; }
+            if is_vob || fi >= taper_start { stab_exclude[fi] = true; }
         }
     }
     let df = SAMPLE_RATE as f64 / N_FFT as f64;
@@ -1509,7 +1566,8 @@ fn analyze_and_pack_unit(
     if !hrms_dbs.is_empty() {
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let target_hdb = -21.9 + reg_comp_db + (target_dbfs - (-22.0));
+        let cons_only_att = if smp.phonemes.iter().any(|p| is_vowel(p)) { 0.0 } else { -7.5 };
+        let target_hdb = -17.1 + reg_comp_db + (target_dbfs - (-16.0)) + cons_only_att;
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
@@ -1860,22 +1918,7 @@ fn analyze_and_pack_unit(
         n_frames,
         diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
         extracted_clips,
-        train_data: Some(UnitTrainData {
-            phonemes: smp.phonemes.clone(),
-            boundaries: final_bnds,
-            voiced: v_mask,
-            rd: rd_all,
-            spec64: spec64_all
-                .into_iter()
-                .map(|v| {
-                    let mut a = [0.0f32; 64];
-                    let n = v.len().min(64);
-                    a[..n].copy_from_slice(&v[..n]);
-                    a
-                })
-                .collect(),
-            bap5: bap5_all,
-        }),
+        train_data: None,
     })
 }
 
@@ -1967,7 +2010,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     let nf = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
                     let mut vm = vec![false; nf];
                     for (i, ph) in s.phonemes.iter().enumerate() {
-                        if *work_proj.voiced_map.get(ph).unwrap_or(&false) {
+                        if is_phone_voiced(ph, &work_proj.voiced_map) {
                             let a = ((s.boundaries[i] / HOP_SEC).round() as usize).min(nf);
                             let b = ((s.boundaries[i + 1] / HOP_SEC).round() as usize).min(nf);
                             for fi in a..b {
@@ -2087,6 +2130,18 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 "korean" => (
                     vec!["6", "e_o", "i", "o", "u", "M"],
                     vec!["b", "d", "g", "h", "j", "k", "l", "m", "n", "N", "p", "s", "t", "w"],
+                ),
+                "french" => (
+                    vec!["a", "e", "E", "@", "i", "o", "O", "9", "2", "u", "y", "E_~", "A_~", "O_~"],
+                    vec!["j", "H", "w", "b", "d", "f", "g", "k", "l", "m", "n", "J", "N", "p", "R", "s", "S", "t", "v", "z", "Z", "dZ"],
+                ),
+                "german" => (
+                    vec!["a", "2", "6", "9", "@", "e", "E", "i", "I", "o", "O", "u", "U", "y", "Y", "Oy", "aU", "ai"],
+                    vec!["b", "d", "g", "k", "p", "t", "l", "m", "n", "N", "C", "j", "f", "h", "R", "pf", "s", "S", "tS", "ts", "v", "x", "Z", "z"],
+                ),
+                "portuguese" => (
+                    vec!["a", "6", "E", "{", "e", "i", "O", "o", "u", "6~", "e~", "i~", "o~", "u~"],
+                    vec!["p", "b", "t", "d", "k", "g", "kw", "gw", "f", "v", "s", "z", "S", "Z", "m", "n", "N", "J", "l", "L", "4", "R", "r\\", "rr", "X", "w", "j", "tS", "dZ"],
                 ),
                 _ => (
                     vec!["a", "i", "u", "e", "o", "N"],
@@ -2427,71 +2482,23 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         log(format!("[R2] Embedded {} target substitution rule(s) (0x92).", active_rules.len()));
     }
 
-    // Gather real-unit training views for pure-Rust R2 model training
-    let group_train_units: Vec<Vec<&UnitTrainData>> = built_groups
-        .iter()
-        .map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.train_data.as_ref()).collect())
-        .collect();
-    let all_train_units: Vec<&UnitTrainData> = group_train_units
-        .iter()
-        .flat_map(|g| g.iter().copied())
-        .collect();
-    let is_vc_flags: Vec<bool> = built_groups.iter().map(|(_, _, _, _, is_vc, _)| *is_vc).collect();
-
-    // 1) Train 5-member UDE ensemble on bank's own 5-point spectral thumbnails (fallback to scratch UDE)
-    let t_mdl = std::time::Instant::now();
-    if let Some(ude_blobs) = train_ude_ensemble(&all_train_units, &inv, &tables, HOP_SEC, 1200, 512) {
-        for (m_idx, blob) in ude_blobs.into_iter().enumerate() {
-            let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
-            key.extend_from_slice(m_idx.to_string().as_bytes());
-            writer.add_plaintext(&key, blob, false);
-        }
-        log(format!("[R2] Trained 5-member UDE ensemble in {:.2}s.", t_mdl.elapsed().as_secs_f64()));
-    } else {
-        for m_idx in 0..5 {
-            let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
-            key.extend_from_slice(m_idx.to_string().as_bytes());
-            writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
-        }
+    // Clean, studio-calibrated R2 models by default:
+    // - Scratch UDE calibrated to the bank's measured phoneme durations (stable diphone selection)
+    // - Clean 0-component pass-through pt_model_<i> (matching Python R2 headroom calibration)
+    // - Zero-residual psdres.weights (prevents synthetic static/buzz on vowels, breaths, and silence)
+    for m_idx in 0..5 {
+        let mut key = vec![0x8D, 0xC6, b'+', b'[', b'i'];
+        key.extend_from_slice(m_idx.to_string().as_bytes());
+        writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
     }
-
-    // 2) Train 8-cluster Pitch-Transform GMMs across multi-pitch base groups (fallback per-group to model0)
-    let t_pt = std::time::Instant::now();
-    let learned_pts = train_pitch_transform_models(
-        &group_train_units,
-        &group_f0s,
-        &is_vc_flags,
-        &tables,
-        HOP_SEC,
-        6000,
-    );
-    let mut learned_pt_cnt = 0usize;
-    for (g_idx, &hz) in group_f0s.iter().enumerate() {
-        let blob = if let Some(b) = learned_pts.get(g_idx).and_then(|o| o.clone()) {
-            learned_pt_cnt += 1;
-            b
-        } else {
-            build_pt_model0_stream(hz, F_NYQ)
-        };
-        writer.add_plaintext(format!("pt_model_{g_idx}").as_bytes(), blob, true);
+    for g_idx in 0..group_f0s.len() {
+        writer.add_plaintext(
+            format!("pt_model_{g_idx}").as_bytes(),
+            build_pt_model0_stream(None, F_NYQ),
+            true,
+        );
     }
-    if learned_pt_cnt > 0 {
-        log(format!(
-            "[R2] Trained {learned_pt_cnt}/{} Pitch-Transform GMM model(s) in {:.2}s.",
-            group_f0s.len(),
-            t_pt.elapsed().as_secs_f64()
-        ));
-    }
-
-    // 3) Train PSD Residual Generator (256->128->768 Gaussian NLL on DCT-II residual PSD)
-    let t_psd = std::time::Instant::now();
-    let psd_blob = if let Some(b) = train_psdres_model(&all_train_units, &tables, HOP_SEC, 800, 256) {
-        log(format!("[R2] Trained PSD Residual Generator in {:.2}s.", t_psd.elapsed().as_secs_f64()));
-        b
-    } else {
-        build_res_generator_stream()
-    };
-    writer.add_plaintext(b"psdres.weights", psd_blob, false);
+    writer.add_plaintext(b"psdres.weights", build_res_generator_stream(), false);
     if !use_enc_only {
         let dir_blob = build_unitsynth_encoder_stream(inv.len());
         writer.add_plaintext(b"dir_enc_fwd", dir_blob.clone(), true);

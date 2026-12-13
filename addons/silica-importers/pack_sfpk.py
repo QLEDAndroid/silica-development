@@ -229,7 +229,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         assets_dir=Path(args.assets_dir) if args.assets_dir else None,
         compress=bool(args.compress),
     )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(json.dumps(res, indent=2, ensure_ascii=True))
     return 0
 
 

@@ -29,9 +29,10 @@ import struct
 import sys
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -511,7 +512,7 @@ def analyze_wav_to_features(
             voiced_gate[f0_i:f1_i] = True
             # Gentle 15ms (3-frame) anti-click tail before trailing silence ONLY for vowels
             # (50ms / -17.4 dB created fake glottal-stop dips on legato transitions like "te i"!)
-            _is_vowel_taper = (ph in _DEFAULT_VOWELS) or (ph in _EN_ARPABET_VOWELS) or (ph in _ZH_XSAMPA_VOWELS) or (ph in _YUE_XSAMPA_VOWELS) or (ph in _KO_XSAMPA_VOWELS)
+            _is_vowel_taper = (ph in _DEFAULT_VOWELS) or (ph in _EN_ARPABET_VOWELS) or (ph in _ZH_XSAMPA_VOWELS) or (ph in _YUE_XSAMPA_VOWELS) or (ph in _KO_XSAMPA_VOWELS) or (ph in _ES_XSAMPA_VOWELS) or (ph in _FR_XSAMPA_VOWELS) or (ph in _DE_XSAMPA_VOWELS) or (ph in _PT_XSAMPA_VOWELS)
             if _is_vowel_taper and si + 1 < n_segs and phonemes[si + 1] in _DEFAULT_SILENCE_PHONES:
                 t_start = max(f0_i, f1_i - 3)
                 span = max(1, f1_i - t_start)
@@ -531,10 +532,9 @@ def analyze_wav_to_features(
         v_frm = np.flatnonzero(voiced_gate)
         v_frm = v_frm[v_frm * HOP_SAMPLES + HOP_SAMPLES <= len(x)]
         if len(v_frm) >= 2:
-            frm_rms = np.array(
-                [float(np.sqrt(np.mean(xhp[fi * HOP_SAMPLES : (fi + 1) * HOP_SAMPLES] ** 2))) for fi in v_frm],
-                dtype=np.float32,
-            )
+            n_xhp_f = len(xhp) // HOP_SAMPLES
+            xhp_f = xhp[: n_xhp_f * HOP_SAMPLES].reshape(n_xhp_f, HOP_SAMPLES)
+            frm_rms = np.sqrt(np.mean(xhp_f[v_frm] ** 2, axis=1, dtype=np.float32), dtype=np.float32)
             top_k = np.sort(frm_rms)[len(frm_rms) // 2 :]
             act_rms = float(np.median(top_k)) if len(top_k) > 0 else float(np.median(frm_rms))
             _all_v_set = set(_DEFAULT_VOWELS) | set(_EN_ARPABET_VOWELS) | set(_ZH_XSAMPA_VOWELS) | set(_YUE_XSAMPA_VOWELS) | set(_KO_XSAMPA_VOWELS) | set(_FR_XSAMPA_VOWELS) | set(_DE_XSAMPA_VOWELS) | set(_PT_XSAMPA_VOWELS)
@@ -789,12 +789,14 @@ def analyze_wav_to_features(
         v_indices = np.flatnonzero(v_mask)
         # Exact libllsm2/coder.c line 215: per_amp[h]^2 = exp(2*log_psd[h]) * (f0 * 4 / 44100)
         amp_v = np.exp(np.clip(spec64[v_indices] @ recon_spec64, np.float32(-18.0), np.float32(6.0)))
-        h_pwr_v = np.zeros(len(v_indices), dtype=np.float64)
-        for _k, _fi in enumerate(v_indices):
-            _f = max(65.0, float(f0[_fi]))
-            _nh = max(1, int(16000.0 / _f))
-            _bins = np.clip(np.rint(np.arange(1, _nh + 1, dtype=np.float64) * _f / df).astype(np.int32), 0, 1024)
-            h_pwr_v[_k] = 0.5 * float(np.sum(amp_v[_k, _bins].astype(np.float64) ** 2)) * (_f * 4.0 / 44100.0)
+        _f_arr = np.maximum(65.0, f0[v_indices].astype(np.float64))
+        _nh_arr = np.maximum(1, (16000.0 / _f_arr).astype(np.int32))
+        _max_nh = int(_nh_arr.max())
+        _h_idx = np.arange(1, _max_nh + 1, dtype=np.float64)[None, :]
+        _valid_h = _h_idx <= _nh_arr[:, None]
+        _bins_mat = np.clip(np.rint(_h_idx * _f_arr[:, None] / df).astype(np.int32), 0, 1024)
+        _amp_sq = amp_v[np.arange(len(v_indices))[:, None], _bins_mat].astype(np.float64) ** 2
+        h_pwr_v = 0.5 * np.sum(np.where(_valid_h, _amp_sq, 0.0), axis=1) * (_f_arr * 4.0 / 44100.0)
         hrms_db_v = 10.0 * np.log10(h_pwr_v + 1e-18)
         hrms_np_all[v_indices] = (0.5 * np.log(h_pwr_v + 1e-18)).astype(np.float32)
 
@@ -1668,6 +1670,8 @@ def build_r2_std_from_project(
     max_samples: Optional[int] = None,
     voice_colors: Optional[Sequence[str]] = None,
     store_llsm: bool = False,
+    workers: Optional[int] = None,
+    use_learned_gmmpt: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Union[int, str, float, List[str]]]:
     """Builds a validated Synthesizer V Studio R2 STD `.nofs` archive directly from WAV + annotations."""
@@ -1711,42 +1715,91 @@ def build_r2_std_from_project(
         r2conv._get_llsm_coder_tables(24000.0)
     r2conv._get_thumb32_dct_mat()
 
+    n_workers = max(1, int(workers) if (workers is not None and int(workers) > 0) else min(os.cpu_count() or 1, 8))
+
+    def _probe_one_f0(p_smp: AnnotatedSample) -> Optional[float]:
+        try:
+            px_raw, _ = load_wav_mono_44k(p_smp.wav_path)
+            px, p_phs, p_bnds = trim_excess_silence(px_raw, p_smp.phonemes, p_smp.boundaries, pad_sec=0.06)
+            pn_fr = max(1, int(math.ceil(len(px) / HOP_SAMPLES)))
+            pv_mask = np.zeros(pn_fr, dtype=bool)
+            for pi_s, pph in enumerate(p_phs):
+                if project_spec.voiced_map.get(pph, pph not in _DEFAULT_SILENCE_PHONES and pph not in _DEFAULT_UNVOICED_PHONES):
+                    fa = max(0, int(round(p_bnds[pi_s] * SAMPLE_RATE / HOP_SAMPLES)))
+                    fb = min(pn_fr, int(round(p_bnds[pi_s + 1] * SAMPLE_RATE / HOP_SAMPLES)))
+                    pv_mask[fa:fb] = True
+            if np.any(pv_mask):
+                pf0 = _estimate_f0_track(px, pn_fr, pv_mask)
+                pvf = pf0[pv_mask & (pf0 > 65.0)]
+                if len(pvf) >= 5:
+                    return float(np.median(pvf))
+        except Exception:
+            pass
+        return None
+
     # Pass 0: Fast 15-WAV F0 probe across all groups to compute adaptive bank-wide reference F0
     # (centers cross-layer loudness compensation on THIS bank's own vocal range automatically!)
     probed_f0_by_group: Dict[str, Optional[float]] = {}
-    for _pgname in project_spec.groups_order:
-        _psmps = project_spec.samples_by_group[_pgname]
-        if max_samples is not None and max_samples > 0:
-            _psmps = _psmps[:max_samples]
-        _g_exp: Optional[float] = None
-        if len(_psmps) >= 5:
-            probe_step = max(1, len(_psmps) // 15)
-            probe_f0s: List[float] = []
-            for p_smp in _psmps[::probe_step][:15]:
-                try:
-                    px_raw, _ = load_wav_mono_44k(p_smp.wav_path)
-                    px, p_phs, p_bnds = trim_excess_silence(px_raw, p_smp.phonemes, p_smp.boundaries, pad_sec=0.06)
-                    pn_fr = max(1, int(math.ceil(len(px) / HOP_SAMPLES)))
-                    pv_mask = np.zeros(pn_fr, dtype=bool)
-                    for pi_s, pph in enumerate(p_phs):
-                        if project_spec.voiced_map.get(pph, pph not in _DEFAULT_SILENCE_PHONES and pph not in _DEFAULT_UNVOICED_PHONES):
-                            fa = max(0, int(round(p_bnds[pi_s] * SAMPLE_RATE / HOP_SAMPLES)))
-                            fb = min(pn_fr, int(round(p_bnds[pi_s + 1] * SAMPLE_RATE / HOP_SAMPLES)))
-                            pv_mask[fa:fb] = True
-                    if np.any(pv_mask):
-                        pf0 = _estimate_f0_track(px, pn_fr, pv_mask)
-                        pvf = pf0[pv_mask & (pf0 > 65.0)]
-                        if len(pvf) >= 5:
-                            probe_f0s.append(float(np.median(pvf)))
-                except Exception:
-                    pass
-            if len(probe_f0s) >= 3:
-                _g_exp = float(np.median(probe_f0s))
-        probed_f0_by_group[_pgname] = _g_exp
+    with ThreadPoolExecutor(max_workers=n_workers) as _pool:
+        for _pgname in project_spec.groups_order:
+            _psmps = project_spec.samples_by_group[_pgname]
+            if max_samples is not None and max_samples > 0:
+                _psmps = _psmps[:max_samples]
+            _g_exp: Optional[float] = None
+            if len(_psmps) >= 5:
+                probe_step = max(1, len(_psmps) // 15)
+                probe_subset = _psmps[::probe_step][:15]
+                if n_workers > 1 and len(probe_subset) > 1:
+                    probe_res = list(_pool.map(_probe_one_f0, probe_subset))
+                else:
+                    probe_res = [_probe_one_f0(s) for s in probe_subset]
+                probe_f0s = [f for f in probe_res if f is not None]
+                if len(probe_f0s) >= 3:
+                    _g_exp = float(np.median(probe_f0s))
+            probed_f0_by_group[_pgname] = _g_exp
     _valid_pf0s = [f for f in probed_f0_by_group.values() if f is not None and 65.0 <= f <= 1050.0]
     bank_ref_f0_hz: Optional[float] = float(np.exp(np.mean(np.log(_valid_pf0s)))) if _valid_pf0s else None
     if bank_ref_f0_hz is not None and len(_valid_pf0s) > 1:
         _log(f"[Loudness] Adaptive bank pitch center = {bank_ref_f0_hz:.1f} Hz across {len(_valid_pf0s)} pitch layer(s).")
+
+    # Pre-resolve active vowel/consonant sets once (avoid repeating inside per-sample loop)
+    _act_v_tuple = (
+        _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (
+            _ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (
+                _YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (
+                    _KO_XSAMPA_VOWELS if language.lower() == "korean" else (
+                        _ES_XSAMPA_VOWELS if language.lower() == "spanish" else (
+                            _FR_XSAMPA_VOWELS if language.lower() == "french" else (
+                                _DE_XSAMPA_VOWELS if language.lower() == "german" else (
+                                    _PT_XSAMPA_VOWELS if language.lower() == "portuguese" else _DEFAULT_VOWELS
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    _act_c_tuple = (
+        _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (
+            _ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (
+                _YUE_XSAMPA_CONSONANTS if language.lower() == "cantonese" else (
+                    _KO_XSAMPA_CONSONANTS if language.lower() == "korean" else (
+                        _ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else (
+                            _FR_XSAMPA_CONSONANTS if language.lower() == "french" else (
+                                _DE_XSAMPA_CONSONANTS if language.lower() == "german" else (
+                                    _PT_XSAMPA_CONSONANTS if language.lower() == "portuguese" else _DEFAULT_CONSONANTS
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+    _act_v_set = frozenset(_act_v_tuple)
+    _act_c_set = frozenset(_act_c_tuple)
 
     # Pass 1: Analyze all groups from WAV and auto-detect true pitch names if pitch_mode == "auto"
     analyzed_groups: List[Tuple[str, str, List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]]]] = []
@@ -1756,7 +1809,7 @@ def build_r2_std_from_project(
         samples = project_spec.samples_by_group[raw_gname]
         if max_samples is not None and max_samples > 0:
             samples = samples[:max_samples]
-        _log(f"[{raw_gname}] Analyzing {len(samples)} WAV files at native 44100 Hz / 220-hop ...")
+        _log(f"[{raw_gname}] Analyzing {len(samples)} WAV files at native 44100 Hz / 220-hop ({n_workers} worker(s)) ...")
 
         group_units: List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]] = []
         group_f0_samples: List[float] = []
@@ -1767,9 +1820,8 @@ def build_r2_std_from_project(
         if group_expected_f0 is not None:
             _log(f"[{raw_gname}] Locked YIN pitch window around group median {group_expected_f0:.1f} Hz")
 
-        for u_i, smp in enumerate(samples):
-            if u_i > 0 and u_i % 50 == 0:
-                _log(f"[{raw_gname}] Analyzed {u_i}/{len(samples)} WAV files ...")
+        def _analyze_one_sample(args_t: Tuple[int, AnnotatedSample]):
+            u_i, smp = args_t
             x_raw, _ = load_wav_mono_44k(smp.wav_path)
             x, smp_phs, smp_bnds = trim_excess_silence(x_raw, smp.phonemes, smp.boundaries, pad_sec=0.10)
             if store_llsm:
@@ -1781,30 +1833,28 @@ def build_r2_std_from_project(
                     x, smp_phs, smp_bnds, project_spec.voiced_map, target_rms_dbfs=target_rms_dbfs, expected_f0_hz=group_expected_f0, ref_f0_hz=bank_ref_f0_hz
                 )
                 cal_psd = None
-            total_frames_all += len(v)
             vm = v > 0.5
-            if np.any(vm):
-                group_f0_samples.append(float(np.median(f0[vm])))
+            med_f0_u = float(np.median(f0[vm])) if np.any(vm) else None
 
-            # Collect representative short clips for synthetic cl/br diphone coverage
+            # Extract candidate phone clips using pre-refinement boundaries (exact parity with sequential loop)
+            cand_clips: List[Tuple[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
+            seen_local: set = set()
             for si, ph in enumerate(smp_phs):
-                present_phones.add(ph)
-                _act_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
-                _act_c = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_YUE_XSAMPA_CONSONANTS if language.lower() == "cantonese" else (_KO_XSAMPA_CONSONANTS if language.lower() == "korean" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))))
-                if ph not in phone_clips and (ph in _act_v or ph in _act_c):
+                if ph not in seen_local and (ph in _act_v_set or ph in _act_c_set):
                     f_a = max(0, int(round(smp_bnds[si] / HOP_SIZE)))
                     f_b = min(len(v), int(round(smp_bnds[si + 1] / HOP_SIZE)))
-                    if ph in _act_v and (f_b - f_a) >= 24:
+                    if ph in _act_v_set and (f_b - f_a) >= 24:
                         if ph in ("ay", "ey", "oy", "aw", "ow"):
-                            # Keep full diphthong glide from onset (e.g. 'ay' = aa->iy) so `cl -> ay` ('I) never turns into 'ee'!
                             c0, c1 = f_a, min(f_b, f_a + 36)
                         else:
                             mid = (f_a + f_b) // 2
                             c0, c1 = max(f_a, mid - 10), min(f_b, mid + 10)
-                        phone_clips[ph] = (v[c0:c1], f0[c0:c1], rd[c0:c1], sp64[c0:c1], bp5[c0:c1])
-                    elif ph in _act_c and (f_b - f_a) >= 4:
+                        cand_clips.append((ph, (v[c0:c1], f0[c0:c1], rd[c0:c1], sp64[c0:c1], bp5[c0:c1])))
+                        seen_local.add(ph)
+                    elif ph in _act_c_set and (f_b - f_a) >= 4:
                         c1 = min(f_b, f_a + 28)
-                        phone_clips[ph] = (v[f_a:c1], f0[f_a:c1], rd[f_a:c1], sp64[f_a:c1], bp5[f_a:c1])
+                        cand_clips.append((ph, (v[f_a:c1], f0[f_a:c1], rd[f_a:c1], sp64[f_a:c1], bp5[f_a:c1])))
+                        seen_local.add(ph)
 
             if neural_refiner is not None and len(smp_phs) >= 2:
                 smp_bnds = neural_refiner.refine_boundaries(smp_phs, smp_bnds, v, sp64, bp5, hop_size=HOP_SIZE)
@@ -1812,13 +1862,41 @@ def build_r2_std_from_project(
             txtp_b = build_acoustic_txtp_from_wav(txt_b, x, SAMPLE_RATE)
             ld, li, td, ti = pack_lcod72_and_thumb_arrays(v, f0, rd, sp64, bp5)
             llsm_pair = build_llsm_table_from_features(v, f0, rd, sp64, bp5, hop_size=HOP_SIZE, spec_psd_1025=cal_psd) if store_llsm else None
-            group_units.append((str(u_i), txt_b, txtp_b, td, ti, ld, li, llsm_pair))
+            return (u_i, len(v), med_f0_u, smp_phs, cand_clips, (str(u_i), txt_b, txtp_b, td, ti, ld, li, llsm_pair))
+
+        if n_workers > 1 and len(samples) > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as _pool:
+                analyzed_iter = _pool.map(_analyze_one_sample, enumerate(samples))
+                for u_i, n_fr_u, med_f0_u, smp_phs, cand_clips, unit_tup in analyzed_iter:
+                    if u_i > 0 and u_i % 50 == 0:
+                        _log(f"[{raw_gname}] Analyzed {u_i}/{len(samples)} WAV files ...")
+                    total_frames_all += n_fr_u
+                    if med_f0_u is not None:
+                        group_f0_samples.append(med_f0_u)
+                    present_phones.update(smp_phs)
+                    for ph, clip_tup in cand_clips:
+                        if ph not in phone_clips:
+                            phone_clips[ph] = clip_tup
+                    group_units.append(unit_tup)
+        else:
+            for u_i, smp in enumerate(samples):
+                if u_i > 0 and u_i % 50 == 0:
+                    _log(f"[{raw_gname}] Analyzed {u_i}/{len(samples)} WAV files ...")
+                _, n_fr_u, med_f0_u, smp_phs, cand_clips, unit_tup = _analyze_one_sample((u_i, smp))
+                total_frames_all += n_fr_u
+                if med_f0_u is not None:
+                    group_f0_samples.append(med_f0_u)
+                present_phones.update(smp_phs)
+                for ph, clip_tup in cand_clips:
+                    if ph not in phone_clips:
+                        phone_clips[ph] = clip_tup
+                group_units.append(unit_tup)
 
         med_g_f0 = float(np.median(group_f0_samples)) if group_f0_samples else 261.63
 
         # Add complete synthetic cl/br diphone units if missing from the recordings
-        _act_v_cl = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else _DEFAULT_VOWELS))))
-        _act_c_cl = _EN_ARPABET_CONSONANTS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_CONSONANTS if language.lower() == "mandarin" else (_YUE_XSAMPA_CONSONANTS if language.lower() == "cantonese" else (_KO_XSAMPA_CONSONANTS if language.lower() == "korean" else (_ES_XSAMPA_CONSONANTS if language.lower() == "spanish" else _DEFAULT_CONSONANTS))))
+        _act_v_cl = _act_v_tuple
+        _act_c_cl = _act_c_tuple
         extra_units = [] if language.lower() == "mandarin" else build_complete_cl_br_units(present_phones, phone_clips, med_g_f0, start_unit_idx=len(group_units), store_llsm=store_llsm, vowels=_act_v_cl, consonants=_act_c_cl)
         if extra_units:
             _log(f"[{raw_gname}] Added {len(extra_units)} synthetic cl/br units (full vowel + consonant diphone coverage).")
@@ -2169,30 +2247,35 @@ def build_r2_std_from_project(
         g_hz = {i: _pitch_to_hz(pitch_names[i]) for i in pitched_idxs}
         pitched_idxs.sort(key=lambda i: g_hz[i])
 
-        # Decode LCOD72 frames per group and index by phone
-        _, recon_mat = _get_llsm_coder_tables(F_NYQ)
+        # Decode LCOD72 frames per group and index by phone (vectorized batch decoder)
+        recon_mat = r2conv._get_llsm_coder_tables(F_NYQ)["recon_spec64"].astype(np.float64)
         band_c = np.array([0.03, 0.10, 0.21, 0.42, 0.78], dtype=np.float64)
         u_grid = np.linspace(0.0, 1.0, 256, dtype=np.float64)
         vt_idx = np.minimum(np.arange(256) * 4, 1024)
+        _sp_cols = np.concatenate([np.arange(18 + blk * 17, 34 + blk * 17) for blk in range(4)])
+        # Precompute linear interpolation weights from 5 BAP bands to 256 grid points: (5, 256)
+        _bap_w = np.zeros((5, 256), dtype=np.float64)
+        for _bi in range(5):
+            _e = np.zeros(5, dtype=np.float64)
+            _e[_bi] = 1.0
+            _bap_w[_bi] = np.interp(u_grid, band_c, _e)
 
-        def _dec_lcod_row(row_b: bytes):
-            v_flag = row_b[0] > 127
-            rd_val = (struct.unpack_from("<H", row_b, 5)[0] / 65535.0) * 5.0
-            cmin, cmax = struct.unpack_from("<ff", row_b, 7)
-            sp_u8 = np.empty(64, dtype=np.float64)
-            for blk in range(4):
-                off = 17 + blk * 17
-                sp_u8[blk * 16:(blk + 1) * 16] = np.frombuffer(row_b[off + 1:off + 17], dtype=np.uint8)
-            sp64 = cmin + (sp_u8 / 255.0) * (cmax - cmin)
-            bmin, bmax = struct.unpack_from("<ff", row_b, 85)
-            bp_u8 = np.frombuffer(row_b[93:98], dtype=np.uint8).astype(np.float64)
-            bp5 = bmin + (bp_u8 / 255.0) * (bmax - bmin)
+        def _dec_lcod_batch(rows_b: List[bytes]):
+            raw = np.frombuffer(b"".join(rows_b), dtype=np.uint8).reshape(len(rows_b), 98)
+            v_flag = raw[:, 0] > 127
+            rd_val = (np.frombuffer(np.ascontiguousarray(raw[:, 5:7]), dtype="<u2").astype(np.float64) / 65535.0) * 5.0
+            cminmax = np.frombuffer(np.ascontiguousarray(raw[:, 7:15]), dtype="<f4").reshape(-1, 2).astype(np.float64)
+            sp_u8 = raw[:, _sp_cols].astype(np.float64)
+            sp64 = cminmax[:, 0:1] + (sp_u8 / 255.0) * (cminmax[:, 1:2] - cminmax[:, 0:1])
+            bminmax = np.frombuffer(np.ascontiguousarray(raw[:, 85:93]), dtype="<f4").reshape(-1, 2).astype(np.float64)
+            bp_u8 = raw[:, 93:98].astype(np.float64)
+            bp5 = bminmax[:, 0:1] + (bp_u8 / 255.0) * (bminmax[:, 1:2] - bminmax[:, 0:1])
             return v_flag, rd_val, sp64, bp5
 
-        def _dec_vt_psd(sp64, bp5):
-            vt_db = np.clip((sp64 @ recon_mat) * 8.685889638065035, -120.0, 40.0)
-            bap_i = np.interp(u_grid, band_c, bp5)
-            psd_db = np.clip(vt_db[vt_idx] + 20.0 * np.log10(np.clip(bap_i, 0.01, 0.999)), -120.0, 40.0)
+        def _dec_vt_psd_batch(sp64_m: np.ndarray, bp5_m: np.ndarray):
+            vt_db = np.clip((sp64_m @ recon_mat) * 8.685889638065035, -120.0, 40.0)
+            bap_i = np.clip(bp5_m @ _bap_w, 0.01, 0.999)
+            psd_db = np.clip(vt_db[:, vt_idx] + 20.0 * np.log10(bap_i), -120.0, 40.0)
             return vt_db, psd_db
 
         def _parse_txt_spans(txt_b: bytes, n_fr: int):
@@ -2209,8 +2292,8 @@ def build_r2_std_from_project(
                 pos += 11
                 ph = txt_b[pos:pos + plen].decode("utf-8", errors="ignore")
                 pos += plen
-                a = min(n_fr, max(0, int(round(prev_t / (HOP_SIZE / SAMPLE_RATE)))))
-                b = min(n_fr, max(0, int(round(ep / (HOP_SIZE / SAMPLE_RATE)))))
+                a = min(n_fr, max(0, int(round(prev_t / HOP_SIZE))))
+                b = min(n_fr, max(0, int(round(ep / HOP_SIZE))))
                 if fl and b > a and ph not in _DEFAULT_SILENCE_PHONES:
                     spans.append((a, b, ph))
                 prev_t = ep
@@ -2245,17 +2328,16 @@ def build_r2_std_from_project(
                 others = others * 2
             others.sort(key=lambda h: g_hz[h])
 
-            # Sample up to 6,000 frames from group gi for GMM fitting
-            pool_sp = []
+            # Sample up to 6,000 frames from group gi for GMM fitting (batched decode)
+            pool_rows = []
             for ph, spans in by_phone[gi].items():
                 for ui, a, b in spans[::max(1, len(spans) // 8)]:
                     lcod_items = analyzed_groups[gi][2][ui][6]
                     for fi in range(a, b, max(1, (b - a) // 4)):
-                        _, _, sp64, _ = _dec_lcod_row(lcod_items[fi])
-                        pool_sp.append(sp64)
-            if len(pool_sp) < K_CL * 4:
+                        pool_rows.append(lcod_items[fi])
+            if len(pool_rows) < K_CL * 4:
                 continue
-            X = np.asarray(pool_sp, dtype=np.float64)
+            _, _, X, _ = _dec_lcod_batch(pool_rows)
             if len(X) > 6000:
                 X = X[rng.choice(len(X), 6000, replace=False)]
 
@@ -2288,31 +2370,41 @@ def build_r2_std_from_project(
                 if not common_ph:
                     ok_all = False
                     break
-                sums_vt = np.zeros((K_CL, 1025), dtype=np.float64)
-                sums_nm = np.zeros((K_CL, 256), dtype=np.float64)
-                sums_rd = np.zeros(K_CL, dtype=np.float64)
-                mass_v = np.zeros(K_CL, dtype=np.float64)
-                mass_n = np.zeros(K_CL, dtype=np.float64)
-                for _ in range(2500):
-                    ph = common_ph[int(rng.integers(len(common_ph)))]
+                n_pairs = 2500
+                rows_a: List[bytes] = []
+                rows_b: List[bytes] = []
+                grp_a = analyzed_groups[gi][2]
+                grp_b = analyzed_groups[hi][2]
+                ph_picks = rng.integers(len(common_ph), size=n_pairs)
+                q_picks = rng.random(n_pairs)
+                for _pi in range(n_pairs):
+                    ph = common_ph[int(ph_picks[_pi])]
                     la, lb = by_phone[gi][ph], by_phone[hi][ph]
                     ua, fa, fb = la[int(rng.integers(len(la)))]
                     ub, fa2, fb2 = lb[int(rng.integers(len(lb)))]
-                    q = float(rng.random())
+                    q = float(q_picks[_pi])
                     ta = min(fb - 1, fa + int(q * (fb - fa)))
                     tb = min(fb2 - 1, fa2 + int(q * (fb2 - fa2)))
-                    va, rda, spa, bpa = _dec_lcod_row(analyzed_groups[gi][2][ua][6][ta])
-                    vb, rdb, spb, bpb = _dec_lcod_row(analyzed_groups[hi][2][ub][6][tb])
-                    vta, psda = _dec_vt_psd(spa, bpa)
-                    vtb, psdb = _dec_vt_psd(spb, bpb)
-                    gam = _resp(spa[None, :], weights, means, variances)[0]
-                    sums_nm += gam[:, None] * (psdb - psda)
-                    mass_n += gam
-                    if va and vb:
-                        sums_vt += gam[:, None] * (vtb - vta)
-                        rd_d = math.tan(0.3 * math.pi * (max(0.05, min(2.95, rdb)) - 1.5)) - math.tan(0.3 * math.pi * (max(0.05, min(2.95, rda)) - 1.5))
-                        sums_rd += gam * rd_d
-                        mass_v += gam
+                    rows_a.append(grp_a[ua][6][ta])
+                    rows_b.append(grp_b[ub][6][tb])
+                va_m, rda_m, spa_m, bpa_m = _dec_lcod_batch(rows_a)
+                vb_m, rdb_m, spb_m, bpb_m = _dec_lcod_batch(rows_b)
+                vta_m, psda_m = _dec_vt_psd_batch(spa_m, bpa_m)
+                vtb_m, psdb_m = _dec_vt_psd_batch(spb_m, bpb_m)
+                gam_m = _resp(spa_m, weights, means, variances)  # (N, K_CL)
+                sums_nm = gam_m.T @ (psdb_m - psda_m)
+                mass_n = gam_m.sum(axis=0)
+                both_v = va_m & vb_m
+                if np.any(both_v):
+                    gam_v = gam_m[both_v]
+                    sums_vt = gam_v.T @ (vtb_m[both_v] - vta_m[both_v])
+                    rd_d_v = np.tan(0.3 * math.pi * (np.clip(rdb_m[both_v], 0.05, 2.95) - 1.5)) - np.tan(0.3 * math.pi * (np.clip(rda_m[both_v], 0.05, 2.95) - 1.5))
+                    sums_rd = gam_v.T @ rd_d_v
+                    mass_v = gam_v.sum(axis=0)
+                else:
+                    sums_vt = np.zeros((K_CL, 1025), dtype=np.float64)
+                    sums_rd = np.zeros(K_CL, dtype=np.float64)
+                    mass_v = np.zeros(K_CL, dtype=np.float64)
                 vt_d = np.clip(sums_vt / (mass_v + PRIOR)[:, None], -12.0, 12.0)
                 nm_d = np.clip(sums_nm / (mass_n + PRIOR)[:, None], -12.0, 12.0)
                 rd_d_arr = np.clip(sums_rd / (mass_v + PRIOR), -1.5, 1.5)
@@ -2330,9 +2422,9 @@ def build_r2_std_from_project(
                 out_models[gi] = b"".join(parts)
         return out_models
 
-    _learned_gmmpt = _fit_learned_gmmpt_models()
+    _learned_gmmpt = _fit_learned_gmmpt_models() if use_learned_gmmpt else {}
     if _learned_gmmpt:
-        _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s).")
+        _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s) (opt-in).")
     for g_idx, p_name in enumerate(pitch_names):
         g_f0_hz = _pitch_to_hz(p_name)
         pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
@@ -2433,6 +2525,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bld.add_argument("--store-llsm", action="store_true", help="Build full LLSM voicebank (use_enc_only=0, storing <group>/\\xa2/<unit>.llsm + dir_enc_fwd/bwd)")
     p_bld.add_argument("--export-sfpk", action="store_true", help="Also pack output .nofs into a Flat Manager .sfpk installer")
     p_bld.add_argument("--assets-dir", default=None, help="Optional folder with profile.png/background.png/license.txt for --export-sfpk")
+    p_bld.add_argument("--workers", type=int, default=None, help="Worker threads for parallel WAV analysis (default: auto up to 8)")
+    p_bld.add_argument("--learned-gmmpt", action="store_true", help="Experimental: train 8-cluster GMM pitch-transform models instead of physics-calibrated pt_model0")
 
     args = parser.parse_args(argv)
 
@@ -2462,6 +2556,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_samples=args.max_samples,
             voice_colors=[s.strip() for s in args.voice_colors.split(",") if s.strip()] if args.voice_colors else None,
             store_llsm=bool(args.store_llsm),
+            workers=args.workers,
+            use_learned_gmmpt=bool(args.learned_gmmpt),
             progress_cb=lambda m: print(m, flush=True),
         )
         if args.export_sfpk and res.get("status") == "VALID":

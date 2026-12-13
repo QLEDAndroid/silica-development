@@ -260,6 +260,26 @@ pub fn is_silence(ph: &str) -> bool {
     matches!(ph, "sil" | "pau" | "sp" | "R" | "-")
 }
 
+pub fn is_phone_voiced(ph: &str, voiced_map: &HashMap<String, bool>) -> bool {
+    if let Some(&v) = voiced_map.get(ph) {
+        return v;
+    }
+    if is_silence(ph) || matches!(ph, "cl" | "br" | "q" | "?") {
+        return false;
+    }
+    !matches!(
+        ph,
+        "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "kwh"
+            | "ph" | "th" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "tsh`" | "ts`h"
+            | "s" | "sh" | "f" | "fy" | "h" | "hh" | "hy" | "x" | "X" | "s\\" | "s`" | "C" | "S" | "T"
+            | "pf" | "tS" | "tSh" | "tSw" | "p_t" | "t_t" | "k_t" | "s_t"
+            | ":p_}" | ":t_}" | ":k_}" | "p\\" | "k'" | "p'" | "t'" | "h'"
+            | "p." | "ph." | ":p." | "t." | "th." | ":t." | "k." | "kh." | ":k." | "?."
+            | "p\\." | "f." | "T." | "s." | "S." | "s`." | "C." | "x." | "h." | "s\\."
+            | "ts." | "tS." | "ts\\." | "kw." | "kwh." | "tSw." | "k'." | "p'." | "t'." | "h'."
+    )
+}
+
 pub fn evaluate_sample_health(phonemes: &[String], boundaries: &[f64]) -> HealthStatus {
     if boundaries.len() != phonemes.len() + 1 || phonemes.is_empty() {
         return HealthStatus::Warning("Invalid boundary count".to_string());
@@ -687,6 +707,12 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         ("spanish".to_string(), "xsampa".to_string())
     } else if low_l.contains("korean") {
         ("korean".to_string(), "xsampa".to_string())
+    } else if low_l.contains("french") {
+        ("french".to_string(), "xsampa".to_string())
+    } else if low_l.contains("german") {
+        ("german".to_string(), "xsampa".to_string())
+    } else if low_l.contains("portuguese") {
+        ("portuguese".to_string(), "xsampa".to_string())
     } else {
         ("japanese".to_string(), "romaji".to_string())
     };

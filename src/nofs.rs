@@ -470,8 +470,19 @@ pub fn build_group_catalogue(unit_names: &[String]) -> Vec<u8> {
     encode_feff_config(&[FeffRow::StrEntries("entries".into(), unit_names.to_vec())])
 }
 
-pub fn build_pt_model0_stream(native_f0_hz: f32, nyquist_hz: f32) -> Vec<u8> {
-    let f0_ref = native_f0_hz.clamp(60.0, 1200.0);
+pub fn build_pt_model0_stream(native_f0_hz: Option<f32>, nyquist_hz: f32) -> Vec<u8> {
+    let Some(raw_hz) = native_f0_hz.filter(|&hz| (60.0..=1200.0).contains(&hz)) else {
+        // 0-component zero-delta pass-through (1,288 floats) matching Python R2 headroom calibration
+        let mut floats: Vec<f32> = Vec::with_capacity(1288);
+        floats.extend_from_slice(&[0.0, 1.0, 1025.0, 256.0, 0.0, 0.0, 0.0]);
+        floats.resize(floats.len() + 1025 + 256, 0.0);
+        let mut bytes = Vec::with_capacity(floats.len() * 4);
+        for f in floats {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        return bytes;
+    };
+    let f0_ref = raw_hz.clamp(60.0, 1200.0);
     let vt_down = vec![4.5f32; 1025];
     let mut vt_up = Vec::with_capacity(1025);
     for i in 0..1025 {
