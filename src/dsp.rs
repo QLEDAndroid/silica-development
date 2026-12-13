@@ -1109,9 +1109,7 @@ fn analyze_and_pack_unit(
                 sil_mask[fi] = true;
             }
         } else if is_vob_ph(ph.as_str()) {
-            // Acoustic-aware trimObstruentVoicing: preserve genuine low-frequency vocal-fold murmur
-            // (lag-1 autocorrelation r1 > 0.65) on voiced stops/fricatives so cross-group joins like
-            // i -> do never drop into a -45 dB unvoiced hole, while keeping noisy bursts unvoiced.
+            // Trim noisy interior voicing on voiced stops/affricates (SVDBCreator trimObstruentVoicing, Python L471-480)
             if fb - fa <= 4 {
                 for fi in fa..fb {
                     v_mask[fi] = true;
@@ -1131,23 +1129,6 @@ fn analyze_and_pack_unit(
                     let next_v = is_phone_voiced(next_p, voiced_map);
                     if next_v && !is_vob_ph(next_p) {
                         for fi in fb.saturating_sub(2).max(fa)..fb {
-                            v_mask[fi] = true;
-                        }
-                    }
-                }
-                for fi in (fa + 2)..fb.saturating_sub(2) {
-                    let s0 = (fi * HOP_SAMPLES).min(x.len());
-                    let s1 = ((fi + 1) * HOP_SAMPLES).min(x.len());
-                    if s1 > s0 + 4 {
-                        let mut num = 0.0f64;
-                        let mut den = 1e-12f64;
-                        for k in (s0 + 1)..s1 {
-                            let a = x[k] as f64;
-                            let b = x[k - 1] as f64;
-                            num += a * b;
-                            den += a * a;
-                        }
-                        if (num / den) > 0.65 {
                             v_mask[fi] = true;
                         }
                     }
@@ -1575,10 +1556,7 @@ fn analyze_and_pack_unit(
                     }
                 }
                 let amp = lv.clamp(-18.0, 6.0).exp();
-                let b_idx = if bin < 140 { 0 } else if bin < 279 { 1 } else if bin < 465 { 2 } else if bin < 743 { 3 } else { 4 };
-                let bv = bap5_all[fi][b_idx] as f64;
-                let per_w = (1.0 - 0.55 * bv * bv).clamp(0.25, 1.0);
-                hp += amp * amp * per_w;
+                hp += amp * amp;
             }
             let hpwr = 0.5 * hp * (f * 4.0 / SAMPLE_RATE as f64);
             let hdb = 10.0 * (hpwr + 1e-18).log10();
@@ -2098,9 +2076,11 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         if let Some(m) = exp_f0 {
             log(format!("[{gname}] Locked YIN pitch window around group median {m:.1} Hz ({} WAVs via Rayon)", smps.len()));
         }
-        // Keep all Base & Voice Color groups at unified nominal loudness; per-group pt_model
-        // handles exact +/-3.0 dB/oct pitch-shift compensation at synthesis time.
-        let reg_comp_db = 0.0f64;
+        let reg_comp_db = if let Some(m) = exp_f0 {
+            (-1.2 * (m / ref_f0_hz).log2()).clamp(-1.5, 1.5)
+        } else {
+            0.0
+        };
 
         let pitch_mode = cfg.pitch_mode;
         let run_pack = || -> Vec<PackedUnit> {
@@ -2528,10 +2508,10 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         key.extend_from_slice(m_idx.to_string().as_bytes());
         writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
     }
-    for (g_idx, &g_hz) in group_f0s.iter().enumerate() {
+    for g_idx in 0..group_f0s.len() {
         writer.add_plaintext(
             format!("pt_model_{g_idx}").as_bytes(),
-            build_pt_model0_stream(Some(g_hz), F_NYQ),
+            build_pt_model0_stream(None, F_NYQ),
             true,
         );
     }

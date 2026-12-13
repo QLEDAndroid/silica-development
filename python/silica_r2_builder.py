@@ -499,9 +499,8 @@ def analyze_wav_to_features(
             sil_end = max(f0_i, f1_i - 2) if (ph in _DEFAULT_SILENCE_PHONES and si < n_segs - 1) else f1_i
             silence_mask[f0_i:sil_end] = True
         elif ph in _VOICED_OBSTRUENTS:
-            # Acoustic-aware trimObstruentVoicing: preserve genuine low-frequency vocal-fold murmur
-            # (lag-1 autocorrelation r1 > 0.65) on voiced stops/fricatives so cross-group joins like
-            # i -> do never drop into a -45 dB unvoiced hole, while keeping noisy bursts unvoiced.
+            # Trim noisy interior voicing on voiced stops/affricates (matching SVDBCreator
+            # trimObstruentVoicing): keep at most 2 coarticulation frames adjacent to vowels
             if (f1_i - f0_i) <= 4:
                 voiced_gate[f0_i:f1_i] = True
             else:
@@ -509,14 +508,6 @@ def analyze_wav_to_features(
                     voiced_gate[f0_i : min(f1_i, f0_i + 2)] = True
                 if si + 1 < n_segs and _is_phone_voiced(phonemes[si + 1], voiced_map) and phonemes[si + 1] not in _VOICED_OBSTRUENTS:
                     voiced_gate[max(f0_i, f1_i - 2) : f1_i] = True
-                for _fi in range(f0_i + 2, max(f0_i + 2, f1_i - 2)):
-                    _s0 = min(len(x), _fi * HOP_SAMPLES)
-                    _s1 = min(len(x), (_fi + 1) * HOP_SAMPLES)
-                    if _s1 > _s0 + 4:
-                        _seg = x[_s0:_s1].astype(np.float64)
-                        _den = float(np.dot(_seg[1:], _seg[1:])) + 1e-12
-                        if float(np.dot(_seg[1:], _seg[:-1])) / _den > 0.65:
-                            voiced_gate[_fi] = True
         elif _is_phone_voiced(ph, voiced_map):
             voiced_gate[f0_i:f1_i] = True
             # Gentle 15ms (3-frame) anti-click tail before trailing silence ONLY for vowels
@@ -783,9 +774,9 @@ def analyze_wav_to_features(
     recon_spec64 = tabs["recon_spec64"]  # (64, 1025)
     # Bank-adaptive register loudness compensation centered on the bank's own geometric-mean F0
     # (zero net volume drop on ANY voice range: bass, alto, soprano, 1-pitch or multi-pitch!)
-    # Keep all Base & Voice Color groups at unified nominal loudness; per-group pt_model
-    # handles exact +/-3.0 dB/oct pitch-shift compensation at synthesis time.
-    _reg_comp_db = 0.0
+    _ref_f0 = float(ref_f0_hz) if (ref_f0_hz is not None and 65.0 <= ref_f0_hz <= 1050.0) else float(med_f0)
+    _reg_oct = math.log2(max(80.0, float(med_f0)) / max(80.0, _ref_f0))
+    _reg_comp_db = max(-1.5, min(1.5, -1.2 * _reg_oct))
     # Official Dreamtonics R2 STD headroom baseline (-16.4 dB @ -16 dBFS ref -> ~ -23 dBFS RMS / -7 dBFS peak at 0 dB Loudness)
     # Leaves +10..+12 dB clean headroom for heavily tuned Loudness/Tension/Growl SVPs with zero brickwall spikes!
     _all_v_hdb = set(_DEFAULT_VOWELS) | set(_EN_ARPABET_VOWELS) | set(_ZH_XSAMPA_VOWELS) | set(_YUE_XSAMPA_VOWELS) | set(_KO_XSAMPA_VOWELS) | set(_FR_XSAMPA_VOWELS) | set(_DE_XSAMPA_VOWELS) | set(_PT_XSAMPA_VOWELS)
@@ -805,12 +796,7 @@ def analyze_wav_to_features(
         _valid_h = _h_idx <= _nh_arr[:, None]
         _bins_mat = np.clip(np.rint(_h_idx * _f_arr[:, None] / df).astype(np.int32), 0, 1024)
         _amp_sq = amp_v[np.arange(len(v_indices))[:, None], _bins_mat].astype(np.float64) ** 2
-        # Weight harmonic power by periodic energy retention (1 - 0.55 * bap^2) so breathy/Whisper
-        # Voice Colors calibrate at exact loudness parity with Normal/Soft/Shout groups.
-        _b_band = np.digitize(_bins_mat, [140, 279, 465, 743])
-        _b_val = bap5[v_indices[:, None], _b_band].astype(np.float64)
-        _per_w = np.clip(1.0 - 0.55 * (_b_val ** 2), 0.25, 1.0)
-        h_pwr_v = 0.5 * np.sum(np.where(_valid_h, _amp_sq * _per_w, 0.0), axis=1) * (_f_arr * 4.0 / 44100.0)
+        h_pwr_v = 0.5 * np.sum(np.where(_valid_h, _amp_sq, 0.0), axis=1) * (_f_arr * 4.0 / 44100.0)
         hrms_db_v = 10.0 * np.log10(h_pwr_v + 1e-18)
         hrms_np_all[v_indices] = (0.5 * np.log(h_pwr_v + 1e-18)).astype(np.float32)
 
@@ -2457,8 +2443,8 @@ def build_r2_std_from_project(
     if _learned_gmmpt:
         _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s) (opt-in).")
     for g_idx, p_name in enumerate(pitch_names):
-        g_f0_hz = float(f0_by_final_group.get(p_name, _pitch_to_hz(p_name)))
-        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=g_f0_hz, nyquist_hz=F_NYQ)
+        g_f0_hz = _pitch_to_hz(p_name)
+        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
         writer.add_plaintext(f"pt_model_{g_idx}", pt_blob)
 
     # ALWAYS keep neutral zero-output residual generator (`psdres.weights`):
