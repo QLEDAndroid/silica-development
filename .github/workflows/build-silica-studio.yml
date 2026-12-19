@@ -9,10 +9,52 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
+  prepare:
+    name: Cleanup Old Artifacts & Prepare Release
+    runs-on: ubuntu-22.04
+    outputs:
+      release_tag: ${{ steps.rel.outputs.release_tag }}
+    steps:
+      - name: Delete old Actions artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/artifacts" --jq '.artifacts[].id' || true)
+          for id in $ids; do
+            echo "Deleting artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done
+
+      - name: Ensure target GitHub Release exists
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release create "$TAG" --repo "${{ github.repository }}" --title "$TAG" --generate-notes
+            fi
+            echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            TAG="latest-dev"
+            NOTES="Rolling dev build from \`main\` (commit \`${GITHUB_SHA:0:7}\`)."
+            if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release create "$TAG" --repo "${{ github.repository }}" --target main --prerelease --title "Latest Dev Build" --notes "$NOTES"
+            else
+              gh release edit "$TAG" --repo "${{ github.repository }}" --target main --prerelease --notes "$NOTES"
+            fi
+            echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
   build-windows:
     name: Windows x64 (.exe + CLI/MCP Addon)
+    needs: prepare
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -32,82 +74,40 @@ jobs:
       - name: Build Silica CLI & MCP Addon (Release)
         run: cargo build --release --bin silica-cli
 
-      - name: Stage Core GUI App
+      - name: Stage & Zip Windows Packages
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/Silica-Creator | Out-Null
           Copy-Item target/release/silica-studio.exe dist/Silica-Creator/Silica-Creator.exe
           if (Test-Path README.md) { Copy-Item README.md dist/Silica-Creator/ }
 
-      - name: Stage CLI & MCP Addon
-        shell: pwsh
-        run: |
           New-Item -ItemType Directory -Force -Path dist-cli-mcp/Silica-CLI-MCP | Out-Null
           Copy-Item target/release/silica-cli.exe dist-cli-mcp/Silica-CLI-MCP/
           if (Test-Path addons/silica-cli-mcp) { Copy-Item -Recurse addons/silica-cli-mcp/* dist-cli-mcp/Silica-CLI-MCP/ }
 
-      - name: Stage External Importers Addon
-        shell: pwsh
-        run: |
           New-Item -ItemType Directory -Force -Path dist-addon/addons | Out-Null
           if (Test-Path addons/silica-importers) { Copy-Item -Recurse addons/silica-importers dist-addon/addons/silica-importers }
           if (Test-Path addons/silica-preview) { Copy-Item -Recurse addons/silica-preview dist-addon/addons/silica-preview }
 
-      - name: Package Windows Zips
-        shell: pwsh
-        run: |
           Compress-Archive -Path dist/Silica-Creator/* -DestinationPath Silica-Creator-Windows-x64.zip -Force
           Compress-Archive -Path dist-cli-mcp/Silica-CLI-MCP/* -DestinationPath Silica-CLI-MCP-Addon-Windows-x64.zip -Force
           Compress-Archive -Path dist-addon/addons -DestinationPath Silica-Importers-Addon.zip -Force
 
-      - name: Upload Windows Core App Artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: Silica-Creator-Windows-x64
-          path: dist/Silica-Creator
-          retention-days: 3
-
-      - name: Upload Windows CLI & MCP Addon Artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: Silica-CLI-MCP-Addon-Windows-x64
-          path: dist-cli-mcp/Silica-CLI-MCP
-          retention-days: 3
-
-      - name: Upload External Importers Addon Artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: Silica-Importers-Addon
-          path: dist-addon/addons
-          retention-days: 3
-
-      - name: Upload Rolling Build to GitHub Releases (Bypasses Artifact Quota)
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest-build
-          name: Latest Main Build
-          prerelease: true
-          make_latest: false
-          files: |
-            Silica-Creator-Windows-x64.zip
-            Silica-CLI-MCP-Addon-Windows-x64.zip
-            Silica-Importers-Addon.zip
-
-      - name: Upload Release Assets on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            Silica-Creator-Windows-x64.zip
-            Silica-CLI-MCP-Addon-Windows-x64.zip
-            Silica-Importers-Addon.zip
+      - name: Upload Windows Zips to GitHub Release
+        if: needs.prepare.outputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.prepare.outputs.release_tag }}" `
+            Silica-Creator-Windows-x64.zip `
+            Silica-CLI-MCP-Addon-Windows-x64.zip `
+            Silica-Importers-Addon.zip `
+            --repo "${{ github.repository }}" --clobber
 
   build-linux:
     name: Linux x64 (App + CLI/MCP Addon)
+    needs: prepare
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -116,7 +116,7 @@ jobs:
       - name: Install Linux audio & GUI dev libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev zip
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -130,40 +130,20 @@ jobs:
       - name: Build Silica CLI & MCP Addon (Release)
         run: cargo build --release --bin silica-cli
 
-      - name: Stage Linux Core App & CLI/MCP Addon
+      - name: Stage & Zip Linux Packages
         run: |
           mkdir -p dist-linux/Silica-Creator dist-linux-cli/Silica-CLI-MCP
           cp target/release/silica-studio dist-linux/Silica-Creator/silica-creator
           [ -f README.md ] && cp README.md dist-linux/Silica-Creator/ || true
           cp target/release/silica-cli dist-linux-cli/Silica-CLI-MCP/
           [ -d addons/silica-cli-mcp ] && cp -r addons/silica-cli-mcp/* dist-linux-cli/Silica-CLI-MCP/ || true
-          (cd dist-linux/Silica-Creator && zip -r ../../Silica-Creator-Linux-x64.zip .)
-          (cd dist-linux-cli/Silica-CLI-MCP && zip -r ../../Silica-CLI-MCP-Addon-Linux-x64.zip .)
 
-      - name: Upload Linux Core App Artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: Silica-Creator-Linux-x64
-          path: dist-linux/Silica-Creator
-          retention-days: 3
+          (cd dist-linux/Silica-Creator && zip -r "$GITHUB_WORKSPACE/Silica-Creator-Linux-x64.zip" .)
+          (cd dist-linux-cli/Silica-CLI-MCP && zip -r "$GITHUB_WORKSPACE/Silica-CLI-MCP-Addon-Linux-x64.zip" .)
 
-      - name: Upload Linux CLI & MCP Addon Artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: Silica-CLI-MCP-Addon-Linux-x64
-          path: dist-linux-cli/Silica-CLI-MCP
-          retention-days: 3
-
-      - name: Upload Rolling Linux Build to GitHub Releases
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest-build
-          name: Latest Main Build
-          prerelease: true
-          make_latest: false
-          files: |
-            Silica-Creator-Linux-x64.zip
-            Silica-CLI-MCP-Addon-Linux-x64.zip
+      - name: Upload Linux Zips to GitHub Release
+        if: needs.prepare.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.prepare.outputs.release_tag }}"             Silica-Creator-Linux-x64.zip             Silica-CLI-MCP-Addon-Linux-x64.zip             --repo "${{ github.repository }}" --clobber
