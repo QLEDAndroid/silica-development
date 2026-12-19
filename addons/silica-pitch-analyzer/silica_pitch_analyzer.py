@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
 import sys
 import wave
@@ -120,17 +121,15 @@ def track_f0_swiftf0(samples: List[float], sr: int) -> Optional[List[float]]:
 
 def track_f0_yin_pure_python(samples: List[float], sr: int) -> List[float]:
     """Zero-dependency YIN pitch estimator (downsampled to ~11 kHz for fast analysis)."""
-    # Cap analysis to first 30s to keep UI instant
     max_samples = min(len(samples), sr * 30)
-    # Decimate to ~11025 Hz
     decim = max(1, int(round(sr / 11025.0)))
     ds = samples[:max_samples:decim]
     ds_sr = sr / float(decim)
 
-    frame_len = int(round(0.040 * ds_sr))  # 40 ms window
-    hop = int(round(0.020 * ds_sr))        # 20 ms hop
-    tau_min = max(2, int(ds_sr / 950.0))   # ~B5
-    tau_max = min(frame_len // 2, int(ds_sr / 70.0))  # ~C#2
+    frame_len = int(round(0.040 * ds_sr))
+    hop = int(round(0.020 * ds_sr))
+    tau_min = max(2, int(ds_sr / 950.0))
+    tau_max = min(frame_len // 2, int(ds_sr / 70.0))
 
     voiced_hz: List[float] = []
     if len(ds) < frame_len + 1 or tau_max <= tau_min:
@@ -142,7 +141,6 @@ def track_f0_yin_pure_python(samples: List[float], sr: int) -> List[float]:
         if rms < 0.015:
             continue
 
-        # YIN difference function & cumulative mean normalized difference
         diff = [0.0] * (tau_max + 1)
         n_half = frame_len - tau_max
         for tau in range(1, tau_max + 1):
@@ -158,7 +156,6 @@ def track_f0_yin_pure_python(samples: List[float], sr: int) -> List[float]:
             running += diff[tau]
             cmnd[tau] = (diff[tau] * tau / running) if running > 1e-12 else 1.0
 
-        # Find first local minimum below threshold
         thresh = 0.18
         best_tau = -1
         for tau in range(tau_min, tau_max):
@@ -169,7 +166,6 @@ def track_f0_yin_pure_python(samples: List[float], sr: int) -> List[float]:
                 break
 
         if best_tau > 0:
-            # Parabolic interpolation around best_tau
             if 1 < best_tau < tau_max:
                 s0, s1, s2 = cmnd[best_tau - 1], cmnd[best_tau], cmnd[best_tau + 1]
                 denom = 2.0 * (2.0 * s1 - s2 - s0)
@@ -206,11 +202,10 @@ def analyze_sample(wav_path: Path) -> dict:
 
     if len(voiced_hz) < 8:
         raise ValueError(
-            "Not enough pitched singing detected. Record or load a 5–15 second clear singing sample."
+            "Not enough pitched singing detected. Load a 5–15 second clear singing sample."
         )
 
     midis = sorted(hz_to_midi(hz) for hz in voiced_hz)
-    # Trim extreme 5% outliers
     lo_cut = max(0, int(len(midis) * 0.05))
     hi_cut = max(lo_cut + 1, int(len(midis) * 0.95))
     core = midis[lo_cut:hi_cut]
@@ -223,7 +218,6 @@ def analyze_sample(wav_path: Path) -> dict:
     p82 = int(round(percentile(core, 0.82)))
     p90 = int(round(percentile(core, 0.90)))
 
-    # Ensure sensible minimum spacing for multi-pitch sets
     rec_1 = [midi_to_note_name(p50)]
 
     m2_lo, m2_hi = p25, p75
@@ -265,63 +259,153 @@ def save_recommendation(data: dict, selected: List[str]) -> Path:
     return RECOMMENDATION_FILE
 
 
-def launch_gui() -> None:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+def _apply_windows_polish(root) -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        hwnd_con = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd_con:
+            ctypes.windll.user32.ShowWindow(hwnd_con, 0)
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+            )
+    except Exception:
+        pass
 
+
+def launch_gui() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    # Silica Creator native dark palette
     BG = "#191919"
-    PANEL = "#242424"
-    ENTRY_BG = "#141414"
+    SURFACE = "#222222"
+    INPUT_BG = "#151515"
+    CARD_BG = "#1B1B1B"
+    CARD_SEL = "#1E3323"
+    BORDER = "#333333"
+    BTN_BG = "#2D2D2D"
+    BTN_HOVER = "#3A3A3A"
+    PRIMARY = "#2E623B"
+    PRIMARY_HOVER = "#397848"
+    MINT = "#90EE91"
     FG = "#ECECEC"
-    MUTED = "#A0A0A0"
-    ACCENT = "#90EE91"
+    MUTED = "#9A9A9A"
 
     root = tk.Tk()
     root.title("Silica Creator — Pitch Register Analyzer")
-    root.geometry("540x430")
     root.configure(bg=BG)
     root.resizable(False, False)
+    _apply_windows_polish(root)
 
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure("TFrame", background=PANEL)
-    style.configure("TLabel", background=PANEL, foreground=FG, font=("Segoe UI", 10))
-    style.configure("Title.TLabel", background=PANEL, foreground=FG, font=("Segoe UI", 12, "bold"))
-    style.configure("Accent.TLabel", background=PANEL, foreground=ACCENT, font=("Segoe UI", 11, "bold"))
-    style.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=("Segoe UI", 9))
-    style.configure("TRadiobutton", background=PANEL, foreground=FG, font=("Segoe UI", 10))
-    style.configure("TEntry", fieldbackground=ENTRY_BG, foreground=FG)
+    def make_btn(parent, text, cmd, primary=False, padx=12, pady=6):
+        bg = PRIMARY if primary else BTN_BG
+        hov = PRIMARY_HOVER if primary else BTN_HOVER
+        fg = "#F2FFF2" if primary else FG
+        fnt = ("Segoe UI", 10, "bold") if primary else ("Segoe UI", 9)
+        b = tk.Button(
+            parent,
+            text=text,
+            command=cmd,
+            bg=bg,
+            fg=fg,
+            activebackground=hov,
+            activeforeground=fg,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=fnt,
+            padx=padx,
+            pady=pady,
+        )
+        b.bind("<Enter>", lambda _: b.config(bg=hov))
+        b.bind("<Leave>", lambda _: b.config(bg=bg))
+        return b
 
-    card = ttk.Frame(root, padding=18)
-    card.pack(fill="both", expand=True, padx=14, pady=14)
+    outer = tk.Frame(root, bg=BG, padx=18, pady=16)
+    outer.pack(fill="both", expand=True)
 
-    ttk.Label(card, text="Pitch Register Analyzer", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-    ttk.Label(
-        card,
-        text="Load a 5–15 second singing sample (WAV) to find your comfortable vocal range and recommended recording pitches.",
-        style="Muted.TLabel",
-        wraplength=475,
-    ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 12))
+    # Header
+    tk.Label(
+        outer, text="Pitch Register Analyzer", bg=BG, fg=FG, font=("Segoe UI", 14, "bold")
+    ).pack(anchor="w")
+    tk.Label(
+        outer,
+        text="Analyze a 5–15s singing WAV to find your comfortable vocal range and sweet-spot pitches.",
+        bg=BG, fg=MUTED, font=("Segoe UI", 9),
+    ).pack(anchor="w", pady=(2, 12))
+
+    # Main surface card
+    card_border = tk.Frame(outer, bg=BORDER, padx=1, pady=1)
+    card_border.pack(fill="both", expand=True)
+    card = tk.Frame(card_border, bg=SURFACE, padx=18, pady=16)
+    card.pack(fill="both", expand=True)
+
+    # WAV input row
+    row_in = tk.Frame(card, bg=SURFACE)
+    row_in.pack(fill="x", pady=(0, 12))
+    tk.Label(row_in, text="Sample WAV", bg=SURFACE, fg="#D8D8D8", font=("Segoe UI", 9)).pack(
+        side="left", padx=(0, 10)
+    )
 
     wav_var = tk.StringVar(value="")
-    ttk.Label(card, text="Sample WAV:").grid(row=2, column=0, sticky="w", padx=(0, 8))
-    ttk.Entry(card, textvariable=wav_var).grid(row=2, column=1, sticky="ew")
+    ewrap = tk.Frame(row_in, bg=BORDER, padx=1, pady=1)
+    ewrap.pack(side="left", fill="x", expand=True)
+    entry = tk.Entry(
+        ewrap,
+        textvariable=wav_var,
+        bg=INPUT_BG,
+        fg=FG,
+        insertbackground=MINT,
+        selectbackground=PRIMARY,
+        selectforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 10),
+    )
+    entry.pack(fill="both", expand=True, ipady=4, ipadx=6)
+    entry.bind("<FocusIn>", lambda _: ewrap.config(bg=PRIMARY))
+    entry.bind("<FocusOut>", lambda _: ewrap.config(bg=BORDER))
 
     def browse_wav():
         f = filedialog.askopenfilename(title="Select Singing Sample WAV", filetypes=[("WAV Audio", "*.wav")])
         if f:
             wav_var.set(f)
 
-    tk.Button(card, text="Browse...", command=browse_wav, bg="#333333", fg=FG, relief="flat", padx=10).grid(
-        row=2, column=2, padx=(8, 0), sticky="ew"
-    )
+    make_btn(row_in, "Browse...", browse_wav, padx=12, pady=5).pack(side="left", padx=(8, 0))
 
     result_state = {"data": None}
-    summary_var = tk.StringVar(value="No sample analyzed yet.")
-    choice_var = tk.StringVar(value="3")
-    opt1_var = tk.StringVar(value="1-Pitch (Fast):  —")
-    opt2_var = tk.StringVar(value="2-Pitch (Balanced):  —")
-    opt3_var = tk.StringVar(value="3-Pitch (Full Range):  —")
+    selected_tier = {"key": "3"}
+    summary_var = tk.StringVar(value="Load a singing WAV and click Analyze.")
+
+    tier_defs = [
+        ("1", "1-Pitch  •  Fast", "Single core pitch for quick recording"),
+        ("2", "2-Pitch  •  Balanced", "Low & high registers for natural range"),
+        ("3", "3-Pitch  •  Full Range", "Low, center, and high sweet spots"),
+    ]
+    tier_widgets = {}
+
+    def select_tier(k: str):
+        selected_tier["key"] = k
+        for tk_key, (bdr, inner, title_l, desc_l, pitch_l) in tier_widgets.items():
+            is_sel = tk_key == k
+            bg_c = CARD_SEL if is_sel else CARD_BG
+            bdr.config(bg=MINT if is_sel else BORDER)
+            inner.config(bg=bg_c)
+            title_l.config(bg=bg_c, fg=MINT if is_sel else FG)
+            desc_l.config(bg=bg_c, fg="#B5D6B7" if is_sel else MUTED)
+            pitch_l.config(bg=bg_c, fg=MINT if is_sel else "#C8C8C8")
 
     def do_analyze():
         p = wav_var.get().strip()
@@ -332,79 +416,93 @@ def launch_gui() -> None:
             res = analyze_sample(Path(p))
             result_state["data"] = res
             summary_var.set(
-                f"Range: {res['voice_range']}  •  Center: {res['center']}  •  Engine: {res['engine']}"
+                f"Range: {res['voice_range']}   •   Center: {res['center']}   •   Engine: {res['engine']}"
             )
-            opt1_var.set(f"1-Pitch (Fast):  {', '.join(res['recommended_1'])}")
-            opt2_var.set(f"2-Pitch (Balanced):  {', '.join(res['recommended_2'])}")
-            opt3_var.set(f"3-Pitch (Full Range):  {', '.join(res['recommended_3'])}")
+            tier_widgets["1"][4].config(text=", ".join(res["recommended_1"]))
+            tier_widgets["2"][4].config(text=", ".join(res["recommended_2"]))
+            tier_widgets["3"][4].config(text=", ".join(res["recommended_3"]))
             if res["span_semitones"] >= 9:
-                choice_var.set("3")
+                select_tier("3")
             elif res["span_semitones"] >= 5:
-                choice_var.set("2")
+                select_tier("2")
             else:
-                choice_var.set("1")
+                select_tier("1")
         except Exception as e:
             messagebox.showerror("Analysis Error", str(e))
 
-    tk.Button(
-        card,
-        text="Analyze Singing Sample",
-        command=do_analyze,
-        bg="#353535",
-        fg=FG,
-        font=("Segoe UI", 10, "bold"),
-        relief="flat",
-        pady=7,
-    ).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 14))
+    make_btn(card, "Analyze Singing Sample", do_analyze, primary=False, pady=8).pack(fill="x", pady=(0, 14))
 
-    ttk.Label(card, textvariable=summary_var, style="Accent.TLabel").grid(
-        row=4, column=0, columnspan=3, sticky="w", pady=(0, 8)
-    )
+    # Summary pill
+    summary_bar = tk.Frame(card, bg=INPUT_BG, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+    summary_bar.pack(fill="x", pady=(0, 12))
+    tk.Label(
+        summary_bar, textvariable=summary_var, bg=INPUT_BG, fg=MINT, font=("Segoe UI", 10, "bold")
+    ).pack(anchor="w")
 
-    ttk.Radiobutton(card, textvariable=opt1_var, variable=choice_var, value="1").grid(
-        row=5, column=0, columnspan=3, sticky="w", pady=3
-    )
-    ttk.Radiobutton(card, textvariable=opt2_var, variable=choice_var, value="2").grid(
-        row=6, column=0, columnspan=3, sticky="w", pady=3
-    )
-    ttk.Radiobutton(card, textvariable=opt3_var, variable=choice_var, value="3").grid(
-        row=7, column=0, columnspan=3, sticky="w", pady=3
-    )
+    # Clickable recommendation tier cards (replaces ugly radiobuttons)
+    for k, title, desc in tier_defs:
+        bdr = tk.Frame(card, bg=BORDER, padx=1, pady=1, cursor="hand2")
+        bdr.pack(fill="x", pady=4)
+        inner = tk.Frame(bdr, bg=CARD_BG, padx=12, pady=9, cursor="hand2")
+        inner.pack(fill="x")
+
+        left = tk.Frame(inner, bg=CARD_BG, cursor="hand2")
+        left.pack(side="left", fill="x", expand=True)
+        title_l = tk.Label(left, text=title, bg=CARD_BG, fg=FG, font=("Segoe UI", 10, "bold"), anchor="w", cursor="hand2")
+        title_l.pack(anchor="w")
+        desc_l = tk.Label(left, text=desc, bg=CARD_BG, fg=MUTED, font=("Segoe UI", 8), anchor="w", cursor="hand2")
+        desc_l.pack(anchor="w")
+
+        pitch_l = tk.Label(inner, text="—", bg=CARD_BG, fg="#C8C8C8", font=("Consolas", 11, "bold"), cursor="hand2")
+        pitch_l.pack(side="right", padx=(10, 0))
+
+        # Keep left frame bg synced on select
+        tier_widgets[k] = (bdr, inner, title_l, desc_l, pitch_l)
+        for w in (bdr, inner, left, title_l, desc_l, pitch_l):
+            w.bind("<Button-1>", lambda _e, key=k: select_tier(key))
+
+    # Also sync the inner `left` sub-frame color inside select_tier
+    orig_select = select_tier
+
+    def select_tier_full(k: str):
+        orig_select(k)
+        for tk_key, (_bdr, inner, title_l, _desc_l, _pitch_l) in tier_widgets.items():
+            title_l.master.config(bg=inner.cget("bg"))
+
+    select_tier = select_tier_full
+    for k, (bdr, inner, title_l, desc_l, pitch_l) in tier_widgets.items():
+        for w in (bdr, inner, title_l.master, title_l, desc_l, pitch_l):
+            w.bind("<Button-1>", lambda _e, key=k: select_tier(key))
+    select_tier("3")
 
     def do_save():
         res = result_state["data"]
         if not res:
             messagebox.showwarning("Analyze First", "Analyze a singing sample before saving recommendations.")
             return
-        key = f"recommended_{choice_var.get()}"
-        selected = res[key]
-        out = save_recommendation(res, selected)
+        selected = res[f"recommended_{selected_tier['key']}"]
+        save_recommendation(res, selected)
         messagebox.showinfo(
             "Recommendation Saved",
             f"Saved recommended pitches: {', '.join(selected)}\n\n"
             f"Both Recording Mode (Pitch dropdown) and Guide Audio Generator will now "
-            f"highlight these pitches while keeping all pitches freely selectable.\n\n({out})",
+            f"highlight these pitches while keeping all pitches freely selectable.",
         )
 
-    tk.Button(
+    make_btn(card, "Save as Silica Recommended Pitches", do_save, primary=True, pady=9).pack(
+        fill="x", pady=(14, 8)
+    )
+    tk.Label(
         card,
-        text="Save as Silica Recommended Pitches",
-        command=do_save,
-        bg=ACCENT,
-        fg="#141414",
-        font=("Segoe UI", 10, "bold"),
-        relief="flat",
-        pady=9,
-    ).grid(row=8, column=0, columnspan=3, sticky="ew", pady=(18, 6))
+        text="Recommendations are advisory — you can always pick any pitch in Recording Mode or Guide Generator.",
+        bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=480, justify="left",
+    ).pack(anchor="w")
 
-    ttk.Label(
-        card,
-        text="Recommendations are advisory — you can always choose any pitch in Recording Mode or Guide Generator.",
-        style="Muted.TLabel",
-        wraplength=475,
-    ).grid(row=9, column=0, columnspan=3, sticky="w")
-
-    card.columnconfigure(1, weight=1)
+    root.update_idletasks()
+    w = max(550, root.winfo_reqwidth())
+    h = root.winfo_reqheight()
+    root.geometry(f"{w}x{h}")
+    _apply_windows_polish(root)
     root.mainloop()
 
 

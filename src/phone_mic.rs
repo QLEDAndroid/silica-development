@@ -223,17 +223,65 @@ impl PhoneUsbBridge {
             }
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")
+        // Bind IPv4 loopback first, then also bind IPv6 loopback on the same port
+        // so Windows adb reverse works whether adb resolves localhost to 127.0.0.1 or ::1.
+        let listener_v4 = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind local USB mic server: {e}"))?;
-        let port = listener
+        let port = listener_v4
             .local_addr()
             .map_err(|e| format!("Failed to read local server port: {e}"))?
             .port();
-        listener
+        listener_v4
             .set_nonblocking(true)
-            .map_err(|e| format!("Failed to configure listener: {e}"))?;
+            .map_err(|e| format!("Failed to configure IPv4 listener: {e}"))?;
 
-        // Set up USB reverse tunnel: phone localhost:<port> -> desktop 127.0.0.1:<port>
+        let listener_v6 = TcpListener::bind(format!("[::1]:{port}")).ok();
+        if let Some(ref l6) = listener_v6 {
+            let _ = l6.set_nonblocking(true);
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(false));
+
+        let stop_t = stop_flag.clone();
+        let conn_t = connected.clone();
+        let sr_t = sample_rate.clone();
+
+        // Start accept loop BEFORE launching the browser on the phone so connections
+        // are accepted immediately, and handle each TCP socket on its own thread.
+        let worker = thread::spawn(move || {
+            let mut listeners: Vec<TcpListener> = vec![listener_v4];
+            if let Some(l6) = listener_v6 {
+                listeners.push(l6);
+            }
+            while !stop_t.load(Ordering::Relaxed) {
+                let mut accepted_any = false;
+                for l in &listeners {
+                    if let Ok((stream, _)) = l.accept() {
+                        accepted_any = true;
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.set_nodelay(true);
+                        let st = stop_t.clone();
+                        let cn = conn_t.clone();
+                        let cap = capturing.clone();
+                        let buf = captured_buf.clone();
+                        let met = meter_state.clone();
+                        let mon = monitor_ring.clone();
+                        let men = monitor_enabled.clone();
+                        let sr = sr_t.clone();
+                        thread::spawn(move || {
+                            handle_client(stream, &st, &cn, &cap, &buf, &met, &mon, &men, &sr);
+                        });
+                    }
+                }
+                if !accepted_any {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        });
+
+        // Set up USB reverse tunnel: phone localhost:<port> -> desktop localhost:<port>
         let mut rev = new_cmd(&adb_bin);
         if let Some(ref s) = target_serial {
             rev.args(["-s", s]);
@@ -246,6 +294,9 @@ impl PhoneUsbBridge {
             let err = String::from_utf8_lossy(&rev_out.stderr);
             return Err(format!("adb reverse failed: {}", err.trim()));
         }
+
+        // Give adbd a brief moment to open the phone-side loopback socket before opening Chrome
+        thread::sleep(Duration::from_millis(150));
 
         // Open the built-in localhost USB mic page in Android's browser (zero app install)
         let url = format!("http://127.0.0.1:{port}/");
@@ -264,42 +315,6 @@ impl PhoneUsbBridge {
                 &url,
             ])
             .output();
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let connected = Arc::new(AtomicBool::new(false));
-
-        let stop_t = stop_flag.clone();
-        let conn_t = connected.clone();
-        let sr_t = sample_rate.clone();
-
-        let worker = thread::spawn(move || {
-            while !stop_t.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let _ = stream.set_nodelay(true);
-                        handle_client(
-                            stream,
-                            &stop_t,
-                            &conn_t,
-                            &capturing,
-                            &captured_buf,
-                            &meter_state,
-                            &monitor_ring,
-                            &monitor_enabled,
-                            &sr_t,
-                        );
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
-        });
 
         Ok(Self {
             adb_bin,
