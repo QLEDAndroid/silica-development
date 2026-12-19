@@ -179,6 +179,28 @@ pub struct ReclistEntry {
     pub phonemes: Vec<String>,
 }
 
+impl ReclistEntry {
+    pub fn syllable_tokens(&self) -> Vec<String> {
+        let toks: Vec<String> = self
+            .name
+            .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if !toks.is_empty() {
+            toks
+        } else if !self.phonemes.is_empty() {
+            self.phonemes.clone()
+        } else {
+            vec![self.name.clone()]
+        }
+    }
+
+    pub fn syllable_count(&self) -> usize {
+        self.syllable_tokens().len().clamp(4, 16)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReclistPack {
     pub name: String,
@@ -545,8 +567,8 @@ pub fn mix_metronome(buf: &mut [f32], sr: u32, bpm: f32, beats: usize, gain: f32
     let click_len = (0.040 * sr as f32) as usize;
     for b in 0..beats {
         let start_idx = ((b as f32 * beat_sec) * sr as f32) as usize;
-        let is_downbeat = b % 4 == 0;
-        let freq = if is_downbeat { 1120.0_f32 } else { 780.0_f32 };
+        let is_downbeat = b == 0 || b == 4;
+        let freq = if is_downbeat { 1180.0_f32 } else { 800.0_f32 };
         for i in 0..click_len {
             let pos = start_idx + i;
             if pos >= buf.len() {
@@ -580,24 +602,27 @@ pub fn synth_pitch_tone(hz: f32, dur_sec: f32, sr: u32, gain: f32) -> Vec<f32> {
     out
 }
 
-/// Generates a complete built-in Auto-BGM buffer (4-beat count-in + 4-beat singing phrase).
+/// Generates a complete built-in Auto-BGM buffer (4-beat count-in + syllable-matched singing phrase + 1 sustain beat).
 pub fn build_builtin_bgm(
     pitch_hz: f32,
     bpm: f32,
     metronome: bool,
+    syllable_beats: usize,
     sr: u32,
     bgm_gain: f32,
 ) -> (Vec<f32>, f64, f64, f64) {
     let beat_sec = 60.0 / bpm.clamp(60.0, 200.0) as f64;
-    let count_in_sec = beat_sec * 4.0;
-    let sing_sec = beat_sec * 4.0;
-    let total_sec = count_in_sec + sing_sec + 0.35; // +350ms safe tail
+    let count_in_beats = 4usize;
+    let sing_beats = syllable_beats.clamp(4, 16) + 1; // 1 beat per syllable + 1 full sustain/release beat
+    let count_in_sec = beat_sec * count_in_beats as f64;
+    let sing_sec = beat_sec * sing_beats as f64;
+    let total_sec = count_in_sec + sing_sec + 0.40; // +400ms safe tail
     let total_samples = (total_sec * sr as f64).round() as usize;
     let mut buf = vec![0.0_f32; total_samples];
 
-    // Soft pitch drone during the singing bar (+ gentle 1-beat lead cue on beat 4)
-    let tone_start = ((beat_sec * 3.0) * sr as f64) as usize;
-    let tone_dur = (beat_sec * 5.0) as f32;
+    // Soft pitch drone starting 1 beat before singing through the entire phrase
+    let tone_start = ((beat_sec * (count_in_beats - 1) as f64) * sr as f64) as usize;
+    let tone_dur = (beat_sec * (sing_beats + 1) as f64) as f32;
     let tone = synth_pitch_tone(pitch_hz, tone_dur, sr, bgm_gain * 0.45);
     for (i, &s) in tone.iter().enumerate() {
         if tone_start + i < buf.len() {
@@ -606,7 +631,7 @@ pub fn build_builtin_bgm(
     }
 
     if metronome {
-        mix_metronome(&mut buf, sr, bpm, 8, bgm_gain * 0.75);
+        mix_metronome(&mut buf, sr, bpm, count_in_beats + sing_beats, bgm_gain * 0.75);
     }
 
     (buf, count_in_sec, count_in_sec + sing_sec, total_sec)
@@ -828,9 +853,30 @@ pub struct LiveMeterSnapshot {
 
 struct LiveMonitorSource {
     ring: Arc<Mutex<VecDeque<f32>>>,
-    sample_rate: u32,
+    local_buf: VecDeque<f32>,
+    sample_rate: Arc<AtomicU32>,
     enabled: Arc<AtomicBool>,
     gain: Arc<Mutex<f32>>,
+    cached_gain: f32,
+}
+
+impl LiveMonitorSource {
+    fn new(
+        ring: Arc<Mutex<VecDeque<f32>>>,
+        sample_rate: Arc<AtomicU32>,
+        enabled: Arc<AtomicBool>,
+        gain: Arc<Mutex<f32>>,
+    ) -> Self {
+        let g = gain.lock().map(|v| *v).unwrap_or(0.8_f32);
+        Self {
+            ring,
+            local_buf: VecDeque::with_capacity(512),
+            sample_rate,
+            enabled,
+            gain,
+            cached_gain: g,
+        }
+    }
 }
 
 impl Iterator for LiveMonitorSource {
@@ -838,31 +884,40 @@ impl Iterator for LiveMonitorSource {
 
     fn next(&mut self) -> Option<f32> {
         if !self.enabled.load(Ordering::Relaxed) {
+            self.local_buf.clear();
             if let Ok(mut q) = self.ring.try_lock() {
                 q.clear();
             }
-            return Some(0.0);
+            return Some(0.0_f32);
         }
-        let g = self.gain.try_lock().map(|v| *v).unwrap_or(0.8);
-        let sample = self
-            .ring
-            .try_lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
-            .unwrap_or(0.0);
-        Some((sample * g).clamp(-0.98, 0.98))
+        if self.local_buf.is_empty() {
+            if let Ok(g) = self.gain.try_lock() {
+                self.cached_gain = *g;
+            }
+            if let Ok(mut q) = self.ring.lock() {
+                let take_n = q.len().min(256);
+                for _ in 0..take_n {
+                    if let Some(s) = q.pop_front() {
+                        self.local_buf.push_back(s);
+                    }
+                }
+            }
+        }
+        let sample = self.local_buf.pop_front().unwrap_or(0.0_f32);
+        Some((sample * self.cached_gain).clamp(-0.98_f32, 0.98_f32))
     }
 }
 
 impl Source for LiveMonitorSource {
     fn current_frame_len(&self) -> Option<usize> {
-        None
+        // Re-check dynamic sample rate every 1024 samples so USB phone SR:48000 updates seamlessly
+        Some(1024)
     }
     fn channels(&self) -> u16 {
         1
     }
     fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.sample_rate.load(Ordering::Relaxed).max(8000)
     }
     fn total_duration(&self) -> Option<Duration> {
         None
@@ -886,6 +941,7 @@ pub struct RecorderEngine {
     // Playback / Guide BGM + Live Voice Monitor output
     _out_stream: Option<OutputStream>,
     out_handle: Option<OutputStreamHandle>,
+    pub active_output_device: Option<String>,
     bgm_sink: Option<Sink>,
     monitor_sink: Option<Sink>,
 
@@ -923,6 +979,7 @@ impl RecorderEngine {
             active_input_device: "System Default".to_string(),
             _out_stream: out_stream,
             out_handle,
+            active_output_device: None,
             bgm_sink: None,
             monitor_sink: None,
             capturing: Arc::new(AtomicBool::new(false)),
@@ -933,7 +990,7 @@ impl RecorderEngine {
                 clipped: false,
                 preview_peaks: Vec::new(),
             })),
-            monitor_ring: Arc::new(Mutex::new(VecDeque::with_capacity(2048))),
+            monitor_ring: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_gain: Arc::new(Mutex::new(0.8)),
             is_recording: false,
@@ -971,24 +1028,111 @@ impl RecorderEngine {
         names
     }
 
-    pub fn set_voice_monitor(&mut self, enabled: bool, gain: f32) {
-        self.monitor_enabled.store(enabled, Ordering::Relaxed);
-        if let Ok(mut g) = self.monitor_gain.lock() {
-            *g = gain.clamp(0.0, 1.5);
-        }
-        if enabled && self.monitor_sink.is_none() {
-            if let Some(handle) = &self.out_handle {
-                if let Ok(sink) = Sink::try_new(handle) {
-                    let src = LiveMonitorSource {
-                        ring: self.monitor_ring.clone(),
-                        sample_rate: self.input_sample_rate,
-                        enabled: self.monitor_enabled.clone(),
-                        gain: self.monitor_gain.clone(),
-                    };
-                    sink.append(src);
-                    self.monitor_sink = Some(sink);
+    pub fn list_output_devices() -> Vec<String> {
+        let host = rodio::cpal::default_host();
+        let mut names = Vec::new();
+        if let Ok(devs) = host.output_devices() {
+            for d in devs {
+                if let Ok(n) = d.name() {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
                 }
             }
+        }
+        names
+    }
+
+    pub fn open_output_device(&mut self, device_name: Option<&str>) -> Result<(), String> {
+        self.stop_bgm();
+        if let Some(s) = self.monitor_sink.take() {
+            s.stop();
+        }
+        self._out_stream = None;
+        self.out_handle = None;
+
+        let res = match device_name {
+            None => OutputStream::try_default().map_err(|e| format!("Default output unavailable: {e}")),
+            Some(target) => {
+                let host = rodio::cpal::default_host();
+                let dev = host
+                    .output_devices()
+                    .map_err(|e| e.to_string())?
+                    .find(|d| d.name().ok().as_deref() == Some(target))
+                    .ok_or_else(|| format!("Output device not found: {target}"))?;
+                OutputStream::try_from_device(&dev)
+                    .map_err(|e| format!("Failed to open output '{target}': {e}"))
+            }
+        };
+
+        let (stream, handle) = res?;
+        self._out_stream = Some(stream);
+        self.out_handle = Some(handle);
+        self.active_output_device = device_name.map(|s| s.to_string());
+
+        if let Ok(mut q) = self.monitor_ring.lock() {
+            q.clear();
+        }
+        if self.monitor_enabled.load(Ordering::Relaxed) {
+            let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8_f32);
+            self.rebuild_monitor_sink(g);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_output_device(&mut self) -> Result<(), String> {
+        let current = self.active_output_device.clone();
+        self.open_output_device(current.as_deref())
+    }
+
+    fn rebuild_monitor_sink(&mut self, gain: f32) {
+        if let Some(s) = self.monitor_sink.take() {
+            s.stop();
+        }
+        if let Ok(mut g) = self.monitor_gain.lock() {
+            *g = gain.clamp(0.0_f32, 1.5_f32);
+        }
+        if self.out_handle.is_none() {
+            let current = self.active_output_device.clone();
+            let _ = self.open_output_device(current.as_deref());
+            if self.monitor_sink.is_some() {
+                return;
+            }
+        }
+        if let Some(handle) = &self.out_handle {
+            if let Ok(sink) = Sink::try_new(handle) {
+                let src = LiveMonitorSource::new(
+                    self.monitor_ring.clone(),
+                    self.phone_sample_rate.clone(),
+                    self.monitor_enabled.clone(),
+                    self.monitor_gain.clone(),
+                );
+                sink.append(src);
+                sink.play();
+                self.monitor_sink = Some(sink);
+            }
+        }
+    }
+
+    pub fn set_voice_monitor(&mut self, enabled: bool, gain: f32) {
+        let was_enabled = self.monitor_enabled.swap(enabled, Ordering::Relaxed);
+        if let Ok(mut g) = self.monitor_gain.lock() {
+            *g = gain.clamp(0.0_f32, 1.5_f32);
+        }
+        if enabled {
+            let needs_rebuild = !was_enabled
+                || self.monitor_sink.is_none()
+                || self.monitor_sink.as_ref().map(|s| s.empty()).unwrap_or(true);
+            if needs_rebuild {
+                if let Ok(mut q) = self.monitor_ring.lock() {
+                    q.clear();
+                }
+                self.rebuild_monitor_sink(gain);
+            } else if let Some(ref sink) = self.monitor_sink {
+                sink.play();
+            }
+        } else if let Some(s) = self.monitor_sink.take() {
+            s.stop();
         }
     }
 
@@ -1010,8 +1154,10 @@ impl RecorderEngine {
                 self.input_sample_rate = bridge.sample_rate();
                 self.active_input_device = target.to_string();
                 self.phone_bridge = Some(bridge);
+                // Re-bind output stream cleanly (recovers Bluetooth TWS A2DP if prior mic triggered HFP)
+                let _ = self.refresh_output_device();
                 let en = self.monitor_enabled.load(Ordering::Relaxed);
-                let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8);
+                let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8_f32);
                 self.set_voice_monitor(en, g);
                 return Ok(());
             }
@@ -1075,9 +1221,9 @@ impl RecorderEngine {
             }
 
             if mon_flag.load(Ordering::Relaxed) {
-                if let Ok(mut q) = mon_ring.try_lock() {
+                if let Ok(mut q) = mon_ring.lock() {
                     for &s in mono_chunk {
-                        if q.len() >= 1024 {
+                        if q.len() >= 4096 {
                             q.pop_front();
                         }
                         q.push_back(s);
@@ -1172,15 +1318,11 @@ impl RecorderEngine {
 
         self.input_stream = Some(stream);
         self.input_sample_rate = sr;
+        self.phone_sample_rate.store(sr, Ordering::Relaxed);
         self.active_input_device = label;
-        // Re-create monitor sink if sample rate changed
-        if self.monitor_sink.is_some() {
-            if let Some(s) = self.monitor_sink.take() {
-                s.stop();
-            }
-            let en = self.monitor_enabled.load(Ordering::Relaxed);
-            let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8);
-            self.set_voice_monitor(en, g);
+        if self.monitor_enabled.load(Ordering::Relaxed) {
+            let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8_f32);
+            self.rebuild_monitor_sink(g);
         }
         Ok(())
     }

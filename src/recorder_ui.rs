@@ -86,6 +86,8 @@ pub struct RecorderWorkspaceState {
     pub engine: RecorderEngine,
     pub input_devices: Vec<String>,
     pub selected_input_device: Option<String>,
+    pub output_devices: Vec<String>,
+    pub selected_output_device: Option<String>,
 
     // Reclist & navigation
     pub builtin_reclist: BuiltinReclist,
@@ -145,6 +147,8 @@ impl Default for RecorderWorkspaceState {
             engine: RecorderEngine::new(),
             input_devices: RecorderEngine::list_input_devices(),
             selected_input_device: None,
+            output_devices: RecorderEngine::list_output_devices(),
+            selected_output_device: None,
             builtin_reclist: builtin,
             is_custom_reclist: false,
             reclist,
@@ -192,17 +196,25 @@ impl RecorderWorkspaceState {
         let (rec_list, from_an) = load_pitch_recommendations();
         self.recommended_pitches = rec_list;
         self.recommended_from_analyzer = from_an;
+        self.output_devices = RecorderEngine::list_output_devices();
         if !self.initialized {
             self.initialized = true;
             self.input_devices = RecorderEngine::list_input_devices();
+            let _ = self.engine.open_output_device(self.selected_output_device.as_deref());
             if let Err(e) = self.engine.open_input_device(None) {
                 self.status_msg = format!("Mic unavailable: {e}");
             }
-        } else if !self.engine.is_input_open() {
-            let dev = self.selected_input_device.as_deref();
-            if let Err(e) = self.engine.open_input_device(dev) {
-                self.status_msg = format!("Mic unavailable: {e}");
+        } else {
+            let _ = self.engine.open_output_device(self.selected_output_device.as_deref());
+            if !self.engine.is_input_open() {
+                let dev = self.selected_input_device.as_deref();
+                if let Err(e) = self.engine.open_input_device(dev) {
+                    self.status_msg = format!("Mic unavailable: {e}");
+                }
             }
+        }
+        if self.monitor_mode == MonitorAudioMode::BgmAndVoice {
+            self.engine.set_voice_monitor(true, self.monitor_volume);
         }
 
         if let Some(proj) = project {
@@ -228,6 +240,20 @@ impl RecorderWorkspaceState {
     pub fn on_leave(&mut self) {
         self.engine.stop_all();
         self.engine.set_voice_monitor(false, self.monitor_volume);
+    }
+
+    pub fn set_output_device(&mut self, device: Option<&str>) {
+        self.selected_output_device = device.map(|s| s.to_string());
+        self.output_devices = RecorderEngine::list_output_devices();
+        match self.engine.open_output_device(device) {
+            Ok(()) => {
+                self.status_msg = match device {
+                    Some(name) => format!("Output: {name}"),
+                    None => "Output: System Default".to_string(),
+                };
+            }
+            Err(e) => self.status_msg = e,
+        }
     }
 
     fn sync_pitch_from_group(&mut self, group: &str) {
@@ -425,86 +451,129 @@ impl RecorderWorkspaceState {
                     self.status_msg = "Auto-BGM running (Cue Sheet)".to_string();
                     return;
                 }
+                let syl_beats = self
+                    .reclist
+                    .entries
+                    .get(self.selected_idx)
+                    .map(|e| e.syllable_count())
+                    .unwrap_or(6);
                 let hz = note_name_to_hz(&self.target_pitch);
-                let (buf, rec_start, rec_stop, total_sec) =
-                    build_builtin_bgm(hz, self.bpm, self.metronome_enabled, sr, self.bgm_volume);
+                let (buf, rec_start, rec_stop, total_sec) = build_builtin_bgm(
+                    hz,
+                    self.bpm,
+                    self.metronome_enabled,
+                    syl_beats,
+                    sr,
+                    self.bgm_volume,
+                );
                 self.engine.play_buffer(buf, sr);
                 self.engine.is_bgm_running = true;
                 self.engine.bgm_started_at = Some(Instant::now());
-                self.engine.builtin_rec_start_sec = rec_start;
-                self.engine.builtin_rec_stop_sec = rec_stop + 0.30; // +300ms safe tail
+                self.engine.builtin_rec_start_sec = (rec_start - 0.12).max(0.0);
+                self.engine.builtin_rec_stop_sec = rec_stop + 0.35; // +350ms safe tail
                 self.engine.builtin_total_sec = total_sec;
-                self.engine.active_cue_label = "Count-in (1-2-3-4)".to_string();
-                self.status_msg = "Count-in...".to_string();
+                self.engine.active_cue_label = "Count-in (1 / 4)".to_string();
+                self.status_msg = format!("Count-in ({syl_beats} beats)...");
             }
             GuideAudioMode::GuidePronounce => {
                 let effective_bpm = self.reclist.guide_audio_bpm.unwrap_or(self.bpm);
                 let beat_sec = 60.0 / effective_bpm.clamp(60.0, 200.0) as f64;
-                let lead_sec = beat_sec * 4.0;
-                let sing_sec = beat_sec * 4.0;
-                let total_sec = lead_sec + sing_sec + 0.35;
-                let mut buf = vec![0.0_f32; (total_sec * sr as f64).round() as usize];
-
-                // Load pronunciation clip if available
+                let syl_beats = self
+                    .reclist
+                    .entries
+                    .get(self.selected_idx)
+                    .map(|e| e.syllable_count())
+                    .unwrap_or(6);
+                let mut clip_44k_opt: Option<Vec<f32>> = None;
                 if let Some(entry) = self.reclist.entries.get(self.selected_idx) {
                     if let Some(path) = self.reclist.find_guide_audio(&entry.name) {
                         if let Ok((clip, csr)) = decode_audio_file_mono(&path) {
-                            let clip_44k = if csr != sr {
+                            let resamp = if csr != sr {
                                 crate::dsp::resample_sinc_aa(&clip, csr, sr)
                             } else {
                                 clip
                             };
-                            let start_off = match self.pronounce_timing {
-                                PronounceTiming::LeadIn => 0usize,
-                                PronounceTiming::Overlay => (lead_sec * sr as f64).round() as usize,
-                            };
-                            let clip_gain = match self.pronounce_timing {
-                                PronounceTiming::LeadIn => self.bgm_volume * 1.0,
-                                PronounceTiming::Overlay => self.bgm_volume * 0.55,
-                            };
-                            for (i, &s) in clip_44k.iter().enumerate() {
-                                if start_off + i < buf.len() {
-                                    buf[start_off + i] =
-                                        (buf[start_off + i] + s * clip_gain).clamp(-0.98, 0.98);
-                                }
-                            }
+                            clip_44k_opt = Some(resamp);
+                        }
+                    }
+                }
+                let clip_dur_sec = clip_44k_opt
+                    .as_ref()
+                    .map(|c| c.len() as f64 / sr as f64)
+                    .unwrap_or(0.0);
+                let sing_beats = (syl_beats + 1).max((clip_dur_sec / beat_sec).ceil() as usize);
+                let lead_beats = match self.pronounce_timing {
+                    PronounceTiming::LeadIn => 4usize.max((clip_dur_sec / beat_sec).ceil() as usize),
+                    PronounceTiming::Overlay => 4usize,
+                };
+                let lead_sec = beat_sec * lead_beats as f64;
+                let sing_sec = beat_sec * sing_beats as f64;
+                let total_sec = lead_sec + sing_sec + 0.40;
+                let mut buf = vec![0.0_f32; (total_sec * sr as f64).round() as usize];
+
+                if let Some(clip_44k) = clip_44k_opt {
+                    let start_off = match self.pronounce_timing {
+                        PronounceTiming::LeadIn => 0usize,
+                        PronounceTiming::Overlay => (lead_sec * sr as f64).round() as usize,
+                    };
+                    let clip_gain = match self.pronounce_timing {
+                        PronounceTiming::LeadIn => self.bgm_volume * 1.0,
+                        PronounceTiming::Overlay => self.bgm_volume * 0.55,
+                    };
+                    for (i, &s) in clip_44k.iter().enumerate() {
+                        if start_off + i < buf.len() {
+                            buf[start_off + i] =
+                                (buf[start_off + i] + s * clip_gain).clamp(-0.98, 0.98);
                         }
                     }
                 }
                 if self.metronome_enabled {
-                    mix_metronome(&mut buf, sr, effective_bpm, 8, self.bgm_volume * 0.7);
+                    mix_metronome(
+                        &mut buf,
+                        sr,
+                        effective_bpm,
+                        lead_beats + sing_beats,
+                        self.bgm_volume * 0.7,
+                    );
                 }
 
                 self.engine.play_buffer(buf, sr);
                 self.engine.is_bgm_running = true;
                 self.engine.bgm_started_at = Some(Instant::now());
-                self.engine.builtin_rec_start_sec = lead_sec;
-                self.engine.builtin_rec_stop_sec = lead_sec + sing_sec + 0.30;
+                self.engine.builtin_rec_start_sec = (lead_sec - 0.12).max(0.0);
+                self.engine.builtin_rec_stop_sec = lead_sec + sing_sec + 0.35;
                 self.engine.builtin_total_sec = total_sec;
                 self.engine.active_cue_label = match self.pronounce_timing {
                     PronounceTiming::LeadIn => "Listen to Guide...".to_string(),
-                    PronounceTiming::Overlay => "Count-in...".to_string(),
+                    PronounceTiming::Overlay => "Count-in (1 / 4)".to_string(),
                 };
                 self.status_msg = "Guide Pronounce running...".to_string();
             }
             GuideAudioMode::NoBgm => {
-                // Silent Auto-BGM falls back to timed count-in + 4-beat capture
+                // Silent Auto-BGM with 4-beat count-in + syllable-matched capture + 1 sustain beat
                 let beat_sec = 60.0 / self.bpm.clamp(60.0, 200.0) as f64;
+                let syl_beats = self
+                    .reclist
+                    .entries
+                    .get(self.selected_idx)
+                    .map(|e| e.syllable_count())
+                    .unwrap_or(6);
+                let sing_beats = syl_beats + 1;
                 let lead_sec = beat_sec * 4.0;
-                let sing_sec = beat_sec * 4.0;
-                let total_sec = lead_sec + sing_sec + 0.35;
+                let sing_sec = beat_sec * sing_beats as f64;
+                let total_sec = lead_sec + sing_sec + 0.40;
                 if self.metronome_enabled {
                     let mut buf = vec![0.0_f32; (total_sec * sr as f64).round() as usize];
-                    mix_metronome(&mut buf, sr, self.bpm, 8, self.bgm_volume * 0.75);
+                    mix_metronome(&mut buf, sr, self.bpm, 4 + sing_beats, self.bgm_volume * 0.75);
                     self.engine.play_buffer(buf, sr);
                 }
                 self.engine.is_bgm_running = true;
                 self.engine.bgm_started_at = Some(Instant::now());
-                self.engine.builtin_rec_start_sec = lead_sec;
-                self.engine.builtin_rec_stop_sec = lead_sec + sing_sec + 0.30;
+                self.engine.builtin_rec_start_sec = (lead_sec - 0.12).max(0.0);
+                self.engine.builtin_rec_stop_sec = lead_sec + sing_sec + 0.35;
                 self.engine.builtin_total_sec = total_sec;
-                self.engine.active_cue_label = "Count-in (1-2-3-4)".to_string();
-                self.status_msg = "Count-in...".to_string();
+                self.engine.active_cue_label = "Count-in (1 / 4)".to_string();
+                self.status_msg = format!("Count-in ({syl_beats} beats)...");
             }
         }
     }
@@ -567,13 +636,46 @@ impl RecorderWorkspaceState {
             return;
         }
 
-        // Built-in / Guide Pronounce timing
-        if !self.engine.is_recording && elapsed >= self.engine.builtin_rec_start_sec {
-            self.engine.begin_capture();
-            self.engine.active_cue_label = "Sing now!".to_string();
-            self.status_msg = "Recording...".to_string();
-        } else if self.engine.is_recording && elapsed >= self.engine.builtin_rec_stop_sec {
-            self.finish_and_save_current(project, true);
+        // Built-in / Guide Pronounce timing with live per-beat syllable cue
+        let active_bpm = if self.guide_mode == GuideAudioMode::GuidePronounce {
+            self.reclist.guide_audio_bpm.unwrap_or(self.bpm)
+        } else {
+            self.bpm
+        };
+        let beat_sec = 60.0 / active_bpm.clamp(60.0, 200.0) as f64;
+        let sing_zero_sec = self.engine.builtin_rec_start_sec + 0.12;
+
+        if !self.engine.is_recording {
+            if elapsed >= self.engine.builtin_rec_start_sec {
+                self.engine.begin_capture();
+                self.status_msg = "Recording...".to_string();
+            } else if self.guide_mode != GuideAudioMode::GuidePronounce
+                || self.pronounce_timing != PronounceTiming::LeadIn
+            {
+                let b = ((elapsed / beat_sec).floor() as usize + 1).min(4);
+                self.engine.active_cue_label = format!("Count-in ({b} / 4)");
+            }
+        }
+        if self.engine.is_recording {
+            if elapsed >= self.engine.builtin_rec_stop_sec {
+                self.finish_and_save_current(project, true);
+            } else if elapsed >= sing_zero_sec {
+                let sing_beat = ((elapsed - sing_zero_sec) / beat_sec).floor() as usize;
+                let toks = self
+                    .reclist
+                    .entries
+                    .get(self.selected_idx)
+                    .map(|e| e.syllable_tokens())
+                    .unwrap_or_default();
+                if sing_beat < toks.len() {
+                    self.engine.active_cue_label =
+                        format!("Sing: {}  ({} / {})", toks[sing_beat], sing_beat + 1, toks.len());
+                } else {
+                    self.engine.active_cue_label = "Hold / Release...".to_string();
+                }
+            } else {
+                self.engine.active_cue_label = "Get ready...".to_string();
+            }
         }
     }
 
@@ -970,7 +1072,7 @@ impl RecorderWorkspaceState {
                                         }
                                     }
                                 });
-                            if ui.button("↻").on_hover_text("Refresh devices").clicked() {
+                            if ui.button("↻").on_hover_text("Refresh input devices").clicked() {
                                 self.input_devices = RecorderEngine::list_input_devices();
                             }
                         });
@@ -989,6 +1091,55 @@ impl RecorderWorkspaceState {
                                 );
                             }
                         }
+
+                        // Output Device (Headphones / Bluetooth TWS / Speakers)
+                        ui.add_space(6.0_f32);
+                        ui.label(RichText::new("Output Device").strong());
+                        let out_lbl = self
+                            .selected_output_device
+                            .as_deref()
+                            .unwrap_or("System Default")
+                            .to_string();
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("rec_out_combo")
+                                .selected_text(out_lbl)
+                                .width(200.0_f32)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(self.selected_output_device.is_none(), "System Default")
+                                        .clicked()
+                                    {
+                                        self.selected_output_device = None;
+                                        match self.engine.open_output_device(None) {
+                                            Ok(()) => self.status_msg = "Output: System Default".to_string(),
+                                            Err(e) => self.status_msg = e,
+                                        }
+                                    }
+                                    let outs = self.output_devices.clone();
+                                    for o in outs {
+                                        let sel = self.selected_output_device.as_deref() == Some(o.as_str());
+                                        if ui.selectable_label(sel, &o).clicked() {
+                                            self.selected_output_device = Some(o.clone());
+                                            match self.engine.open_output_device(Some(&o)) {
+                                                Ok(()) => self.status_msg = format!("Output: {o}"),
+                                                Err(e) => self.status_msg = e,
+                                            }
+                                        }
+                                    }
+                                });
+                            if ui
+                                .button("↻")
+                                .on_hover_text("Refresh & reconnect output device (use after connecting Bluetooth TWS)")
+                                .clicked()
+                            {
+                                self.output_devices = RecorderEngine::list_output_devices();
+                                let cur = self.selected_output_device.as_deref();
+                                match self.engine.open_output_device(cur) {
+                                    Ok(()) => self.status_msg = "Output audio device refreshed.".to_string(),
+                                    Err(e) => self.status_msg = e,
+                                }
+                            }
+                        });
 
                         ui.add_space(8.0);
                         ui.label(RichText::new("Recording Style").strong());
@@ -1089,7 +1240,7 @@ impl RecorderWorkspaceState {
                                 )
                                 .changed();
                             ui.label(
-                                RichText::new("Use headphones to prevent feedback.")
+                                RichText::new("Use headphones / Bluetooth TWS Stereo (with Phone USB or PC mic) to avoid feedback or HFP muting.")
                                     .small()
                                     .color(Color32::from_rgb(230, 184, 76)),
                             );

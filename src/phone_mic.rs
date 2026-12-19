@@ -576,9 +576,9 @@ fn serve_websocket_pcm(
                 }
 
                 if monitor_enabled.load(Ordering::Relaxed) {
-                    if let Ok(mut q) = monitor_ring.try_lock() {
+                    if let Ok(mut q) = monitor_ring.lock() {
                         for &s in &mono_buf {
-                            if q.len() >= 1024 {
+                            if q.len() >= 4096 {
                                 q.pop_front();
                             }
                             q.push_back(s);

@@ -1185,6 +1185,9 @@ impl eframe::App for SilicaStudioApp {
                         if ui.button(RichText::new("● Recording Mode").color(Color32::from_rgb(235, 110, 110))).clicked() {
                             self.audio_player.stop();
                             self.active_workspace = 2;
+                            if self.audio_player.active_device_name != "System Default" {
+                                self.recorder_ui.selected_output_device = Some(self.audio_player.active_device_name.clone());
+                            }
                             self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
                             ui.close_menu();
                         }
@@ -1316,6 +1319,7 @@ impl eframe::App for SilicaStudioApp {
                         ui.menu_button("Audio Output Device", |ui| {
                             if ui.selectable_label(self.audio_player.active_device_name == "System Default", "System Default").clicked() {
                                 let _ = self.audio_player.select_device(None);
+                                self.recorder_ui.set_output_device(None);
                                 ui.close_menu();
                             }
                             let devs = self.audio_devices.clone();
@@ -1324,12 +1328,19 @@ impl eframe::App for SilicaStudioApp {
                                     if let Err(e) = self.audio_player.select_device(Some(&d)) {
                                         self.log(format!("Audio device error: {e}"));
                                     }
+                                    self.recorder_ui.set_output_device(Some(&d));
                                     ui.close_menu();
                                 }
                             }
                             ui.separator();
                             if ui.button("Refresh Devices").clicked() {
                                 self.audio_devices = AudioPlayer::list_output_devices();
+                                let cur = if self.audio_player.active_device_name == "System Default" {
+                                    None
+                                } else {
+                                    Some(self.audio_player.active_device_name.clone())
+                                };
+                                self.recorder_ui.set_output_device(cur.as_deref());
                             }
                         });
                         ui.menu_button("Theme", |ui| {
@@ -2268,6 +2279,9 @@ impl eframe::App for SilicaStudioApp {
                         {
                             self.audio_player.stop();
                             self.active_workspace = 2;
+                            if self.audio_player.active_device_name != "System Default" {
+                                self.recorder_ui.selected_output_device = Some(self.audio_player.active_device_name.clone());
+                            }
                             self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
                         }
                     });
