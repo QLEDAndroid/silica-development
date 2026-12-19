@@ -2256,8 +2256,20 @@ impl eframe::App for SilicaStudioApp {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.add_sized([card_w, 34.0_f32], egui::Button::new(format!("Addons ({})...", self.addons.len()))).clicked() {
-                            self.show_addons_window = true;
+                        if ui
+                            .add_sized(
+                                [card_w, 34.0_f32],
+                                egui::Button::new(
+                                    RichText::new("● Recording Mode")
+                                        .strong()
+                                        .color(Color32::from_rgb(235, 110, 110)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.audio_player.stop();
+                            self.active_workspace = 2;
+                            self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
                         }
                     });
                 });

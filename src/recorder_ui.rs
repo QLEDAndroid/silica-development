@@ -683,9 +683,11 @@ impl RecorderWorkspaceState {
 
         // 1. TOP RECORDING BAR
         egui::TopBottomPanel::top("recorder_top_bar")
-            .exact_height(38.0)
+            .exact_height(38.0_f32)
             .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 24.0_f32;
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().interact_size.y = 24.0_f32;
                     if ui.button("← Back to Editor").clicked() {
                         self.on_leave();
                         let reload = self.project_modified;
@@ -991,7 +993,9 @@ impl RecorderWorkspaceState {
 
         // 3. LEFT PANEL: TAKE LIST
         egui::SidePanel::left("recorder_take_list")
-            .exact_width(250.0)
+            .resizable(true)
+            .default_width(250.0_f32)
+            .width_range(200.0_f32..=360.0_f32)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 let total = self.reclist.entries.len();
@@ -1027,40 +1031,58 @@ impl RecorderWorkspaceState {
                 });
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let q = self.search_query.to_lowercase();
-                    for (idx, entry) in self.reclist.entries.iter().enumerate() {
-                        let qc_opt = self.recorded_quality.get(&entry.name).copied();
-                        if self.filter_missing_only && qc_opt.is_some() {
-                            continue;
-                        }
-                        if !q.is_empty() && !entry.name.to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        let selected = idx == self.selected_idx;
-                        let (badge, bcol) = match qc_opt {
-                            Some((TakeQuality::Clean, _)) => ("✓", Color32::from_rgb(144, 238, 145)),
-                            Some((TakeQuality::Clipped, _)) => ("Clip", Color32::from_rgb(235, 90, 90)),
-                            Some((TakeQuality::TooQuiet, _)) => ("Low", Color32::from_rgb(230, 184, 76)),
-                            Some((TakeQuality::Cutoff, _)) => ("Cut", Color32::from_rgb(230, 184, 76)),
-                            None => ("○", Color32::from_rgb(100, 100, 100)),
-                        };
-
-                        ui.horizontal(|ui| {
-                            let resp = ui.selectable_label(
-                                selected,
-                                RichText::new(&entry.name).monospace().size(12.0),
-                            );
-                            if resp.clicked() {
-                                self.engine.stop_all();
-                                self.selected_idx = idx;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let max_chars = ((ui.available_width() - 48.0_f32) / 7.5_f32)
+                            .floor()
+                            .max(10.0_f32) as usize;
+                        let q = self.search_query.to_lowercase();
+                        for (idx, entry) in self.reclist.entries.iter().enumerate() {
+                            let qc_opt = self.recorded_quality.get(&entry.name).copied();
+                            if self.filter_missing_only && qc_opt.is_some() {
+                                continue;
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(badge).small().color(bcol));
+                            if !q.is_empty() && !entry.name.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            let selected = idx == self.selected_idx;
+                            let (badge, bcol) = match qc_opt {
+                                Some((TakeQuality::Clean, _)) => ("✓", Color32::from_rgb(144, 238, 145)),
+                                Some((TakeQuality::Clipped, _)) => ("Clip", Color32::from_rgb(235, 90, 90)),
+                                Some((TakeQuality::TooQuiet, _)) => ("Low", Color32::from_rgb(230, 184, 76)),
+                                Some((TakeQuality::Cutoff, _)) => ("Cut", Color32::from_rgb(230, 184, 76)),
+                                None => ("○", Color32::from_rgb(100, 100, 100)),
+                            };
+
+                            let char_count = entry.name.chars().count();
+                            let truncated = char_count > max_chars;
+                            let display_name = if truncated {
+                                let mut s: String = entry.name.chars().take(max_chars.saturating_sub(1)).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                entry.name.clone()
+                            };
+
+                            ui.horizontal(|ui| {
+                                let mut resp = ui.selectable_label(
+                                    selected,
+                                    RichText::new(&display_name).monospace().size(12.0_f32),
+                                );
+                                if truncated {
+                                    resp = resp.on_hover_text(&entry.name);
+                                }
+                                if resp.clicked() {
+                                    self.engine.stop_all();
+                                    self.selected_idx = idx;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(badge).small().color(bcol));
+                                });
                             });
-                        });
-                    }
-                });
+                        }
+                    });
             });
 
         // 4. BOTTOM STATUS BAR
