@@ -668,16 +668,18 @@ impl SilicaStudioApp {
                 }
                 let mode = addon.manifest.modes[self.selected_addon_mode_idx].clone();
 
-                ui.horizontal(|ui| {
-                    ui.label("Mode:");
-                    egui::ComboBox::from_id_salt("addon_mode_picker")
-                        .selected_text(&mode.label)
-                        .show_ui(ui, |ui| {
-                            for (i, m) in addon.manifest.modes.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_addon_mode_idx, i, &m.label);
-                            }
-                        });
-                });
+                if addon.manifest.modes.len() > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label("Mode:");
+                        egui::ComboBox::from_id_salt("addon_mode_picker")
+                            .selected_text(&mode.label)
+                            .show_ui(ui, |ui| {
+                                for (i, m) in addon.manifest.modes.iter().enumerate() {
+                                    ui.selectable_value(&mut self.selected_addon_mode_idx, i, &m.label);
+                                }
+                            });
+                    });
+                }
 
                 ui.horizontal(|ui| {
                     ui.label("Input:");

@@ -210,7 +210,10 @@ def find_openv5_binary(explicit: str = "") -> Path:
 def inspect_bank(openv5_bin: Path, ddi_path: Path) -> Tuple[str, str, Set[str]]:
     proc = subprocess.run([str(openv5_bin), str(ddi_path), "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace", **_WIN_FLAGS)
     if proc.returncode != 0:
-        raise RuntimeError(f"openv5_render --list failed: {proc.stderr.strip()}")
+        rc_hex = f"0x{proc.returncode & 0xFFFFFFFF:08X}"
+        hint = " (Windows STATUS_DLL_NOT_FOUND: rebuild openv5_render.exe statically)" if (proc.returncode & 0xFFFFFFFF) == 0xC0000135 else ""
+        detail = (proc.stderr.strip() or proc.stdout.strip() or "(no output)")
+        raise RuntimeError(f"openv5_render --list failed (code {proc.returncode} / {rc_hex}){hint}: {detail}")
     out = proc.stdout
     lines = out.splitlines()
     gen = lines[1].split(",")[0].strip() if len(lines) >= 2 else "V2-V5"
@@ -411,6 +414,10 @@ def slice_batch(batch_wav: Path, pos_json: Path, meta: Sequence[Tuple[int, str, 
 
 def run_port(args: argparse.Namespace) -> int:
     ddi = Path(args.ddi).resolve()
+    if ddi.is_dir():
+        hits = sorted(ddi.glob("*.ddi"))
+        if hits:
+            ddi = hits[0]
     if not ddi.is_file():
         print(f"[Error] .ddi not found: {ddi}", flush=True)
         return 1
@@ -420,7 +427,11 @@ def run_port(args: argparse.Namespace) -> int:
     lang = args.language.strip().lower() if args.language.strip().lower() in _VSAMPA_TO_R2 else det_lang
     print(f"[OpenV5 Port] {ddi.stem} ({gen}) | language={lang} | bank_phones={len(bank_phones)}", flush=True)
 
-    rec_path = Path(args.reclist) if args.reclist else (_repo_root() / "reclists" / lang / "reclist.txt")
+    if args.reclist:
+        rec_path = Path(args.reclist)
+    else:
+        roots = [_repo_root(), _repo_root().parent, Path.cwd(), Path.cwd().parent]
+        rec_path = next((r / "reclists" / lang / "reclist.txt" for r in roots if (r / "reclists" / lang / "reclist.txt").is_file()), _repo_root() / "reclists" / lang / "reclist.txt")
     if not rec_path.is_file():
         print(f"[Error] Default reclist not found: {rec_path}", flush=True)
         return 1
@@ -437,29 +448,57 @@ def run_port(args: argparse.Namespace) -> int:
     proj_dir = Path(args.project_dir).resolve() if args.project_dir else (out_nofs.parent / f"{out_nofs.stem}_project")
     workers = int(args.workers) if int(args.workers) > 0 else max(1, min(8, os.cpu_count() or 4))
 
+    def _resolve_ddi(raw_path: str) -> Optional[Path]:
+        p = Path(raw_path).resolve()
+        if p.is_file() and p.suffix.lower() == ".ddi":
+            return p
+        if p.is_dir():
+            hits = sorted(p.glob("*.ddi"))
+            return hits[0] if hits else None
+        return None
+
+    def _render_bank_group(tmp: Path, bank_ddi: Path, b_phones: Set[str], group_name: str, midi: int) -> int:
+        g_dir = proj_dir / "wav" / group_name
+        g_dir.mkdir(parents=True, exist_ok=True)
+        batches = [lines[i : i + args.batch_size] for i in range(0, len(lines), args.batch_size)]
+        safe_g = re.sub(r"[^A-Za-z0-9_-]+", "_", group_name)
+        print(f"[OpenV5 Port] Rendering {group_name} ({midi_to_note_name(midi)}, {len(lines)} lines in {len(batches)} batches)...", flush=True)
+
+        def _job(bi: int, chunk: Sequence[Tuple[int, str]]) -> int:
+            sc, meta = build_batch_score(chunk, lang, midi, b_phones)
+            if not sc["notes"]:
+                return 0
+            sc_p, wav_p, pos_p = tmp / f"{safe_g}_{bi}.json", tmp / f"{safe_g}_{bi}.wav", tmp / f"{safe_g}_{bi}_pos.json"
+            sc_p.write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
+            proc = subprocess.run([str(ov5), str(bank_ddi), str(sc_p), str(wav_p), "--positions", str(pos_p)], capture_output=True, text=True, encoding="utf-8", errors="replace", **_WIN_FLAGS)
+            if proc.returncode != 0 or not wav_p.is_file() or not pos_p.is_file():
+                detail = (proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}")
+                raise RuntimeError(f"Batch {bi} failed: {detail}")
+            return slice_batch(wav_p, pos_p, meta, lang, g_dir)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            return sum(f.result() for f in [ex.submit(_job, i, ch) for i, ch in enumerate(batches)])
+
+    sub_libs: List[Dict[str, object]] = []
     total = 0
     with tempfile.TemporaryDirectory(prefix="silica_ov5_") as td:
         tmp = Path(td)
         for pitch in pitches:
-            midi = note_name_to_midi(pitch)
-            g_dir = proj_dir / "wav" / pitch
-            g_dir.mkdir(parents=True, exist_ok=True)
-            batches = [lines[i : i + args.batch_size] for i in range(0, len(lines), args.batch_size)]
-            print(f"[OpenV5 Port] Rendering {pitch} ({len(lines)} lines in {len(batches)} batches)...", flush=True)
-
-            def _job(bi: int, chunk: Sequence[Tuple[int, str]]) -> int:
-                sc, meta = build_batch_score(chunk, lang, midi, bank_phones)
-                if not sc["notes"]:
-                    return 0
-                sc_p, wav_p, pos_p = tmp / f"{pitch}_{bi}.json", tmp / f"{pitch}_{bi}.wav", tmp / f"{pitch}_{bi}_pos.json"
-                sc_p.write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
-                proc = subprocess.run([str(ov5), str(ddi), str(sc_p), str(wav_p), "--positions", str(pos_p)], capture_output=True, text=True, encoding="utf-8", errors="replace", **_WIN_FLAGS)
-                if proc.returncode != 0 or not wav_p.is_file() or not pos_p.is_file():
-                    raise RuntimeError(f"Batch {bi} failed: {proc.stderr.strip()}")
-                return slice_batch(wav_p, pos_p, meta, lang, g_dir)
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                total += sum(f.result() for f in [ex.submit(_job, i, ch) for i, ch in enumerate(batches)])
+            total += _render_bank_group(tmp, ddi, bank_phones, pitch, note_name_to_midi(pitch))
+            sub_libs.append({"name": pitch, "is_vocal_mode": False})
+        for spec in (args.voice_color or []):
+            if "=" not in spec:
+                continue
+            cname, cpath = [s.strip() for s in spec.split("=", 1)]
+            cddi = _resolve_ddi(cpath)
+            if not cname or not cddi:
+                print(f"[OpenV5 Port] Skipping invalid voice color '{spec}' (no .ddi found).", flush=True)
+                continue
+            _, _, c_phones = inspect_bank(ov5, cddi)
+            c_pitches = detect_ddi_native_pitches(cddi)
+            c_midi = note_name_to_midi(c_pitches[len(c_pitches) // 2])
+            total += _render_bank_group(tmp, cddi, c_phones, cname, c_midi)
+            sub_libs.append({"name": cname, "is_vocal_mode": True})
 
     if total == 0:
         print("[Error] Rendered 0 takes.", flush=True)
@@ -470,13 +509,14 @@ def run_port(args: argparse.Namespace) -> int:
     sldb.write_text(json.dumps({
         "name": voice_name, "version": args.version or "100", "vendor": args.vendor or "Silica Creator",
         "language": lang, "phoneset": phoneset, "profile_png": args.profile or "", "background_png": args.background or "",
-        "sub_libraries": [{"name": p, "is_vocal_mode": False} for p in pitches], "rules": [],
+        "sub_libraries": sub_libs, "rules": [],
     }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"[OpenV5 Port] Rendered {total} takes -> {sldb}", flush=True)
     if args.project_only:
         return 0
 
-    builder = next((p for p in (_repo_root() / "addons/silica-importers/silica_r2_builder.py", _repo_root() / "python/silica_r2_builder.py") if p.is_file()), None)
+    search_roots = [_repo_root(), _repo_root().parent, Path.cwd(), Path.cwd().parent]
+    builder = next((r / rel for r in search_roots for rel in ("addons/silica-importers/silica_r2_builder.py", "python/silica_r2_builder.py") if (r / rel).is_file()), None)
     if not builder:
         print("[Error] silica_r2_builder.py not found.", flush=True)
         return 1
@@ -487,8 +527,8 @@ def run_port(args: argparse.Namespace) -> int:
     if rc != 0:
         return rc
 
-    sfpk_py = _repo_root() / "addons/silica-importers/pack_sfpk.py"
-    if args.export_sfpk and sfpk_py.is_file():
+    sfpk_py = next((r / "addons/silica-importers/pack_sfpk.py" for r in search_roots if (r / "addons/silica-importers/pack_sfpk.py").is_file()), None)
+    if args.export_sfpk and sfpk_py and sfpk_py.is_file():
         scmd = [sys.executable, str(sfpk_py), "--nofs", str(out_nofs), "--output", str(out_nofs.with_suffix(".sfpk")), "--name", voice_name, "--version", args.version or "100"]
         if args.profile and Path(args.profile).is_file():
             scmd += ["--profile", args.profile]
@@ -502,24 +542,27 @@ def run_port(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="silica_openv5_port.py")
-    sp = p.add_subparsers(dest="cmd", required=True).add_parser("port")
-    sp.add_argument("--ddi", required=True)
-    sp.add_argument("--output", required=True)
-    sp.add_argument("--name", default="")
-    sp.add_argument("--vendor", default="Silica Creator")
-    sp.add_argument("--profile", default="")
-    sp.add_argument("--background", default="")
-    sp.add_argument("--language", default="")
-    sp.add_argument("--version", default="100")
-    sp.add_argument("--export-sfpk", action="store_true")
-    sp.add_argument("--store-llsm", action="store_true")
-    sp.add_argument("--pitches", default="")
-    sp.add_argument("--reclist", default="")
-    sp.add_argument("--batch-size", type=int, default=16)
-    sp.add_argument("--workers", type=int, default=0)
-    sp.add_argument("--openv5-bin", default="")
-    sp.add_argument("--project-dir", default="")
-    sp.add_argument("--project-only", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for sub_name in ("vocaloid", "port"):
+        sp = sub.add_parser(sub_name)
+        sp.add_argument("--ddi", required=True)
+        sp.add_argument("--output", required=True)
+        sp.add_argument("--name", default="")
+        sp.add_argument("--vendor", default="Silica Creator")
+        sp.add_argument("--profile", default="")
+        sp.add_argument("--background", default="")
+        sp.add_argument("--language", default="")
+        sp.add_argument("--version", default="100")
+        sp.add_argument("--export-sfpk", action="store_true")
+        sp.add_argument("--store-llsm", action="store_true")
+        sp.add_argument("--voice-color", action="append", default=[])
+        sp.add_argument("--pitches", default="")
+        sp.add_argument("--reclist", default="")
+        sp.add_argument("--batch-size", type=int, default=16)
+        sp.add_argument("--workers", type=int, default=0)
+        sp.add_argument("--openv5-bin", default="")
+        sp.add_argument("--project-dir", default="")
+        sp.add_argument("--project-only", "--export-project-only", dest="project_only", action="store_true")
     return run_port(p.parse_args(argv))
 
 
