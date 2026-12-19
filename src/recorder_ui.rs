@@ -129,6 +129,7 @@ pub struct RecorderWorkspaceState {
     pub visuals: MonitorVisuals,
     pub monitor_mode: MonitorAudioMode,
     pub monitor_volume: f32,
+    pub input_gain_db: f32,
     pub denoiser: DenoiserMode,
     pub latency_ms: u32,
     pub auto_lab: bool,
@@ -180,8 +181,9 @@ impl Default for RecorderWorkspaceState {
             custom_cue_sheet: None,
             visuals: MonitorVisuals::Both,
             monitor_mode: MonitorAudioMode::BgmOnly,
-            monitor_volume: 0.8,
-            denoiser: DenoiserMode::Light,
+            monitor_volume: 0.8_f32,
+            input_gain_db: 6.0_f32,
+            denoiser: DenoiserMode::Off,
             latency_ms: 50,
             auto_lab: true,
             auto_next: true,
@@ -213,6 +215,7 @@ impl RecorderWorkspaceState {
                 }
             }
         }
+        self.engine.set_input_gain_db(self.input_gain_db);
         if self.monitor_mode == MonitorAudioMode::BgmAndVoice {
             self.engine.set_voice_monitor(true, self.monitor_volume);
         }
@@ -1090,6 +1093,17 @@ impl RecorderWorkspaceState {
                                         .color(Color32::from_rgb(230, 184, 76)),
                                 );
                             }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.input_gain_db, 0.0_f32..=24.0_f32)
+                                    .suffix(" dB")
+                                    .text("Mic Gain"),
+                            )
+                            .changed()
+                        {
+                            self.engine.set_input_gain_db(self.input_gain_db);
                         }
 
                         // Output Device (Headphones / Bluetooth TWS / Speakers)

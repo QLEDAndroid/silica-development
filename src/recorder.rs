@@ -666,76 +666,103 @@ pub fn apply_lightweight_denoiser(samples: &mut [f32], sr: u32, mode: DenoiserMo
     }
     apply_highpass_80hz(samples, sr);
 
-    let fft_len = 512usize;
-    let hop = fft_len / 2;
+    let fft_len = 1024usize;
+    let hop = fft_len / 4;
+    let pad = fft_len;
+    let orig_len = samples.len();
+
+    let mut padded = vec![0.0_f32; orig_len + 2 * pad];
+    padded[pad..pad + orig_len].copy_from_slice(samples);
+
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(fft_len);
     let ifft = planner.plan_fft_inverse(fft_len);
 
     let win: Vec<f32> = (0..fft_len)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / fft_len as f32).cos())
+        .map(|i| 0.5_f32 - 0.5_f32 * (2.0_f32 * std::f32::consts::PI * i as f32 / fft_len as f32).cos())
         .collect();
 
-    let n_frames = (samples.len().saturating_sub(fft_len)) / hop + 1;
+    let n_frames = (padded.len().saturating_sub(fft_len)) / hop + 1;
     if n_frames < 4 {
         return;
     }
 
     let mut frame_specs: Vec<Vec<Complex<f32>>> = Vec::with_capacity(n_frames);
-    let mut frame_energies: Vec<(usize, f32)> = Vec::with_capacity(n_frames);
+    let mut frame_rms: Vec<(usize, f32)> = Vec::with_capacity(n_frames);
 
     for fi in 0..n_frames {
         let off = fi * hop;
+        let mut sq_sum = 0.0_f32;
         let mut buf: Vec<Complex<f32>> = (0..fft_len)
-            .map(|i| Complex::new(samples[off + i] * win[i], 0.0))
+            .map(|i| {
+                let v = padded[off + i];
+                sq_sum += v * v;
+                Complex::new(v * win[i], 0.0_f32)
+            })
             .collect();
+        let rms = (sq_sum / fft_len as f32).sqrt();
         fft.process(&mut buf);
-        let energy: f32 = buf.iter().take(fft_len / 2 + 1).map(|c| c.norm_sqr()).sum();
-        frame_energies.push((fi, energy));
+        if off >= pad && off + fft_len <= pad + orig_len {
+            frame_rms.push((fi, rms));
+        }
         frame_specs.push(buf);
     }
 
-    // Estimate ambient noise floor from the quietest 20% of frames
-    frame_energies.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let n_noise = (n_frames / 5).max(1);
+    if frame_rms.is_empty() {
+        return;
+    }
+
+    // Only estimate noise from genuinely quiet frames (RMS < -36 dB) so continuous singing is NEVER subtracted
+    frame_rms.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let quiet_frames: Vec<usize> = frame_rms
+        .iter()
+        .filter(|(_, r)| *r < 0.0158_f32)
+        .take((frame_rms.len() / 10).max(2))
+        .map(|(fi, _)| *fi)
+        .collect();
+
+    if quiet_frames.is_empty() {
+        return;
+    }
+
     let mut noise_mag = vec![0.0_f32; fft_len];
-    for &(fi, _) in frame_energies.iter().take(n_noise) {
+    for &fi in &quiet_frames {
         for (k, c) in frame_specs[fi].iter().enumerate() {
             noise_mag[k] += c.norm();
         }
     }
     for m in &mut noise_mag {
-        *m /= n_noise as f32;
+        *m /= quiet_frames.len() as f32;
     }
 
-    // Gentle floor & oversubtraction so consonants and singing air remain natural
     let (over_sub, min_gain) = match mode {
-        DenoiserMode::Off => (0.0, 1.0),
-        DenoiserMode::Light => (1.15_f32, 0.25_f32),  // ~ -12 dB cap
-        DenoiserMode::Medium => (1.55_f32, 0.125_f32), // ~ -18 dB cap
+        DenoiserMode::Off => (0.0_f32, 1.0_f32),
+        DenoiserMode::Light => (0.85_f32, 0.40_f32),
+        DenoiserMode::Medium => (1.25_f32, 0.22_f32),
     };
 
-    let mut out = vec![0.0_f32; samples.len()];
-    let mut norm = vec![0.0_f32; samples.len()];
+    let mut out = vec![0.0_f32; padded.len()];
+    let mut norm = vec![0.0_f32; padded.len()];
 
     for (fi, spec) in frame_specs.iter_mut().enumerate() {
         for (k, c) in spec.iter_mut().enumerate() {
-            let mag = c.norm().max(1e-9);
-            let gain = ((mag - over_sub * noise_mag[k]) / mag).clamp(min_gain, 1.0);
+            let mag = c.norm().max(1e-9_f32);
+            let gain = ((mag - over_sub * noise_mag[k]) / mag).clamp(min_gain, 1.0_f32);
             *c *= gain;
         }
         ifft.process(spec);
         let off = fi * hop;
-        let inv_n = 1.0 / fft_len as f32;
+        let inv_n = 1.0_f32 / fft_len as f32;
         for i in 0..fft_len {
             out[off + i] += spec[i].re * inv_n * win[i];
             norm[off + i] += win[i] * win[i];
         }
     }
 
-    for i in 0..samples.len() {
-        if norm[i] > 1e-6 {
-            samples[i] = (out[i] / norm[i]).clamp(-0.99, 0.99);
+    for i in 0..orig_len {
+        let pi = pad + i;
+        if norm[pi] > 1e-6_f32 {
+            samples[i] = (out[pi] / norm[pi]).clamp(-0.99_f32, 0.99_f32);
         }
     }
 }
@@ -952,6 +979,7 @@ pub struct RecorderEngine {
     monitor_ring: Arc<Mutex<VecDeque<f32>>>,
     monitor_enabled: Arc<AtomicBool>,
     monitor_gain: Arc<Mutex<f32>>,
+    input_gain_bits: Arc<AtomicU32>,
 
     // Active recording timing state
     pub is_recording: bool,
@@ -992,7 +1020,8 @@ impl RecorderEngine {
             })),
             monitor_ring: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
             monitor_enabled: Arc::new(AtomicBool::new(false)),
-            monitor_gain: Arc::new(Mutex::new(0.8)),
+            monitor_gain: Arc::new(Mutex::new(0.8_f32)),
+            input_gain_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             is_recording: false,
             is_bgm_running: false,
             bgm_started_at: None,
@@ -1114,6 +1143,11 @@ impl RecorderEngine {
         }
     }
 
+    pub fn set_input_gain_db(&self, db: f32) {
+        let lin = 10.0_f32.powf(db.clamp(-12.0_f32, 24.0_f32) / 20.0_f32);
+        self.input_gain_bits.store(lin.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn set_voice_monitor(&mut self, enabled: bool, gain: f32) {
         let was_enabled = self.monitor_enabled.swap(enabled, Ordering::Relaxed);
         if let Ok(mut g) = self.monitor_gain.lock() {
@@ -1150,6 +1184,7 @@ impl RecorderEngine {
                     self.monitor_ring.clone(),
                     self.monitor_enabled.clone(),
                     self.phone_sample_rate.clone(),
+                    self.input_gain_bits.clone(),
                 )?;
                 self.input_sample_rate = bridge.sample_rate();
                 self.active_input_device = target.to_string();
@@ -1191,11 +1226,25 @@ impl RecorderEngine {
         let meter = self.meter_state.clone();
         let mon_ring = self.monitor_ring.clone();
         let mon_flag = self.monitor_enabled.clone();
+        let gain_bits = self.input_gain_bits.clone();
 
         let process_mono = move |mono_chunk: &[f32]| {
             if mono_chunk.is_empty() {
                 return;
             }
+            let g = f32::from_bits(gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 16.0_f32);
+            let gained: Vec<f32> = mono_chunk
+                .iter()
+                .map(|&raw| {
+                    let v = raw * g;
+                    if v.abs() > 0.92_f32 {
+                        v.signum() * (0.92_f32 + 0.07_f32 * ((v.abs() - 0.92_f32) * 4.0_f32).tanh())
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let mono_chunk = &gained[..];
             let mut peak = 0.0_f32;
             let mut sum_sq = 0.0_f32;
             for &s in mono_chunk {

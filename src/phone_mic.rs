@@ -177,6 +177,7 @@ pub struct PhoneUsbBridge {
 }
 
 impl PhoneUsbBridge {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         serial: Option<String>,
         capturing: Arc<AtomicBool>,
@@ -185,6 +186,7 @@ impl PhoneUsbBridge {
         monitor_ring: Arc<Mutex<VecDeque<f32>>>,
         monitor_enabled: Arc<AtomicBool>,
         sample_rate: Arc<AtomicU32>,
+        input_gain_bits: Arc<AtomicU32>,
     ) -> Result<Self, String> {
         let adb_bin = find_adb_binary().ok_or_else(|| {
             "ADB not found. Install Android Platform-Tools or place adb.exe next to Silica Creator."
@@ -270,8 +272,9 @@ impl PhoneUsbBridge {
                         let mon = monitor_ring.clone();
                         let men = monitor_enabled.clone();
                         let sr = sr_t.clone();
+                        let gb = input_gain_bits.clone();
                         thread::spawn(move || {
-                            handle_client(stream, &st, &cn, &cap, &buf, &met, &mon, &men, &sr);
+                            handle_client(stream, &st, &cn, &cap, &buf, &met, &mon, &men, &sr, &gb);
                         });
                     }
                 }
@@ -371,6 +374,7 @@ fn handle_client(
     monitor_ring: &Arc<Mutex<VecDeque<f32>>>,
     monitor_enabled: &Arc<AtomicBool>,
     sample_rate: &Arc<AtomicU32>,
+    input_gain_bits: &Arc<AtomicU32>,
 ) {
     let mut header_buf = Vec::with_capacity(1024);
     let mut byte = [0_u8; 1];
@@ -437,6 +441,7 @@ fn handle_client(
             monitor_ring,
             monitor_enabled,
             sample_rate,
+            input_gain_bits,
         );
         connected.store(false, Ordering::Relaxed);
         return;
@@ -466,6 +471,7 @@ fn serve_websocket_pcm(
     monitor_ring: &Arc<Mutex<VecDeque<f32>>>,
     monitor_enabled: &Arc<AtomicBool>,
     sample_rate: &Arc<AtomicU32>,
+    input_gain_bits: &Arc<AtomicU32>,
 ) {
     let mut mono_buf: Vec<f32> = Vec::with_capacity(2048);
 
@@ -541,9 +547,15 @@ fn serve_websocket_pcm(
                 mono_buf.reserve(n_samples);
                 let mut peak = 0.0_f32;
                 let mut sum_sq = 0.0_f32;
+                let gain = f32::from_bits(input_gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 16.0_f32);
                 for chunk in payload.chunks_exact(2) {
                     let s16 = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    let s = (s16 as f32) / 32768.0_f32;
+                    let raw = (s16 as f32) / 32768.0_f32 * gain;
+                    let s = if raw.abs() > 0.92_f32 {
+                        raw.signum() * (0.92_f32 + 0.07_f32 * ((raw.abs() - 0.92_f32) * 4.0_f32).tanh())
+                    } else {
+                        raw
+                    };
                     let a = s.abs();
                     if a > peak {
                         peak = a;
@@ -736,54 +748,106 @@ const PHONE_MIC_HTML: &str = r#"<!doctype html>
     background: #191919; color: #ececec; font-family: system-ui, -apple-system, sans-serif;
   }
   .card {
-    width: min(92vw, 380px); background: #242424; border: 1px solid #353535;
-    border-radius: 14px; padding: 24px; text-align: center; box-sizing: border-box;
+    width: min(92vw, 390px); background: #222222; border: 1px solid #353535;
+    border-radius: 14px; padding: 22px; text-align: center; box-sizing: border-box;
   }
-  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
-  .sub { color: #9c9c9c; font-size: 13px; margin-bottom: 20px; }
+  h1 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
+  .sub { color: #9c9c9c; font-size: 13px; margin-bottom: 16px; }
+  .row { text-align: left; margin-bottom: 12px; }
+  .row label { display: flex; justify-content: space-between; font-size: 12px; color: #b6b6b6; margin-bottom: 5px; }
+  select, input[type=range] {
+    width: 100%; box-sizing: border-box; background: #181818; color: #ececec;
+    border: 1px solid #3c3c3c; border-radius: 8px; padding: 8px 10px; font-size: 13px;
+  }
+  input[type=range] { padding: 0; accent-color: #90EE91; }
   .btn {
-    width: 100%; padding: 15px 18px; border-radius: 10px; border: 0; font-size: 16px;
-    font-weight: 600; cursor: pointer; background: #90EE91; color: #141414;
+    width: 100%; padding: 14px 18px; border-radius: 10px; border: 0; font-size: 16px;
+    font-weight: 600; cursor: pointer; background: #90EE91; color: #141414; margin-top: 4px;
   }
   .btn.active { background: #e05252; color: #fff; }
   .meter-wrap {
-    margin: 18px 0 10px; height: 14px; background: #141414; border-radius: 7px; overflow: hidden;
+    margin: 16px 0 10px; height: 14px; background: #141414; border-radius: 7px; overflow: hidden;
   }
-  .meter-fill { height: 100%; width: 0%; background: #90EE91; transition: width 40ms linear; }
+  .meter-fill { height: 100%; width: 0%; background: #90EE91; }
   .status { font-size: 13px; color: #b6b6b6; min-height: 18px; }
-  .hint { margin-top: 14px; font-size: 12px; color: #7e7e7e; }
+  .hint { margin-top: 12px; font-size: 12px; color: #7e7e7e; line-height: 1.4; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>Silica USB Mic</h1>
-  <div class="sub">Raw Mono PCM over USB Cable</div>
+  <div class="sub">Studio 48 kHz Raw Mono PCM over USB</div>
+  <div class="row">
+    <label><span>Phone Microphone</span></label>
+    <select id="micSel"><option value="">Default Built-in Mic</option></select>
+  </div>
+  <div class="row">
+    <label><span>Mic Boost</span><span id="gainVal">+6.0 dB (2.0x)</span></label>
+    <input id="gainSlider" type="range" min="1.0" max="5.0" step="0.1" value="2.0">
+  </div>
   <button id="toggle" class="btn">Connect Mic</button>
   <div class="meter-wrap"><div id="fill" class="meter-fill"></div></div>
   <div id="status" class="status">Tap Connect Mic to stream to Silica Creator</div>
-  <div class="hint">Keep this screen awake while recording. BGM plays on your PC.</div>
+  <div class="hint">Disconnect Bluetooth earbuds from your phone (pair them to PC only) so Android uses its full-quality built-in mic instead of low-quality Bluetooth HFP.</div>
 </div>
 <script>
 const btn = document.getElementById('toggle');
 const fill = document.getElementById('fill');
 const statusEl = document.getElementById('status');
+const micSel = document.getElementById('micSel');
+const gainSlider = document.getElementById('gainSlider');
+const gainVal = document.getElementById('gainVal');
+
 let ws = null, ctx = null, stream = null, proc = null, running = false;
+let phoneGain = 2.0;
+let lastUiMs = 0;
+
+function updateGainLabel() {
+  phoneGain = parseFloat(gainSlider.value) || 2.0;
+  const db = 20 * Math.log10(phoneGain);
+  gainVal.textContent = `+${db.toFixed(1)} dB (${phoneGain.toFixed(1)}x)`;
+}
+gainSlider.addEventListener('input', updateGainLabel);
+updateGainLabel();
+
+async function refreshMics() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const cur = micSel.value;
+    micSel.innerHTML = '<option value="">Default Built-in Mic</option>';
+    for (const d of devs) {
+      if (d.kind === 'audioinput') {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Microphone ${micSel.options.length}`;
+        micSel.appendChild(opt);
+      }
+    }
+    if (cur) micSel.value = cur;
+  } catch (_) {}
+}
 
 async function startMic() {
   try {
-    statusEl.textContent = 'Requesting microphone...';
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        sampleRate: 44100,
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false
-      }
-    });
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+    statusEl.textContent = 'Requesting raw microphone...';
+    const audioConstraints = {
+      channelCount: 1,
+      sampleRate: { ideal: 48000 },
+      sampleSize: 16,
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false
+    };
+    if (micSel.value) {
+      audioConstraints.deviceId = { exact: micSel.value };
+    }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    refreshMics();
+
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') { await ctx.resume(); }
     const src = ctx.createMediaStreamSource(stream);
-    proc = ctx.createScriptProcessor(1024, 1, 1);
+    proc = ctx.createScriptProcessor(2048, 1, 1);
 
     ws = new WebSocket(`ws://${location.host}/ws`);
     ws.binaryType = 'arraybuffer';
@@ -792,7 +856,9 @@ async function startMic() {
       running = true;
       btn.textContent = 'Disconnect Mic';
       btn.classList.add('active');
-      statusEl.textContent = `Connected • ${(ctx.sampleRate/1000).toFixed(1)} kHz Mono (USB)`;
+      const track = stream.getAudioTracks()[0];
+      const lbl = track && track.label ? ` • ${track.label}` : '';
+      statusEl.textContent = `Connected • ${(ctx.sampleRate/1000).toFixed(1)} kHz Mono${lbl}`;
     };
     ws.onclose = () => stopMic('Disconnected');
     ws.onerror = () => stopMic('USB connection error');
@@ -802,14 +868,22 @@ async function startMic() {
       const input = ev.inputBuffer.getChannelData(0);
       const out = new Int16Array(input.length);
       let peak = 0;
+      const g = phoneGain;
       for (let i = 0; i < input.length; i++) {
-        let s = Math.max(-1, Math.min(1, input[i]));
+        let s = input[i] * g;
+        if (s > 0.92) s = 0.92 + 0.07 * Math.tanh((s - 0.92) * 4.0);
+        else if (s < -0.92) s = -0.92 - 0.07 * Math.tanh((-s - 0.92) * 4.0);
+        if (s > 1) s = 1; else if (s < -1) s = -1;
         const a = Math.abs(s);
         if (a > peak) peak = a;
         out[i] = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
       }
-      fill.style.width = Math.min(100, peak * 120).toFixed(1) + '%';
       ws.send(out.buffer);
+      const now = performance.now();
+      if (now - lastUiMs > 65) {
+        lastUiMs = now;
+        fill.style.width = Math.min(100, peak * 110).toFixed(0) + '%';
+      }
     };
 
     const zero = ctx.createGain();
