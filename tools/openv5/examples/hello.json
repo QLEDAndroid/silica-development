@@ -1,0 +1,4 @@
+{"tempoBpm": 96, "notes": [
+ {"startTick": 0, "durationTick": 480, "pitch": 60, "lyric": "hello"}, {"startTick": 480, "durationTick": 480, "pitch": 62, "lyric": "+"},
+ {"startTick": 960, "durationTick": 960, "pitch": 64, "lyric": "world"}, {"startTick": 2400, "durationTick": 480, "pitch": 65, "lyric": "strange"},
+ {"startTick": 2880, "durationTick": 960, "pitch": 67, "lyric": "things"}]}

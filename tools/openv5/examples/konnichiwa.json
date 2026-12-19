@@ -1,0 +1,6 @@
+{"tempoBpm": 120, "notes": [
+ {"startTick": 0, "durationTick": 480, "pitch": 62, "lyric": "こ"}, {"startTick": 480, "durationTick": 240, "pitch": 64, "lyric": "ん"},
+ {"startTick": 720, "durationTick": 240, "pitch": 65, "lyric": "に"}, {"startTick": 960, "durationTick": 480, "pitch": 67, "lyric": "ち"},
+ {"startTick": 1440, "durationTick": 960, "pitch": 65, "lyric": "は"}, {"startTick": 2880, "durationTick": 480, "pitch": 60, "lyric": "さ"},
+ {"startTick": 3360, "durationTick": 480, "pitch": 62, "lyric": "く"}, {"startTick": 3840, "durationTick": 1920, "pitch": 64, "lyric": "ら"},
+ {"startTick": 5760, "durationTick": 480, "pitch": 64, "lyric": "-"}, {"startTick": 9000, "durationTick": 480, "pitch": 60, "lyric": "きゃ"}]}

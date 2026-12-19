@@ -1,0 +1,4 @@
+{"tempoBpm": 100, "notes": [
+ {"startTick": 0, "durationTick": 480, "pitch": 62, "lyric": "ni"}, {"startTick": 480, "durationTick": 480, "pitch": 64, "lyric": "hao"},
+ {"startTick": 1200, "durationTick": 480, "pitch": 65, "lyric": "zhong"}, {"startTick": 1680, "durationTick": 960, "pitch": 67, "lyric": "guo"},
+ {"startTick": 2640, "durationTick": 480, "pitch": 65, "lyric": "xiang"}, {"startTick": 3120, "durationTick": 960, "pitch": 60, "lyric": "yue"}]}
