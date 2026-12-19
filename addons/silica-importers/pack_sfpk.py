@@ -205,7 +205,7 @@ def pack_sfpk(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="pack_sfpk.py",
-        description="Pack a Synthesizer V R2 STD .nofs voicebank into a Flat Manager .sfpk installer package.",
+        description="Pack an R2 STD .nofs voicebank into an .sfpk installer package.",
     )
     parser.add_argument("--nofs", required=True, help="Path to input .nofs voicebank (e.g. voice.100.nofs)")
     parser.add_argument("--output", "-o", default=None, help="Output .sfpk path (default: <name>_v<ver>.sfpk next to .nofs)")

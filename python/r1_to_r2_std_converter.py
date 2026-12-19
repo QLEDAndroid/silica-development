@@ -2067,14 +2067,14 @@ def build_root_config_x91(
     for g_idx, (g_dir, p_str) in enumerate(zip(group_names, pitch_names)):
         g_label = g_dir.strip() if g_dir and g_dir.strip() else (p_str.strip() if p_str else f"G{g_idx}")
         group_labels.append(g_label)
-        # CRITICAL (verified against official yamine_renri.nofs rows 30-33 & 37-40):
+        # CRITICAL (verified against official official_r2_std.nofs rows 30-33 & 37-40):
         # Each group_mapdir entry MUST be a separate 3-element row [group_label, dir_name, ""],
         # and each pt_model entry MUST be a separate 2-element row [group_label, pt_model_i]!
         group_mapdir_rows.append((0, "group_mapdir", [g_label, g_dir, ""]))
         is_base_g = (g_label not in vc_set and g_dir not in vc_set)
         if is_base_g:
             base_group_labels.append(g_label)
-            # Match official yamine_renri.nofs: only base pitch layers go into pitch_map so voice colors
+            # Match official official_r2_std.nofs: only base pitch layers go into pitch_map so voice colors
             # never compete during automatic pitch selection (selected strictly via Expression Group)!
             canon_p = _to_canonical_pitch(p_str if p_str else g_label)
             pitch_map_rows.append((0, "pitch_map", [g_label, canon_p]))
@@ -2257,8 +2257,11 @@ def build_unit_timeline_txt(
 
 
 _R2_STOP_PLOSIVE_PHONES = frozenset({
-    "cl", "p", "t", "k", "b", "d", "g", "ch", "ts", "j", "dz", "z",
-    "py", "ty", "ky", "by", "dy", "gy", "pau",
+    "cl", "p", "t", "k", "b", "d", "g", "ch", "ts", "j", "dz", "z", "v",
+    "py", "ty", "ky", "kw", "kwh", "by", "dy", "gy", "gw",
+    "tr", "dr", "dx", "jh", "q", "ph", "kh", "tsh",
+    "pf", "tS", "dZ", "tSw", "dZw", "p_t", "t_t", "k_t",
+    "ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h", "dz\\", ":p_}", ":t_}", ":k_}", "?",
 })
 
 

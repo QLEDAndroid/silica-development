@@ -696,7 +696,7 @@ def launch_ui(args):
             canvas.create_text(x0 + 4, (y0 + y1) * 0.5, text=n["lyric"], fill="#FFFFFF", anchor="w", font=("Segoe UI", 8, "bold"))
 
     def open_svp():
-        p = filedialog.askopenfilename(title="Open Synthesizer V Project", filetypes=[("SynthV Project", "*.svp"), ("All Files", "*.*")])
+        p = filedialog.askopenfilename(title="Open .svp Score Project", filetypes=[("SVP Project", "*.svp"), ("All Files", "*.*")])
         if p:
             state["svp_path"] = p
             state["svp_data"] = parse_svp(p)

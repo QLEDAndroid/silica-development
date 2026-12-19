@@ -243,8 +243,6 @@ impl RecorderWorkspaceState {
 
     pub fn on_leave(&mut self) {
         self.engine.stop_all();
-        self.phase = RecPhase::Idle;
-        self.auto_phase_start = None;
         self.engine.set_voice_monitor(false, self.monitor_volume);
         self.engine.close_input();
     }
@@ -934,8 +932,6 @@ impl RecorderWorkspaceState {
                                 for g in &proj.groups_order {
                                     if ui.selectable_label(&self.active_group == g, g).clicked() {
                                         self.engine.stop_all();
-                                        self.phase = RecPhase::Idle;
-                                        self.auto_phase_start = None;
                                         self.active_group = g.clone();
                                         self.last_take_wave.clear();
                                         self.sync_pitch_from_group(g);
@@ -957,8 +953,6 @@ impl RecorderWorkspaceState {
                         if ui.button(folder_lbl).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                 self.engine.stop_all();
-                                self.phase = RecPhase::Idle;
-                                self.auto_phase_start = None;
                                 self.standalone_dir = Some(dir);
                                 self.last_take_wave.clear();
                                 self.refresh_recorded_map(project);
@@ -983,8 +977,6 @@ impl RecorderWorkspaceState {
                                 let sel = !self.is_custom_reclist && self.builtin_reclist == b;
                                 if ui.selectable_label(sel, b.label()).clicked() {
                                     self.engine.stop_all();
-                                    self.phase = RecPhase::Idle;
-                                    self.auto_phase_start = None;
                                     self.builtin_reclist = b;
                                     self.is_custom_reclist = false;
                                     self.reclist = b.load();
@@ -999,8 +991,6 @@ impl RecorderWorkspaceState {
                                     match load_custom_reclist_dir(&dir) {
                                         Ok(pack) => {
                                             self.engine.stop_all();
-                                            self.phase = RecPhase::Idle;
-                                            self.auto_phase_start = None;
                                             self.reclist = pack;
                                             self.is_custom_reclist = true;
                                             self.selected_idx = 0;

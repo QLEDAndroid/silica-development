@@ -1126,13 +1126,15 @@ def build_acoustic_txtp_from_wav(txt_bytes: bytes, x: np.ndarray, sr: int = SAMP
             continue
 
         seg_e = np.convolve(x_hp[s0:s1] * x_hp[s0:s1], kern, mode="same")
-        mx = float(np.max(seg_e))
+        # Skip initial 25% of stop segment when locating release peak so preceding-vowel bleed cannot hijack burst onset
+        search_start = max(win_n, len(seg_e) // 4) if len(seg_e) >= win_n * 4 else 0
+        sub_e = seg_e[search_start:]
+        mx = float(np.max(sub_e)) if len(sub_e) else 0.0
         if mx <= 1e-8:
             out_eps[i - 1] = prev_ep + 0.50 * dur
             continue
 
-        # Locate peak burst energy (preferring the release half for unvoiced stops p/t/k/ts/ch)
-        pk_idx = int(np.argmax(seg_e))
+        pk_idx = search_start + int(np.argmax(sub_e))
         # Walk backward from peak to find burst onset (20% of peak energy)
         thresh = 0.20 * mx
         onset_idx = pk_idx
@@ -1640,15 +1642,21 @@ def sanitize_project_annotations(
             if len(bnds) != len(phs) + 1 or len(phs) == 0:
                 continue
 
+            # Universal silence/breath canonicalization across all languages
+            for i, ph in enumerate(phs):
+                if ph in ("pau", "sp", "SP", "R", "-", "Sil"):
+                    phs[i] = "sil"
+                    n_phone_mapped += 1
+                elif ph == "AP" or (ph.startswith("br") and len(ph) > 2 and ph[2:].isdigit()):
+                    phs[i] = "br"
+                    n_phone_mapped += 1
+
             if is_jp_romaji:
-                # 1. Canonicalize out-of-inventory aliases (br1..5/pau -> sil, fy -> f, etc.)
+                # 1. Canonicalize Japanese romaji out-of-inventory aliases (fy -> f, etc.)
                 oov_hit = False
                 for i, ph in enumerate(phs):
                     if ph in _JP_ROMAJI_CANON_MAP:
                         phs[i] = _JP_ROMAJI_CANON_MAP[ph]
-                        n_phone_mapped += 1
-                    elif ph.startswith("br") and ph[2:].isdigit():
-                        phs[i] = "br"
                         n_phone_mapped += 1
                     elif ph != "br" and ph not in _JP_ROMAJI_UDE_41:
                         oov_hit = True
@@ -1658,8 +1666,8 @@ def sanitize_project_annotations(
                     continue
 
                 # 2. Fix Japanese lowercase 'n' typo when NOT followed by a pure vowel (a/i/u/e/o)
-                # Only convert genuinely sustained moraic N (>= 90ms) so short VOCALOID V->n
-                # consonant transitions (25-75ms) are preserved intact for SynthV diphone selection!
+                # Only convert genuinely sustained moraic N (>= 90ms) so short V->n
+                # consonant transitions (25-75ms) are preserved intact for diphone selection.
                 for i, ph in enumerate(phs):
                     if ph == "n":
                         nxt = phs[i + 1] if i + 1 < len(phs) else "sil"
@@ -1668,21 +1676,23 @@ def sanitize_project_annotations(
                             phs[i] = "N"
                             n_typo_fixed += 1
 
-                # 3. Merge any adjacent duplicate 'sil' segments created by br/pau mapping
-                m_phs: List[str] = [phs[0]]
-                m_bnds: List[float] = [bnds[0]]
-                for i in range(1, len(phs)):
-                    if phs[i] == "sil" and m_phs[-1] == "sil":
-                        continue
-                    m_phs.append(phs[i])
-                    m_bnds.append(bnds[i])
-                m_bnds.append(bnds[-1])
-                phs, bnds = m_phs, m_bnds
-
-                # Skip samples that collapsed to pure silence
-                non_sil_idx = [i for i, p in enumerate(phs) if p != "sil"]
-                if not non_sil_idx:
+            # 3. Merge any adjacent duplicate 'sil' segments across all languages
+            m_phs: List[str] = [phs[0]]
+            m_bnds: List[float] = [bnds[0]]
+            for i in range(1, len(phs)):
+                if phs[i] == "sil" and m_phs[-1] == "sil":
                     continue
+                m_phs.append(phs[i])
+                m_bnds.append(bnds[i])
+            m_bnds.append(bnds[-1])
+            phs, bnds = m_phs, m_bnds
+
+            # Skip samples that collapsed to pure silence
+            non_sil_idx = [i for i, p in enumerate(phs) if p != "sil"]
+            if not non_sil_idx:
+                continue
+
+            if is_jp_romaji:
 
                 # 4. Detect unaligned equal-grid placeholder takes (>=4 non-sil segments with ~identical durs and >220ms consonant)
                 ns_durs = [bnds[i + 1] - bnds[i] for i in non_sil_idx]
@@ -2060,7 +2070,7 @@ def build_r2_std_from_project(
     group_names = [g[0] for g in analyzed_groups]
     pitch_names = [g[0] for g in analyzed_groups]
 
-    # Classify Voice Color groups vs Base/Normal pitch groups (matching official Yamine Renri R2 STD):
+    # Classify Voice Color groups vs Base/Normal pitch groups (matching official official multi-pitch R2 STD R2 STD):
     # - Any group explicitly listed in --voice-colors (matched by raw/resolved name or prefix)
     # - OR any group with `<Prefix>_<Pitch>` where Prefix is not Normal/Main ('N', 'NORMAL', 'MAIN', 'BASE', 'DEFAULT')
     explicit_vc = {v.strip().upper() for v in (voice_colors or []) if v.strip()}

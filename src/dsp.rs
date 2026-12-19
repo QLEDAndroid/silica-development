@@ -941,9 +941,9 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
         let is_stop = matches!(
             lb,
             "k" | "ky" | "kw" | "kwh" | "t" | "ty" | "p" | "py" | "b" | "by" | "d" | "dy" | "g" | "gy" | "gw"
-            | "ch" | "ts" | "tr" | "dr" | "dx" | "dz" | "jh" | "cl" | "q" | "ph" | "kh" | "tsh"
+            | "ch" | "ts" | "j" | "z" | "v" | "tr" | "dr" | "dx" | "dz" | "jh" | "cl" | "q" | "ph" | "kh" | "tsh"
             | "pf" | "tS" | "dZ" | "tSw" | "dZw" | "p_t" | "t_t" | "k_t"
-            | "ts\\" | "ts\\h" | "ts\\_h" | "dz\\" | ":p_}" | ":t_}" | ":k_}" | "?"
+            | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "ts`h" | "dz\\" | ":p_}" | ":t_}" | ":k_}" | "?"
         );
         if !is_stop {
             continue;
@@ -971,15 +971,18 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
             psum[j + 1] = psum[j] + v * v;
         }
         let mut seg_e = vec![0.0f64; slen];
-        let mut mx = 0.0f64;
-        let mut pk_idx = 0usize;
         for j in 0..slen {
             let a = j.saturating_sub(half_w);
             let b = (j + half_w + 1).min(slen);
-            let e = (psum[b] - psum[a]) / (b - a).max(1) as f64;
-            seg_e[j] = e;
-            if e > mx {
-                mx = e;
+            seg_e[j] = (psum[b] - psum[a]) / (b - a).max(1) as f64;
+        }
+        // Skip initial 25% of stop segment when locating release peak so preceding-vowel bleed cannot hijack burst onset
+        let search_start = if slen >= win_n * 4 { (slen / 4).max(win_n) } else { 0 };
+        let mut mx = 0.0f64;
+        let mut pk_idx = search_start;
+        for j in search_start..slen {
+            if seg_e[j] > mx {
+                mx = seg_e[j];
                 pk_idx = j;
             }
         }
