@@ -2074,7 +2074,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
 
         let exp_f0 = group_exp_f0s[gi];
         if let Some(m) = exp_f0 {
-            log(format!("[{gname}] Locked YIN pitch window around group median {m:.1} Hz ({} WAVs via Rayon)", smps.len()));
+            log(format!("[{gname}] Locked pitch window around group median {m:.1} Hz ({} WAVs)", smps.len()));
         }
         let reg_comp_db = if let Some(m) = exp_f0 {
             (-1.2 * (m / ref_f0_hz).log2()).clamp(-1.5, 1.5)
@@ -2418,7 +2418,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 }
                 final_lbl = format!("{disp_l}_{p}_{idx}");
             }
-            log(format!("[VoiceColor] Disambiguated duplicate Expression Group alias '{}' -> '{}'.", disp_l, final_lbl));
+            log(format!("[VoiceColor] Renamed duplicate Voice Color '{}' -> '{}'.", disp_l, final_lbl));
         }
         used_labels.insert(final_lbl.clone());
         group_names.push(dir_n.clone());
@@ -2437,7 +2437,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     }
     if !voice_color_groups.is_empty() {
         log(format!(
-            "Base pitch groups (pitch_map/pt_group): {:?} | Voice Color groups: {:?}",
+            "Base pitch groups: {:?} | Voice Colors: {:?}",
             base_pitch_groups, voice_color_groups
         ));
     }
@@ -2445,7 +2445,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     // Serialize NOFS v10
     let mut writer = NofsWriter::new();
     if cfg.store_llsm {
-        log("[Note] Native Rust compiler uses LCOD72 (use_enc_only=1); ignoring --hq/store_llsm to guarantee playable .nofs output.".into());
+        log("[Note] Using standard compact encoding for .nofs output.".into());
     }
     let use_enc_only = true;
     let x91 = build_root_config_x91(
@@ -2496,7 +2496,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     };
     if !active_rules.is_empty() {
         writer.add_plaintext(b"\x92", encode_substitution_rules(&active_rules), false);
-        log(format!("[R2] Embedded {} target substitution rule(s) (0x92).", active_rules.len()));
+        log(format!("Embedded {} phoneme substitution rule(s).", active_rules.len()));
     }
 
     // Clean, studio-calibrated R2 models by default:

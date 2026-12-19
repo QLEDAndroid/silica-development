@@ -1,0 +1,53 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_e_a_eo_a	a - a - e - a - eo - a  (Korean vowels)	sil 6 6 e_o 6 V 6 sil
+a_o_a_u_a_eu	a - o - a - u - a - eu  (Korean vowels)	sil 6 o 6 u 6 M sil
+eu_a_i_e_e_eo	eu - a - i - e - e - eo  (Korean vowels)	sil M 6 i e_o e_o V sil
+eo_e_o_e_u_e	eo - e - o - e - u - e  (Korean vowels)	sil V e_o o e_o u e_o sil
+e_eu_e_i_eo_eo	e - eu - e - i - eo - eo  (Korean vowels)	sil e_o M e_o i V V sil
+eo_o_eo_u_eo_eu	eo - o - eo - u - eo - eu  (Korean vowels)	sil V o V u V M sil
+eu_eo_i_o_o_u	eu - eo - i - o - o - u  (Korean vowels)	sil M V i o o u sil
+u_o_eu_o_i_u	u - o - eu - o - i - u  (Korean vowels)	sil u o M o i u sil
+u_u_eu_u_i_eu	u - u - eu - u - i - eu  (Korean vowels)	sil u u M u i M sil
+eu_eu_i_i_a	eu - eu - i - i - a  (Korean vowels)	sil M M i i 6 sil
+ya_yeo_yo_yu_ye	ya - yeo - yo - yu - ye  (야 여 요 유 예)	sil j 6 j V j o j u j e_o sil
+wa_weo_we_wi_ui	wa - weo - we - wi - ui  (와 워 웨 위 의)	sil w 6 w V w e_o w i M_ i sil
+pa_ape_epeo_eopo	pa - ape - epeo - eopo	sil p 6 6 p e_o e_o p V V p o sil
+opu_upeu_eupi_ipa	opu - upeu - eupi - ipa	sil o p u u p M M p i i p 6 sil
+ba_abe_ebeo_eobo	ba - abe - ebeo - eobo	sil b 6 6 b e_o e_o b V V b o sil
+obu_ubeu_eubi_iba	obu - ubeu - eubi - iba	sil o b u u b M M b i i b 6 sil
+ppa_appe_eppeo_eoppo	ppa - appe - eppeo - eoppo	sil p_t 6 6 p_t e_o e_o p_t V V p_t o sil
+oppu_uppeu_euppi_ippa	oppu - uppeu - euppi - ippa	sil o p_t u u p_t M M p_t i i p_t 6 sil
+ta_ate_eteo_eoto	ta - ate - eteo - eoto	sil t 6 6 t e_o e_o t V V t o sil
+otu_uteu_euti_ita	otu - uteu - euti - ita	sil o t u u t M M t i i t 6 sil
+da_ade_edeo_eodo	da - ade - edeo - eodo	sil d 6 6 d e_o e_o d V V d o sil
+odu_udeu_eudi_ida	odu - udeu - eudi - ida	sil o d u u d M M d i i d 6 sil
+tta_atte_etteo_eotto	tta - atte - etteo - eotto	sil t_t 6 6 t_t e_o e_o t_t V V t_t o sil
+ottu_utteu_eutti_itta	ottu - utteu - eutti - itta	sil o t_t u u t_t M M t_t i i t_t 6 sil
+ka_ake_ekeo_eoko	ka - ake - ekeo - eoko	sil k 6 6 k e_o e_o k V V k o sil
+oku_ukeu_euki_ika	oku - ukeu - euki - ika	sil o k u u k M M k i i k 6 sil
+ga_age_egeo_eogo	ga - age - egeo - eogo	sil g 6 6 g e_o e_o g V V g o sil
+ogu_ugeu_eugi_iga	ogu - ugeu - eugi - iga	sil o g u u g M M g i i g 6 sil
+kka_akke_ekkeo_eokko	kka - akke - ekkeo - eokko	sil k_t 6 6 k_t e_o e_o k_t V V k_t o sil
+okku_ukkeu_eukki_ikka	okku - ukkeu - eukki - ikka	sil o k_t u u k_t M M k_t i i k_t 6 sil
+ja_aje_ejeo_eojo	ja - aje - ejeo - eojo	sil dz\ 6 6 dz\ e_o e_o dz\ V V dz\ o sil
+oju_ujeu_euji_ija	oju - ujeu - euji - ija	sil o dz\ u u dz\ M M dz\ i i dz\ 6 sil
+cha_ache_echeo_eocho	cha - ache - echeo - eocho	sil ts\h 6 6 ts\h e_o e_o ts\h V V ts\h o sil
+ochu_ucheu_euchi_icha	ochu - ucheu - euchi - icha	sil o ts\h u u ts\h M M ts\h i i ts\h 6 sil
+jja_ajje_ejjeo_eojjo	jja - ajje - ejjeo - eojjo	sil ts\_h 6 6 ts\_h e_o e_o ts\_h V V ts\_h o sil
+ojju_ujjeu_eujji_ijja	ojju - ujjeu - eujji - ijja	sil o ts\_h u u ts\_h M M ts\_h i i ts\_h 6 sil
+sa_ase_eseo_eoso	sa - ase - eseo - eoso	sil s 6 6 s e_o e_o s V V s o sil
+osu_useu_eusi_isa	osu - useu - eusi - isa	sil o s u u s M M s i i s 6 sil
+ssa_asse_esseo_eosso	ssa - asse - esseo - eosso	sil s_t 6 6 s_t e_o e_o s_t V V s_t o sil
+ossu_usseu_eussi_issa	ossu - usseu - eussi - issa	sil o s_t u u s_t M M s_t i i s_t 6 sil
+ha_ahe_eheo_eoho	ha - ahe - eheo - eoho	sil h 6 6 h e_o e_o h V V h o sil
+ohu_uheu_euhi_iha	ohu - uheu - euhi - iha	sil o h u u h M M h i i h 6 sil
+ma_ame_emeo_eomo	ma - ame - emeo - eomo	sil m 6 6 m e_o e_o m V V m o sil
+omu_umeu_eumi_ima	omu - umeu - eumi - ima	sil o m u u m M M m i i m 6 sil
+na_ane_eneo_eono	na - ane - eneo - eono	sil n 6 6 n e_o e_o n V V n o sil
+onu_uneu_euni_ina	onu - uneu - euni - ina	sil o n u u n M M n i i n 6 sil
+ra_are_ereo_eoro	ra - are - ereo - eoro	sil 4 6 6 4 e_o e_o 4 V V 4 o sil
+oru_ureu_euri_ira	oru - ureu - euri - ira	sil o 4 u u 4 M M 4 i i 4 6 sil
+ap_at_ak_ip_it_ik	ap - at - ak - ip - it - ik  (batchim stops)	sil 6 p 6 t 6 k i p i t i k sil
+am_an_ang_al_um_un_ung_ul	am - an - ang - al - um - un - ung - ul  (batchim sonorants)	sil 6 m 6 n 6 N 6 l u m u n u N u l sil
+anga_angda_alla_amba	an-ga - ang-da - al-la - am-ba  (batchim transitions)	sil 6 n g 6 6 N d 6 6 l l 6 6 m b 6 sil
+a_cl_a_i_cl_i_u_cl_u_o_cl_o	a'a - i'i - u'u - o'o  (glottal stop)	sil 6 cl 6 i cl i u cl u o cl o sil

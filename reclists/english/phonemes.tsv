@@ -1,0 +1,88 @@
+filename	readable_prompt	silica_r2_phonemes
+ah_ah_ee_ah_uu_ah	ah - ah - ee - ah - uu - ah  [aa aa iy aa uw aa]	sil aa aa iy aa uw aa sil
+ah_eh_ah_oh_ee_ee	ah - eh - ah - oh - ee - ee  [aa eh aa ow iy iy]	sil aa eh aa ow iy iy sil
+ee_uu_ee_eh_ee_oh	ee - uu - ee - eh - ee - oh  [iy uw iy eh iy ow]	sil iy uw iy eh iy ow sil
+oh_uu_uu_eh_uu_oh	oh - uu - uu - eh - uu - oh  [ow uw uw eh uw ow]	sil ow uw uw eh uw ow sil
+oh_eh_eh_oh_oh_ah	oh - eh - eh - oh - oh - ah  [ow eh eh ow ow aa]	sil ow eh eh ow ow aa sil
+ae_eh_ih_ee_ay_ai	ae - eh - ih - ee - ay - ai  (cat - bed - bit - see - say - my)	sil ae eh ih iy ey ay sil
+ah_aw_oh_oo_uu_oww	ah - aw - oh - oo - uu - oww  (hot - law - go - book - too - now)	sil aa ao ow uh uw aw sil
+uh_ax_er_oy_ee_ah	uh - ax - er - oy - ee - ah  (cup - about - bird - boy - see - father)	sil ah ax er oy iy aa sil
+ai_oww_oy_ay_oh_uu	ai - oww - oy - ay - oh - uu  (my - now - boy - say - go - too)	sil ay aw oy ey ow uw sil
+ih_ae_uh_oo_er_ax	ih - ae - uh - oo - er - ax  (bit - cat - cup - book - bird - about)	sil ih ae ah uh er ax sil
+eh_ai_aw_oy_uu_ee	eh - ai - aw - oy - uu - ee  (bed - my - law - boy - too - see)	sil eh ay ao oy uw iy sil
+bah_ee_bee_uu_buu	bah - ee - bee - uu - buu  (b)	sil b aa iy b iy uw b uw sil
+eh_beh_oh_boh_ah_buh	eh - beh - oh - boh - ah - buh  (b)	sil eh b eh ow b ow aa b ax sil
+chah_ee_chee_uu_chuu	chah - ee - chee - uu - chuu  (ch)	sil ch aa iy ch iy uw ch uw sil
+eh_cheh_oh_choh_ah_chuh	eh - cheh - oh - choh - ah - chuh  (ch)	sil eh ch eh ow ch ow aa ch ax sil
+dah_ee_dee_uu_duu	dah - ee - dee - uu - duu  (d)	sil d aa iy d iy uw d uw sil
+eh_deh_oh_doh_ah_duh	eh - deh - oh - doh - ah - duh  (d)	sil eh d eh ow d ow aa d ax sil
+dhah_ee_dhee_uu_dhuu	dhah - ee - dhee - uu - dhuu  (dh)	sil dh aa iy dh iy uw dh uw sil
+eh_dheh_oh_dhoh_ah_dhuh	eh - dheh - oh - dhoh - ah - dhuh  (dh)	sil eh dh eh ow dh ow aa dh ax sil
+drah_ee_dree_uu_druu	drah - ee - dree - uu - druu  (dr)	sil dr aa iy dr iy uw dr uw sil
+eh_dreh_oh_droh_ah_druh	eh - dreh - oh - droh - ah - druh  (dr)	sil eh dr eh ow dr ow aa dr ax sil
+fah_ee_fee_uu_fuu	fah - ee - fee - uu - fuu  (f)	sil f aa iy f iy uw f uw sil
+eh_feh_oh_foh_ah_fuh	eh - feh - oh - foh - ah - fuh  (f)	sil eh f eh ow f ow aa f ax sil
+gah_ee_gee_uu_guu	gah - ee - gee - uu - guu  (g)	sil g aa iy g iy uw g uw sil
+eh_geh_oh_goh_ah_guh	eh - geh - oh - goh - ah - guh  (g)	sil eh g eh ow g ow aa g ax sil
+hah_ee_hee_uu_huu	hah - ee - hee - uu - huu  (hh)	sil hh aa iy hh iy uw hh uw sil
+eh_heh_oh_hoh_ah_huh	eh - heh - oh - hoh - ah - huh  (hh)	sil eh hh eh ow hh ow aa hh ax sil
+jah_ee_jee_uu_juu	jah - ee - jee - uu - juu  (jh)	sil jh aa iy jh iy uw jh uw sil
+eh_jeh_oh_joh_ah_juh	eh - jeh - oh - joh - ah - juh  (jh)	sil eh jh eh ow jh ow aa jh ax sil
+kah_ee_kee_uu_kuu	kah - ee - kee - uu - kuu  (k)	sil k aa iy k iy uw k uw sil
+eh_keh_oh_koh_ah_kuh	eh - keh - oh - koh - ah - kuh  (k)	sil eh k eh ow k ow aa k ax sil
+lah_ee_lee_uu_luu	lah - ee - lee - uu - luu  (l)	sil l aa iy l iy uw l uw sil
+eh_leh_oh_loh_ah_luh	eh - leh - oh - loh - ah - luh  (l)	sil eh l eh ow l ow aa l ax sil
+mah_ee_mee_uu_muu	mah - ee - mee - uu - muu  (m)	sil m aa iy m iy uw m uw sil
+eh_meh_oh_moh_ah_muh	eh - meh - oh - moh - ah - muh  (m)	sil eh m eh ow m ow aa m ax sil
+nah_ee_nee_uu_nuu	nah - ee - nee - uu - nuu  (n)	sil n aa iy n iy uw n uw sil
+eh_neh_oh_noh_ah_nuh	eh - neh - oh - noh - ah - nuh  (n)	sil eh n eh ow n ow aa n ax sil
+pah_ee_pee_uu_puu	pah - ee - pee - uu - puu  (p)	sil p aa iy p iy uw p uw sil
+eh_peh_oh_poh_ah_puh	eh - peh - oh - poh - ah - puh  (p)	sil eh p eh ow p ow aa p ax sil
+rah_ee_ree_uu_ruu	rah - ee - ree - uu - ruu  (r)	sil r aa iy r iy uw r uw sil
+eh_reh_oh_roh_ah_ruh	eh - reh - oh - roh - ah - ruh  (r)	sil eh r eh ow r ow aa r ax sil
+sah_ee_see_uu_suu	sah - ee - see - uu - suu  (s)	sil s aa iy s iy uw s uw sil
+eh_seh_oh_soh_ah_suh	eh - seh - oh - soh - ah - suh  (s)	sil eh s eh ow s ow aa s ax sil
+shah_ee_shee_uu_shuu	shah - ee - shee - uu - shuu  (sh)	sil sh aa iy sh iy uw sh uw sil
+eh_sheh_oh_shoh_ah_shuh	eh - sheh - oh - shoh - ah - shuh  (sh)	sil eh sh eh ow sh ow aa sh ax sil
+tah_ee_tee_uu_tuu	tah - ee - tee - uu - tuu  (t)	sil t aa iy t iy uw t uw sil
+eh_teh_oh_toh_ah_tuh	eh - teh - oh - toh - ah - tuh  (t)	sil eh t eh ow t ow aa t ax sil
+thah_ee_thee_uu_thuu	thah - ee - thee - uu - thuu  (th)	sil th aa iy th iy uw th uw sil
+eh_theh_oh_thoh_ah_thuh	eh - theh - oh - thoh - ah - thuh  (th)	sil eh th eh ow th ow aa th ax sil
+trah_ee_tree_uu_truu	trah - ee - tree - uu - truu  (tr)	sil tr aa iy tr iy uw tr uw sil
+eh_treh_oh_troh_ah_truh	eh - treh - oh - troh - ah - truh  (tr)	sil eh tr eh ow tr ow aa tr ax sil
+vah_ee_vee_uu_vuu	vah - ee - vee - uu - vuu  (v)	sil v aa iy v iy uw v uw sil
+eh_veh_oh_voh_ah_vuh	eh - veh - oh - voh - ah - vuh  (v)	sil eh v eh ow v ow aa v ax sil
+wah_ee_wee_uu_wuu	wah - ee - wee - uu - wuu  (w)	sil w aa iy w iy uw w uw sil
+eh_weh_oh_woh_ah_wuh	eh - weh - oh - woh - ah - wuh  (w)	sil eh w eh ow w ow aa w ax sil
+yah_ee_yee_uu_yuu	yah - ee - yee - uu - yuu  (y)	sil y aa iy y iy uw y uw sil
+eh_yeh_oh_yoh_ah_yuh	eh - yeh - oh - yoh - ah - yuh  (y)	sil eh y eh ow y ow aa y ax sil
+zah_ee_zee_uu_zuu	zah - ee - zee - uu - zuu  (z)	sil z aa iy z iy uw z uw sil
+eh_zeh_oh_zoh_ah_zuh	eh - zeh - oh - zoh - ah - zuh  (z)	sil eh z eh ow z ow aa z ax sil
+zhah_ee_zhee_uu_zhuu	zhah - ee - zhee - uu - zhuu  (zh)	sil zh aa iy zh iy uw zh uw sil
+eh_zheh_oh_zhoh_ah_zhuh	eh - zheh - oh - zhoh - ah - zhuh  (zh)	sil eh zh eh ow zh ow aa zh ax sil
+ahb_ihb_uuch_ehch	ahb - ihb - uuch - ehch  (codas -b, -ch)	sil aa b ih b uw ch eh ch sil
+ahd_ihd_uudh_ehdh	ahd - ihd - uudh - ehdh  (codas -d, -dh)	sil aa d ih d uw dh eh dh sil
+ahf_ihf_uug_ehg	ahf - ihf - uug - ehg  (codas -f, -g)	sil aa f ih f uw g eh g sil
+ahj_ihj_uuk_ehk	ahj - ihj - uuk - ehk  (codas -jh, -k)	sil aa jh ih jh uw k eh k sil
+ahl_ihl_uum_ehm	ahl - ihl - uum - ehm  (codas -l, -m)	sil aa l ih l uw m eh m sil
+ahn_ihn_uung_ehng	ahn - ihn - uung - ehng  (codas -n, -ng)	sil aa n ih n uw ng eh ng sil
+ahp_ihp_uur_ehr	ahp - ihp - uur - ehr  (codas -p, -r)	sil aa p ih p uw r eh r sil
+ahs_ihs_uush_ehsh	ahs - ihs - uush - ehsh  (codas -s, -sh)	sil aa s ih s uw sh eh sh sil
+aht_iht_uuth_ehth	aht - iht - uuth - ehth  (codas -t, -th)	sil aa t ih t uw th eh th sil
+ahv_ihv_uuz_ehz	ahv - ihv - uuz - ehz  (codas -v, -z)	sil aa v ih v uw z eh z sil
+ahzh_ihzh_uung_ehng	ahzh - ihzh - uung - ehng  (codas -zh, -ng)	sil aa zh ih zh uw ng eh ng sil
+ahd_uh_eed_uh_uud_uh	ah-d-uh - ee-d-uh - uu-d-uh  (flap 'dx' like butter/water)	sil aa dx ax iy dx ax uw dx ax sil
+ehd_er_ohd_er_aid_uh	eh-d-er - oh-d-er - ai-d-uh  (flap 'dx')	sil eh dx er ow dx er ay dx ax sil
+uh_q_oh_ee_cl_ee_ah_cl_ah	uh-oh - ee'ee - ah'ah  (glottal 'q' & 'cl')	sil ah q ow iy cl iy aa cl aa sil
+ihng_ah_aeng_ee_awng_uu	ing-ah - ang-ee - ong-uu  (velar 'ng')	sil ih ng aa ae ng iy ao ng uw sil
+br_ah_br_ee_br_uu_eh_br	(breath) ah - (breath) ee - (breath) uu - eh (breath)	sil br aa br iy br uw eh br sil
+stah_spee_skuu_streh	stah - spee - skuu - streh	sil s t aa s p iy s k uw s t r eh sil
+plah_pree_kluu_kreh	plah - pree - kluu - kreh	sil p l aa p r iy k l uw k r eh sil
+blah_bree_gluu_greh	blah - bree - gluu - greh	sil b l aa b r iy g l uw g r eh sil
+flah_free_sluu_sweh	flah - free - sluu - sweh	sil f l aa f r iy s l uw s w eh sil
+smah_snee_twuu_kweh	smah - snee - twuu - kweh	sil s m aa s n iy t w uw k w eh sil
+ahnt_ehnd_ihnk_uhmp	ahnt - ehnd - ihnk - uhmp	sil aa n t eh n d ih n k ah m p sil
+ahns_ehnz_ihts_uhdz	ahns - ehnz - ihts - uhdz	sil aa n s eh n z ih t s ah d z sil
+ahkt_ehpt_ihft_uhks	ahkt - ehpt - ihft - uhks	sil aa k t eh p t ih f t ah k s sil
+ohld_ehlt_ahrd_awrt	ohld - ehlt - ahrd - awrt	sil ow l d eh l t aa r d ao r t sil
+ahrn_ahrm_erl_ihln	ahrn - ahrm - erl - ihln	sil aa r n aa r m er l ih l n sil

@@ -1,0 +1,52 @@
+a_a_e_a_eo_a	a - a - e - a - eo - a  (Korean vowels)
+a_o_a_u_a_eu	a - o - a - u - a - eu  (Korean vowels)
+eu_a_i_e_e_eo	eu - a - i - e - e - eo  (Korean vowels)
+eo_e_o_e_u_e	eo - e - o - e - u - e  (Korean vowels)
+e_eu_e_i_eo_eo	e - eu - e - i - eo - eo  (Korean vowels)
+eo_o_eo_u_eo_eu	eo - o - eo - u - eo - eu  (Korean vowels)
+eu_eo_i_o_o_u	eu - eo - i - o - o - u  (Korean vowels)
+u_o_eu_o_i_u	u - o - eu - o - i - u  (Korean vowels)
+u_u_eu_u_i_eu	u - u - eu - u - i - eu  (Korean vowels)
+eu_eu_i_i_a	eu - eu - i - i - a  (Korean vowels)
+ya_yeo_yo_yu_ye	ya - yeo - yo - yu - ye  (야 여 요 유 예)
+wa_weo_we_wi_ui	wa - weo - we - wi - ui  (와 워 웨 위 의)
+pa_ape_epeo_eopo	pa - ape - epeo - eopo
+opu_upeu_eupi_ipa	opu - upeu - eupi - ipa
+ba_abe_ebeo_eobo	ba - abe - ebeo - eobo
+obu_ubeu_eubi_iba	obu - ubeu - eubi - iba
+ppa_appe_eppeo_eoppo	ppa - appe - eppeo - eoppo
+oppu_uppeu_euppi_ippa	oppu - uppeu - euppi - ippa
+ta_ate_eteo_eoto	ta - ate - eteo - eoto
+otu_uteu_euti_ita	otu - uteu - euti - ita
+da_ade_edeo_eodo	da - ade - edeo - eodo
+odu_udeu_eudi_ida	odu - udeu - eudi - ida
+tta_atte_etteo_eotto	tta - atte - etteo - eotto
+ottu_utteu_eutti_itta	ottu - utteu - eutti - itta
+ka_ake_ekeo_eoko	ka - ake - ekeo - eoko
+oku_ukeu_euki_ika	oku - ukeu - euki - ika
+ga_age_egeo_eogo	ga - age - egeo - eogo
+ogu_ugeu_eugi_iga	ogu - ugeu - eugi - iga
+kka_akke_ekkeo_eokko	kka - akke - ekkeo - eokko
+okku_ukkeu_eukki_ikka	okku - ukkeu - eukki - ikka
+ja_aje_ejeo_eojo	ja - aje - ejeo - eojo
+oju_ujeu_euji_ija	oju - ujeu - euji - ija
+cha_ache_echeo_eocho	cha - ache - echeo - eocho
+ochu_ucheu_euchi_icha	ochu - ucheu - euchi - icha
+jja_ajje_ejjeo_eojjo	jja - ajje - ejjeo - eojjo
+ojju_ujjeu_eujji_ijja	ojju - ujjeu - eujji - ijja
+sa_ase_eseo_eoso	sa - ase - eseo - eoso
+osu_useu_eusi_isa	osu - useu - eusi - isa
+ssa_asse_esseo_eosso	ssa - asse - esseo - eosso
+ossu_usseu_eussi_issa	ossu - usseu - eussi - issa
+ha_ahe_eheo_eoho	ha - ahe - eheo - eoho
+ohu_uheu_euhi_iha	ohu - uheu - euhi - iha
+ma_ame_emeo_eomo	ma - ame - emeo - eomo
+omu_umeu_eumi_ima	omu - umeu - eumi - ima
+na_ane_eneo_eono	na - ane - eneo - eono
+onu_uneu_euni_ina	onu - uneu - euni - ina
+ra_are_ereo_eoro	ra - are - ereo - eoro
+oru_ureu_euri_ira	oru - ureu - euri - ira
+ap_at_ak_ip_it_ik	ap - at - ak - ip - it - ik  (batchim stops)
+am_an_ang_al_um_un_ung_ul	am - an - ang - al - um - un - ung - ul  (batchim sonorants)
+anga_angda_alla_amba	an-ga - ang-da - al-la - am-ba  (batchim transitions)
+a_cl_a_i_cl_i_u_cl_u_o_cl_o	a'a - i'i - u'u - o'o  (glottal stop)

@@ -1,0 +1,61 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_e_a_i_a	a - a - e - a - i - a  (ou=[u], u=[y])	sil a a e a i a sil
+a_o_a_ou_a_u	a - o - a - ou - a - u  (ou=[u], u=[y])	sil a o a u a y sil
+u_e_e_i_e_o	u - e - e - i - e - o  (ou=[u], u=[y])	sil y e e i e o sil
+o_e_ou_e_u_i	o - e - ou - e - u - i  (ou=[u], u=[y])	sil o e u e y i sil
+i_i_o_i_ou_i	i - i - o - i - ou - i  (ou=[u], u=[y])	sil i i o i u i sil
+i_u_o_o_ou_o	i - u - o - o - ou - o  (ou=[u], u=[y])	sil i y o o u o sil
+o_u_ou_ou_u_u	o - u - ou - ou - u - u  (ou=[u], u=[y])	sil o y u u y y sil
+u_a	u - a  (ou=[u], u=[y])	sil y a sil
+e_eh_eu_oe_u	é - è - e(schwa) - eu(peu) - eu(peur) - u	sil e E @ 2 9 y sil
+o_oh_ou_a_eh_oh	eau(o) - or(O) - ou - a - è - or	sil o O u a E O sil
+in_an_on_a_in_an	in - an - on - a - in - an  (nasal vowels)	sil E_~ A_~ O_~ a E_~ A_~ sil
+i_in_o_on_ou_an	i - in - o - on - ou - an  (oral->nasal)	sil i E_~ o O_~ u A_~ sil
+pa_api_ipou_oupu	pa - api - ipou - oupu	sil p a a p i i p u u p y sil
+epe_opo_anpon	épé - opo - anpon	sil e p e o p o A_~ p O_~ sil
+ba_abi_ibou_oubu	ba - abi - ibou - oubu	sil b a a b i i b u u b y sil
+ebe_obo_anbon	ébé - obo - anbon	sil e b e o b o A_~ b O_~ sil
+ta_ati_itou_outu	ta - ati - itou - outu	sil t a a t i i t u u t y sil
+ete_oto_anton	été - oto - anton	sil e t e o t o A_~ t O_~ sil
+da_adi_idou_oudu	da - adi - idou - oudu	sil d a a d i i d u u d y sil
+ede_odo_andon	édé - odo - andon	sil e d e o d o A_~ d O_~ sil
+ka_aki_ikou_ouku	ka - aki - ikou - ouku	sil k a a k i i k u u k y sil
+eke_oko_ankon	éké - oko - ankon	sil e k e o k o A_~ k O_~ sil
+ga_agi_igou_ougu	ga - agi - igou - ougu	sil g a a g i i g u u g y sil
+ege_ogo_angon	égé - ogo - angon	sil e g e o g o A_~ g O_~ sil
+fa_afi_ifou_oufu	fa - afi - ifou - oufu	sil f a a f i i f u u f y sil
+efe_ofo_anfon	éfé - ofo - anfon	sil e f e o f o A_~ f O_~ sil
+va_avi_ivou_ouvu	va - avi - ivou - ouvu	sil v a a v i i v u u v y sil
+eve_ovo_anvon	évé - ovo - anvon	sil e v e o v o A_~ v O_~ sil
+sa_asi_isou_ousu	sa - asi - isou - ousu	sil s a a s i i s u u s y sil
+ese_oso_anson	ésé - oso - anson	sil e s e o s o A_~ s O_~ sil
+za_azi_izou_ouzu	za - azi - izou - ouzu	sil z a a z i i z u u z y sil
+eze_ozo_anzon	ézé - ozo - anzon	sil e z e o z o A_~ z O_~ sil
+cha_achi_ichou_ouchu	cha - achi - ichou - ouchu	sil S a a S i i S u u S y sil
+eche_ocho_anchon	éché - ocho - anchon	sil e S e o S o A_~ S O_~ sil
+ja_aji_ijou_ouju	ja - aji - ijou - ouju	sil Z a a Z i i Z u u Z y sil
+eje_ojo_anjon	éjé - ojo - anjon	sil e Z e o Z o A_~ Z O_~ sil
+dja_adji_idjou_oudju	dja - adji - idjou - oudju	sil dZ a a dZ i i dZ u u dZ y sil
+edje_odjo_andjon	édjé - odjo - andjon	sil e dZ e o dZ o A_~ dZ O_~ sil
+ma_ami_imou_oumu	ma - ami - imou - oumu	sil m a a m i i m u u m y sil
+eme_omo_anmon	émé - omo - anmon	sil e m e o m o A_~ m O_~ sil
+na_ani_inou_ounu	na - ani - inou - ounu	sil n a a n i i n u u n y sil
+ene_ono_annon	éné - ono - annon	sil e n e o n o A_~ n O_~ sil
+gna_agni_ignou_ougnu	gna - agni - ignou - ougnu	sil J a a J i i J u u J y sil
+egne_ogno_angnon	égné - ogno - angnon	sil e J e o J o A_~ J O_~ sil
+ang_ing_ong_eng	ang - ing - ong - eng  (parking 'ng')	sil a N i N o N E N sil
+la_ali_ilou_oulu	la - ali - ilou - oulu	sil l a a l i i l u u l y sil
+ele_olo_anlon	élé - olo - anlon	sil e l e o l o A_~ l O_~ sil
+ra_ari_irou_ouru	ra - ari - irou - ouru	sil R a a R i i R u u R y sil
+ere_oro_anron	éré - oro - anron	sil e R e o R o A_~ R O_~ sil
+ya_ayi_iyou_ouyu	ya - ayi - iyou - ouyu	sil j a a j i i j u u j y sil
+eye_oyo_anyon	éyé - oyo - anyon	sil e j e o j o A_~ j O_~ sil
+uia_auii_iuiou_ouuiu	uia - auii - iuiou - ouuiu	sil H a a H i i H u u H y sil
+euie_ouio_anuion	éuié - ouio - anuion	sil e H e o H o A_~ H O_~ sil
+wa_awi_iwou_ouwu	wa - awi - iwou - ouwu	sil w a a w i i w u u w y sil
+ewe_owo_anwon	éwé - owo - anwon	sil e w e o w o A_~ w O_~ sil
+ap_at_ak_af_as_ach_al_ar	ap - at - ak - af - as - ach - al - ar	sil a p a t a k a f a s a S a l a R sil
+ab_ad_ag_av_az_aj_am_an	ab - ad - ag - av - az - aj - am - an	sil a b a d a g a v a z a Z a m a n sil
+pra_bre_tri_dro_krou_gru	pra - bré - tri - dro - krou - gru	sil p R a b R e t R i d R o k R u g R y sil
+fra_vre_pli_blo_klou_flu	fra - vré - pli - blo - klou - flu	sil f R a v R e p l i b l o k l u f l y sil
+a_cl_a_e_cl_e_br_a_br_i	a'a - é'é - (breath) a - (breath) i	sil a cl a e cl e br a br i sil

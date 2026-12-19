@@ -1,0 +1,60 @@
+a_a_e_a_i_a	a - a - e - a - i - a  (ou=[u], u=[y])
+a_o_a_ou_a_u	a - o - a - ou - a - u  (ou=[u], u=[y])
+u_e_e_i_e_o	u - e - e - i - e - o  (ou=[u], u=[y])
+o_e_ou_e_u_i	o - e - ou - e - u - i  (ou=[u], u=[y])
+i_i_o_i_ou_i	i - i - o - i - ou - i  (ou=[u], u=[y])
+i_u_o_o_ou_o	i - u - o - o - ou - o  (ou=[u], u=[y])
+o_u_ou_ou_u_u	o - u - ou - ou - u - u  (ou=[u], u=[y])
+u_a	u - a  (ou=[u], u=[y])
+e_eh_eu_oe_u	é - è - e(schwa) - eu(peu) - eu(peur) - u
+o_oh_ou_a_eh_oh	eau(o) - or(O) - ou - a - è - or
+in_an_on_a_in_an	in - an - on - a - in - an  (nasal vowels)
+i_in_o_on_ou_an	i - in - o - on - ou - an  (oral->nasal)
+pa_api_ipou_oupu	pa - api - ipou - oupu
+epe_opo_anpon	épé - opo - anpon
+ba_abi_ibou_oubu	ba - abi - ibou - oubu
+ebe_obo_anbon	ébé - obo - anbon
+ta_ati_itou_outu	ta - ati - itou - outu
+ete_oto_anton	été - oto - anton
+da_adi_idou_oudu	da - adi - idou - oudu
+ede_odo_andon	édé - odo - andon
+ka_aki_ikou_ouku	ka - aki - ikou - ouku
+eke_oko_ankon	éké - oko - ankon
+ga_agi_igou_ougu	ga - agi - igou - ougu
+ege_ogo_angon	égé - ogo - angon
+fa_afi_ifou_oufu	fa - afi - ifou - oufu
+efe_ofo_anfon	éfé - ofo - anfon
+va_avi_ivou_ouvu	va - avi - ivou - ouvu
+eve_ovo_anvon	évé - ovo - anvon
+sa_asi_isou_ousu	sa - asi - isou - ousu
+ese_oso_anson	ésé - oso - anson
+za_azi_izou_ouzu	za - azi - izou - ouzu
+eze_ozo_anzon	ézé - ozo - anzon
+cha_achi_ichou_ouchu	cha - achi - ichou - ouchu
+eche_ocho_anchon	éché - ocho - anchon
+ja_aji_ijou_ouju	ja - aji - ijou - ouju
+eje_ojo_anjon	éjé - ojo - anjon
+dja_adji_idjou_oudju	dja - adji - idjou - oudju
+edje_odjo_andjon	édjé - odjo - andjon
+ma_ami_imou_oumu	ma - ami - imou - oumu
+eme_omo_anmon	émé - omo - anmon
+na_ani_inou_ounu	na - ani - inou - ounu
+ene_ono_annon	éné - ono - annon
+gna_agni_ignou_ougnu	gna - agni - ignou - ougnu
+egne_ogno_angnon	égné - ogno - angnon
+ang_ing_ong_eng	ang - ing - ong - eng  (parking 'ng')
+la_ali_ilou_oulu	la - ali - ilou - oulu
+ele_olo_anlon	élé - olo - anlon
+ra_ari_irou_ouru	ra - ari - irou - ouru
+ere_oro_anron	éré - oro - anron
+ya_ayi_iyou_ouyu	ya - ayi - iyou - ouyu
+eye_oyo_anyon	éyé - oyo - anyon
+uia_auii_iuiou_ouuiu	uia - auii - iuiou - ouuiu
+euie_ouio_anuion	éuié - ouio - anuion
+wa_awi_iwou_ouwu	wa - awi - iwou - ouwu
+ewe_owo_anwon	éwé - owo - anwon
+ap_at_ak_af_as_ach_al_ar	ap - at - ak - af - as - ach - al - ar
+ab_ad_ag_av_az_aj_am_an	ab - ad - ag - av - az - aj - am - an
+pra_bre_tri_dro_krou_gru	pra - bré - tri - dro - krou - gru
+fra_vre_pli_blo_klou_flu	fra - vré - pli - blo - klou - flu
+a_cl_a_e_cl_e_br_a_br_i	a'a - é'é - (breath) a - (breath) i

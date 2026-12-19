@@ -1,5 +1,6 @@
 use crate::addons::{discover_addons, parse_hex_rgb, run_addon_action, run_addon_async, AddonActionContext, AddonEvent, AddonTheme, DiscoveredAddon};
 use crate::audio::AudioPlayer;
+use crate::recorder_ui::{RecorderAction, RecorderWorkspaceState};
 use crate::svp_preview::SvpPreviewState;
 use crate::importer::{run_nofs_import_async, run_s5l_import_async, ImportEvent};
 use crate::dsp::{load_audio_for_editor, run_native_build, BuildConfig, BuildEvent, LoadedAudio, PitchEstimatorMode};
@@ -108,6 +109,7 @@ pub struct SilicaStudioApp {
     active_theme_id: String,
     active_workspace: u8,
     svp_preview: SvpPreviewState,
+    recorder_ui: RecorderWorkspaceState,
 }
 
 impl SilicaStudioApp {
@@ -177,7 +179,7 @@ impl SilicaStudioApp {
             show_inspector: false,
             fit_requested: true,
             ctx_menu_time: 0.0,
-            wizard_language: "Japanese / Romaji".to_string(),
+            wizard_language: "Japanese".to_string(),
             selected_boundary: None,
             show_shortcuts_window: false,
             show_add_group_window: false,
@@ -196,6 +198,7 @@ impl SilicaStudioApp {
             active_theme_id: "default".to_string(),
             active_workspace: 0,
             svp_preview: SvpPreviewState::default(),
+            recorder_ui: RecorderWorkspaceState::default(),
         }
     }
 
@@ -1075,7 +1078,8 @@ impl eframe::App for SilicaStudioApp {
             ctx.request_repaint();
         }
 
-        // Global SVDBCreator shortcuts: Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Home, Ctrl+Up/Down, Space
+        // Global Editor shortcuts (only active in Voicebank Editor workspace)
+        if self.active_workspace == 0 {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
             self.save_current_sample();
         }
@@ -1156,6 +1160,7 @@ impl eframe::App for SilicaStudioApp {
                 self.audio_player
                     .play_slice(&aud.samples, aud.sample_rate, 0.0, aud.duration_sec);
             }
+        }
         }
 
         // 1. TOP MENU BAR + SVDBCreator-STYLE CONTROL STRIP
@@ -1292,9 +1297,9 @@ impl eframe::App for SilicaStudioApp {
                     });
                     ui.menu_button("Settings", |ui| {
                         ui.menu_button("Pitch Estimator", |ui| {
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic (High Accuracy)");
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "YIN (Fast)");
-                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0 (Neural)");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::HarmonicRefined, "Harmonic");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::YinFast, "YIN");
+                            ui.selectable_value(&mut self.pitch_mode, PitchEstimatorMode::SwiftF0Onnx, "SwiftF0");
                         });
                         ui.menu_button("Analysis Threads", |ui| {
                             ui.selectable_value(&mut self.analysis_threads, 0, "Auto (All Cores)");
@@ -1393,20 +1398,71 @@ impl eframe::App for SilicaStudioApp {
                             }
                         }
                     });
+                    ui.separator();
+                    if ui.selectable_label(self.active_workspace == 0, RichText::new("Editor").strong()).clicked() {
+                        if self.active_workspace == 2 {
+                            self.recorder_ui.on_leave();
+                            if self.recorder_ui.project_modified {
+                                self.recorder_ui.project_modified = false;
+                                if let Some(root) = self.project.as_ref().map(|p| p.root_dir.clone()) {
+                                    self.open_project_dir(root);
+                                }
+                            }
+                        }
+                        self.active_workspace = 0;
+                    }
+                    if ui.selectable_label(
+                        self.active_workspace == 2,
+                        RichText::new("● Recording Mode").strong().color(Color32::from_rgb(235, 110, 110)),
+                    ).clicked() {
+                        self.audio_player.stop();
+                        self.active_workspace = 2;
+                        self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
+                    }
                     if let Some(pdir) = self.svp_preview_addon_dir() {
                         self.svp_preview.addon_dir = Some(pdir);
-                        ui.separator();
-                        if ui.selectable_label(self.active_workspace == 0, RichText::new("Voicebank Editor").strong()).clicked() {
-                            self.active_workspace = 0;
-                        }
                         if ui.selectable_label(self.active_workspace == 1, RichText::new("Silica Studio").strong().color(Color32::from_rgb(138, 198, 64))).clicked() {
+                            if self.active_workspace == 2 {
+                                self.recorder_ui.on_leave();
+                            }
                             self.active_workspace = 1;
                         }
-                    } else {
+                    } else if self.active_workspace == 1 {
                         self.active_workspace = 0;
                     }
                 });
             });
+
+        if self.active_workspace == 2 {
+            match self.recorder_ui.show_ui(ctx, self.project.as_ref()) {
+                RecorderAction::None => {}
+                RecorderAction::BackToEditor { reload_project } => {
+                    self.active_workspace = 0;
+                    if reload_project {
+                        if let Some(root) = self.project.as_ref().map(|p| p.root_dir.clone()) {
+                            self.open_project_dir(root);
+                        }
+                    }
+                }
+                RecorderAction::CreateProjectGroup { name, is_voice_color } => {
+                    if let Some(proj) = self.project.as_mut() {
+                        let gdir = proj.root_dir.join(&name);
+                        let _ = std::fs::create_dir_all(&gdir);
+                        if !proj.groups_order.contains(&name) {
+                            proj.groups_order.push(name.clone());
+                        }
+                        proj.samples_by_group.entry(name.clone()).or_default();
+                        if is_voice_color {
+                            proj.vocal_mode_groups.insert(name.clone());
+                        }
+                        let _ = crate::project::save_project_manifest(proj);
+                        self.selected_group = name;
+                    }
+                    self.recorder_ui.refresh_recorded_map(self.project.as_ref());
+                }
+            }
+            return;
+        }
 
         if self.active_workspace == 1 {
             let proj_ref = self.project.as_ref();
@@ -1880,7 +1936,7 @@ impl eframe::App for SilicaStudioApp {
                                     });
                                     if ui
                                         .add(vm_btn)
-                                        .on_hover_text("Toggle between Base Pitch Layer and Voice Color (SynthV Note Properties -> Expression Group)")
+                                        .on_hover_text("Switch between Base Pitch and Voice Color")
                                         .clicked()
                                     {
                                         toggle_vm_group = Some(g.clone());
@@ -2075,7 +2131,7 @@ impl eframe::App for SilicaStudioApp {
                                     .selected_text(&self.wizard_language)
                                     .width(280.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for opt in ["Japanese / Romaji", "English / Arpabet", "Mandarin / X-SAMPA", "Cantonese / X-SAMPA", "Spanish / X-SAMPA", "Korean / X-SAMPA"] {
+                                        for opt in ["Japanese", "English", "Mandarin", "Cantonese", "Spanish", "Korean", "French", "German", "Portuguese"] {
                                             ui.selectable_value(&mut self.wizard_language, opt.to_string(), opt);
                                         }
                                     });

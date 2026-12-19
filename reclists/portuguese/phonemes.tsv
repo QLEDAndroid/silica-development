@@ -1,0 +1,59 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_e_a_i_a	a - a - e - a - i - a  (Portuguese vowels)	sil a a e a i a sil
+a_o_a_u_e_e	a - o - a - u - e - e  (Portuguese vowels)	sil a o a u e e sil
+e_i_e_o_e_u	e - i - e - o - e - u  (Portuguese vowels)	sil e i e o e u sil
+u_i_i_o_i_u	u - i - i - o - i - u  (Portuguese vowels)	sil u i i o i u sil
+u_o_o_u_u_a	u - o - o - u - u - a  (Portuguese vowels)	sil u o o u u a sil
+a_ah_eh_ae_e_oh_o	a - â(6) - é(E) - æ({) - ê(e) - ó(O) - ô(o)	sil a 6 E { e O o sil
+an_en_in_on_un	ã - ẽ - ĩ - õ - ũ  (nasal vowels)	sil 6~ e~ i~ o~ u~ sil
+ai_ei_oi_au_eu_iu	ai - ei - oi - au - eu - iu  (oral diphthongs)	sil a j e j o j a w e w i w sil
+ao_ae_oe_ui_nasal	ão - ãe - õe - uĩ  (nasal diphthongs)	sil 6~ w~ 6~ j~ o~ j~ u~ j~ sil
+pa_api_ipu	pa - api - ipu  (p)	sil p a a p i i p u sil
+epe_opo_anpa	epe - opo - ãpa  (p)	sil e p e o p o 6~ p a sil
+ba_abi_ibu	ba - abi - ibu  (b)	sil b a a b i i b u sil
+ebe_obo_anba	ebe - obo - ãba  (b)	sil e b e o b o 6~ b a sil
+ta_ati_itu	ta - ati - itu  (t)	sil t a a t i i t u sil
+ete_oto_anta	ete - oto - ãta  (t)	sil e t e o t o 6~ t a sil
+da_adi_idu	da - adi - idu  (d)	sil d a a d i i d u sil
+ede_odo_anda	ede - odo - ãda  (d)	sil e d e o d o 6~ d a sil
+ka_aki_iku	ka - aki - iku  (k)	sil k a a k i i k u sil
+eke_oko_anka	eke - oko - ãka  (k)	sil e k e o k o 6~ k a sil
+ga_agi_igu	ga - agi - igu  (g)	sil g a a g i i g u sil
+ege_ogo_anga	ege - ogo - ãga  (g)	sil e g e o g o 6~ g a sil
+qua_aque_equi_iquo	qua - aque - equi - iquo	sil kw a a kw e e kw i i kw o sil
+gua_ague_egui_iguo	gua - ague - egui - iguo	sil gw a a gw e e gw i i gw o sil
+fa_afi_ifu	fa - afi - ifu  (f)	sil f a a f i i f u sil
+efe_ofo_anfa	efe - ofo - ãfa  (f)	sil e f e o f o 6~ f a sil
+va_avi_ivu	va - avi - ivu  (v)	sil v a a v i i v u sil
+eve_ovo_anva	eve - ovo - ãva  (v)	sil e v e o v o 6~ v a sil
+sa_asi_isu	sa - asi - isu  (s)	sil s a a s i i s u sil
+ese_oso_ansa	ese - oso - ãsa  (s)	sil e s e o s o 6~ s a sil
+za_azi_izu	za - azi - izu  (z)	sil z a a z i i z u sil
+eze_ozo_anza	eze - ozo - ãza  (z)	sil e z e o z o 6~ z a sil
+cha_achi_ichu	cha - achi - ichu  (S)	sil S a a S i i S u sil
+eche_ocho_ancha	eche - ocho - ãcha  (S)	sil e S e o S o 6~ S a sil
+ja_aji_iju	ja - aji - iju  (Z)	sil Z a a Z i i Z u sil
+eje_ojo_anja	eje - ojo - ãja  (Z)	sil e Z e o Z o 6~ Z a sil
+tchi_atchi_etchi_otchi_utchi	tchi - atchi - etchi - otchi - utchi  (palatal tS)	sil tS i a tS i e tS i o tS i u tS i sil
+dji_adji_edji_odji_udji	dji - adji - edji - odji - udji  (palatal dZ)	sil dZ i a dZ i e dZ i o dZ i u dZ i sil
+ma_ami_imu	ma - ami - imu  (m)	sil m a a m i i m u sil
+eme_omo_anma	eme - omo - ãma  (m)	sil e m e o m o 6~ m a sil
+na_ani_inu	na - ani - inu  (n)	sil n a a n i i n u sil
+ene_ono_anna	ene - ono - ãna  (n)	sil e n e o n o 6~ n a sil
+nha_anhi_inhu	nha - anhi - inhu  (J)	sil J a a J i i J u sil
+enhe_onho_annha	enhe - onho - ãnha  (J)	sil e J e o J o 6~ J a sil
+la_ali_ilu	la - ali - ilu  (l)	sil l a a l i i l u sil
+ele_olo_anla	ele - olo - ãla  (l)	sil e l e o l o 6~ l a sil
+lha_alhi_ilhu	lha - alhi - ilhu  (L)	sil L a a L i i L u sil
+elhe_olho_anlha	elhe - olho - ãlha  (L)	sil e L e o L o 6~ L a sil
+ra_ari_iru	ra - ari - iru  (4)	sil 4 a a 4 i i 4 u sil
+ere_oro_anra	ere - oro - ãra  (4)	sil e 4 e o 4 o 6~ 4 a sil
+rra_arri_irru	rra - arri - irru  (R)	sil R a a R i i R u sil
+erre_orro_anrra	erre - orro - ãrra  (R)	sil e R e o R o 6~ R a sil
+arretroa_erretroe_irretroi_orretroo_urretrou	arretroa - erretroe - irretroi - orretroo - urretrou  (r\)	sil a r\ a e r\ e i r\ i o r\ o u r\ u sil
+artrilla_ertrille_irtrilli_ortrillo_urtrillu	artrilla - ertrille - irtrilli - ortrillo - urtrillu  (rr)	sil a rr a e rr e i rr i o rr o u rr u sil
+arha_erhe_irhi_orho_urhu	arha - erhe - irhi - orho - urhu  (X)	sil a X a e X e i X i o X o u X u sil
+as_ach_al_ar_ang_ech_or	as - ach - al - ar - ang - ech - or  (codas)	sil a s a S a l a 4 a N e S o 4 sil
+pra_bre_tri_dro_kru_gra	pra - bre - tri - dro - kru - gra	sil p 4 a b 4 e t 4 i d 4 o k 4 u g 4 a sil
+fra_ple_bli_klo_glu_fla	fra - ple - bli - klo - glu - fla	sil f 4 a p l e b l i k l o g l u f l a sil
+a_cl_a_e_cl_e_br_a_br_i	a'a - e'e - (breath) a - (breath) i	sil a cl a e cl e br a br i sil

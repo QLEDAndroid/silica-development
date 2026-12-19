@@ -1,0 +1,54 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_e_a_i_a	a - a - e - a - i - a  (Spanish vowels)	sil a a e a i a sil
+a_o_a_u_e_e	a - o - a - u - e - e  (Spanish vowels)	sil a o a u e e sil
+e_i_e_o_e_u	e - i - e - o - e - u  (Spanish vowels)	sil e i e o e u sil
+u_i_i_o_i_u	u - i - i - o - i - u  (Spanish vowels)	sil u i i o i u sil
+u_o_o_u_u_a	u - o - o - u - u - a  (Spanish vowels)	sil u o o u u a sil
+ai_ei_oi_au_eu_ia_ua	ai - ei - oi - au - eu - ia - ua  (diphthongs)	sil a I e I o I a U e U I a U a sil
+pa_api_ipu	pa - api - ipu  (p)	sil p a a p i i p u sil
+upe_epo_opa	upe - epo - opa  (p)	sil u p e e p o o p a sil
+ta_ati_itu	ta - ati - itu  (t)	sil t a a t i i t u sil
+ute_eto_ota	ute - eto - ota  (t)	sil u t e e t o o t a sil
+ka_aki_iku	ka - aki - iku  (k)	sil k a a k i i k u sil
+uke_eko_oka	uke - eko - oka  (k)	sil u k e e k o o k a sil
+ba_abi_ibu	ba - abi - ibu  (b)	sil b a a b i i b u sil
+ube_ebo_oba	ube - ebo - oba  (b)	sil u b e e b o o b a sil
+da_adi_idu	da - adi - idu  (d)	sil d a a d i i d u sil
+ude_edo_oda	ude - edo - oda  (d)	sil u d e e d o o d a sil
+ga_agi_igu	ga - agi - igu  (g)	sil g a a g i i g u sil
+uge_ego_oga	uge - ego - oga  (g)	sil u g e e g o o g a sil
+fa_afi_ifu	fa - afi - ifu  (f)	sil f a a f i i f u sil
+ufe_efo_ofa	ufe - efo - ofa  (f)	sil u f e e f o o f a sil
+sa_asi_isu	sa - asi - isu  (s)	sil s a a s i i s u sil
+use_eso_osa	use - eso - osa  (s)	sil u s e e s o o s a sil
+za_azi_izu	za - azi - izu  (C)	sil C a a C i i C u sil
+uze_ezo_oza	uze - ezo - oza  (C)	sil u C e e C o o C a sil
+ja_aji_iju	ja - aji - iju  (x)	sil x a a x i i x u sil
+uje_ejo_oja	uje - ejo - oja  (x)	sil u x e e x o o x a sil
+cha_achi_ichu	cha - achi - ichu  (ch)	sil ch a a ch i i ch u sil
+uche_echo_ocha	uche - echo - ocha  (ch)	sil u ch e e ch o o ch a sil
+sha_ashi_ishu	sha - ashi - ishu  (sh)	sil sh a a sh i i sh u sil
+ushe_esho_osha	ushe - esho - osha  (sh)	sil u sh e e sh o o sh a sil
+ma_ami_imu	ma - ami - imu  (m)	sil m a a m i i m u sil
+ume_emo_oma	ume - emo - oma  (m)	sil u m e e m o o m a sil
+na_ani_inu	na - ani - inu  (n)	sil n a a n i i n u sil
+une_eno_ona	une - eno - ona  (n)	sil u n e e n o o n a sil
+nya_anyi_inyu	nya - anyi - inyu  (J)	sil J a a J i i J u sil
+unye_enyo_onya	unye - enyo - onya  (J)	sil u J e e J o o J a sil
+la_ali_ilu	la - ali - ilu  (l)	sil l a a l i i l u sil
+ule_elo_ola	ule - elo - ola  (l)	sil u l e e l o o l a sil
+lla_alli_illu	lla - alli - illu  (ll)	sil ll a a ll i i ll u sil
+ulle_ello_olla	ulle - ello - olla  (ll)	sil u ll e e ll o o ll a sil
+ra_ari_iru	ra - ari - iru  (r)	sil r a a r i i r u sil
+ure_ero_ora	ure - ero - ora  (r)	sil u r e e r o o r a sil
+rra_arri_irru	rra - arri - irru  (rr)	sil rr a a rr i i rr u sil
+urre_erro_orra	urre - erro - orra  (rr)	sil u rr e e rr o o rr a sil
+ya_ayi_iyu	ya - ayi - iyu  (y)	sil y a a y i i y u sil
+uye_eyo_oya	uye - eyo - oya  (y)	sil u y e e y o o y a sil
+ava_eve_ivi_ovo_uvu	aBa - eBe - iBi - oBo - uBu  (soft intervocalic b/v)	sil a B a e B e i B i o B o u B u sil
+ada_ede_idi_odo_udu	aDa - eDe - iDi - oDo - uDu  (soft intervocalic d)	sil a D a e D e i D i o D o u D u sil
+anka_enga_inko_ongu_unka	anka - enga - inko - ongu - unka  (velar n)	sil a N k a e N g a i N k o o N g u u N k a sil
+as_en_ir_ol_ud_an_es	as - en - ir - ol - ud - an - es  (codas)	sil a s e n i r o l u D a n e s sil
+pra_bre_tri_dro_kru_gra	pra - bre - tri - dro - kru - gra	sil p r a b r e t r i d r o k r u g r a sil
+fra_ple_bli_klo_glu_fla	fra - ple - bli - klo - glu - fla	sil f r a p l e b l i k l o g l u f l a sil
+a_cl_a_e_cl_e_br_a_br_o	a'a - e'e - (breath) a - (breath) o	sil a cl a e cl e br a br o sil

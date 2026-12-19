@@ -1,0 +1,68 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_i_a_u_a	a - a - i - a - u - a  (smooth vowels)	sil a a i a u a sil
+a_e_a_o_i_i	a - e - a - o - i - i  (smooth vowels)	sil a e a o i i sil
+i_u_i_e_i_o	i - u - i - e - i - o  (smooth vowels)	sil i u i e i o sil
+o_u_u_e_u_o	o - u - u - e - u - o  (smooth vowels)	sil o u u e u o sil
+o_e_e_o_o_a	o - e - e - o - o - a  (smooth vowels)	sil o e e o o a sil
+a_ka_i_ki_u_ku	a - ka - i - ki - u - ku	sil a k a i k i u k u sil
+ka_e_ke_o_ko	ka - e - ke - o - ko	sil k a e k e o k o sil
+a_ga_i_gi_u_gu	a - ga - i - gi - u - gu	sil a g a i g i u g u sil
+ga_e_ge_o_go	ga - e - ge - o - go	sil g a e g e o g o sil
+a_sa_i_si_u_su	a - sa - i - si - u - su	sil a s a i s i u s u sil
+sa_e_se_o_so	sa - e - se - o - so	sil s a e s e o s o sil
+a_za_i_zi_u_zu	a - za - i - zi - u - zu	sil a z a i z i u z u sil
+za_e_ze_o_zo	za - e - ze - o - zo	sil z a e z e o z o sil
+a_ta_i_ti_u_tu	a - ta - i - ti - u - tu	sil a t a i t i u t u sil
+ta_e_te_o_to	ta - e - te - o - to	sil t a e t e o t o sil
+a_da_i_di_u_du	a - da - i - di - u - du	sil a d a i d i u d u sil
+da_e_de_o_do	da - e - de - o - do	sil d a e d e o d o sil
+a_na_i_ni_u_nu	a - na - i - ni - u - nu	sil a n a i n i u n u sil
+na_e_ne_o_no	na - e - ne - o - no	sil n a e n e o n o sil
+a_ha_i_hi_u_hu	a - ha - i - hi - u - hu	sil a h a i h i u h u sil
+ha_e_he_o_ho	ha - e - he - o - ho	sil h a e h e o h o sil
+a_ba_i_bi_u_bu	a - ba - i - bi - u - bu	sil a b a i b i u b u sil
+ba_e_be_o_bo	ba - e - be - o - bo	sil b a e b e o b o sil
+a_pa_i_pi_u_pu	a - pa - i - pi - u - pu	sil a p a i p i u p u sil
+pa_e_pe_o_po	pa - e - pe - o - po	sil p a e p e o p o sil
+a_ma_i_mi_u_mu	a - ma - i - mi - u - mu	sil a m a i m i u m u sil
+ma_e_me_o_mo	ma - e - me - o - mo	sil m a e m e o m o sil
+a_ra_i_ri_u_ru	a - ra - i - ri - u - ru	sil a r a i r i u r u sil
+ra_e_re_o_ro	ra - e - re - o - ro	sil r a e r e o r o sil
+sha_a_shi_i_shu	sha - a - shi - i - shu	sil sh a a sh i i sh u sil
+u_she_e_sho_o_sha	u - she - e - sho - o - sha	sil u sh e e sh o o sh a sil
+ja_a_ji_i_ju	ja - a - ji - i - ju	sil j a a j i i j u sil
+u_je_e_jo_o_ja	u - je - e - jo - o - ja	sil u j e e j o o j a sil
+cha_a_chi_i_chu	cha - a - chi - i - chu	sil ch a a ch i i ch u sil
+u_che_e_cho_o_cha	u - che - e - cho - o - cha	sil u ch e e ch o o ch a sil
+tsa_a_tsi_i_tsu	tsa - a - tsi - i - tsu	sil ts a a ts i i ts u sil
+u_tse_e_tso_o_tsa	u - tse - e - tso - o - tsa	sil u ts e e ts o o ts a sil
+fa_a_fi_i_fu	fa - a - fi - i - fu	sil f a a f i i f u sil
+u_fe_e_fo_o_fa	u - fe - e - fo - o - fa	sil u f e e f o o f a sil
+va_a_vi_i_vu	va - a - vi - i - vu	sil v a a v i i v u sil
+u_ve_e_vo_o_va	u - ve - e - vo - o - va	sil u v e e v o o v a sil
+ya_a_yu_i_ye_u_yo	ya - a - yu - i - ye - u - yo	sil y a a y u i y e u y o sil
+wa_a_wi_i_we_u_wo	wa - a - wi - i - we - u - wo	sil w a a w i i w e u w o sil
+kya_a_kyu_i_kye_u_kyo	kya - a - kyu - i - kye - u - kyo	sil ky a a ky u i ky e u ky o sil
+gya_a_gyu_i_gye_u_gyo	gya - a - gyu - i - gye - u - gyo	sil gy a a gy u i gy e u gy o sil
+nya_a_nyu_i_nye_u_nyo	nya - a - nyu - i - nye - u - nyo	sil ny a a ny u i ny e u ny o sil
+hya_a_hyu_i_hye_u_hyo	hya - a - hyu - i - hye - u - hyo	sil hy a a hy u i hy e u hy o sil
+mya_a_myu_i_mye_u_myo	mya - a - myu - i - mye - u - myo	sil my a a my u i my e u my o sil
+rya_a_ryu_i_rye_u_ryo	rya - a - ryu - i - rye - u - ryo	sil ry a a ry u i ry e u ry o sil
+bya_a_byu_i_bye_u_byo	bya - a - byu - i - bye - u - byo	sil by a a by u i by e u by o sil
+pya_a_pyu_i_pye_u_pyo	pya - a - pyu - i - pye - u - pyo	sil py a a py u i py e u py o sil
+tya_a_tyi_i_tyu	tya - a - tyi - i - tyu	sil ty a a ty i i ty u sil
+u_tye_e_tyo_o_tya	u - tye - e - tyo - o - tya	sil u ty e e ty o o ty a sil
+dya_a_dyi_i_dyu	dya - a - dyi - i - dyu	sil dy a a dy i i dy u sil
+u_dye_e_dyo_o_dya	u - dye - e - dyo - o - dya	sil u dy e e dy o o dy a sil
+kwa_a_kwi_i_kwe_u_kwo	kwa - a - kwi - i - kwe - u - kwo	sil kw a a kw i i kw e u kw o sil
+gwa_a_gwi_i_gwe_u_gwo	gwa - a - gwi - i - gwe - u - gwo	sil gw a a gw i i gw e u gw o sil
+a_N_i_N_u_N	a - N - i - N - u - N  (moraic nasal)	sil a N i N u N sil
+e_N_o_N_a_N	e - N - o - N - a - N	sil e N o N a N sil
+N_i_N_u_N_e_N_o	N - i - N - u - N - e - N - o	sil N i N u N e N o sil
+aN_kaN_saN_ta	aN - kaN - saN - ta	sil a N k a N s a N t a sil
+aN_naN_maN_ba	aN - naN - maN - ba	sil a N n a N m a N b a sil
+aN_raN_waN_ya	aN - raN - waN - ya	sil a N r a N w a N y a sil
+a_cl_a_i_cl_i_u_cl_u	a'a - i'i - u'u  (short glottal stop)	sil a cl a i cl i u cl u sil
+e_cl_e_o_cl_o_a_cl_ka	e'e - o'o - a'ka  (geminate stop)	sil e cl e o cl o a cl k a sil
+br_a_br_i_br_u	(breath) a - (breath) i - (breath) u	sil br a br i br u sil
+br_e_br_o_a_br	(breath) e - (breath) o - a (breath)	sil br e br o a br sil

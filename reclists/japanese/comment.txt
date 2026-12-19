@@ -1,0 +1,67 @@
+a_a_i_a_u_a	a - a - i - a - u - a  (smooth vowels)
+a_e_a_o_i_i	a - e - a - o - i - i  (smooth vowels)
+i_u_i_e_i_o	i - u - i - e - i - o  (smooth vowels)
+o_u_u_e_u_o	o - u - u - e - u - o  (smooth vowels)
+o_e_e_o_o_a	o - e - e - o - o - a  (smooth vowels)
+a_ka_i_ki_u_ku	a - ka - i - ki - u - ku
+ka_e_ke_o_ko	ka - e - ke - o - ko
+a_ga_i_gi_u_gu	a - ga - i - gi - u - gu
+ga_e_ge_o_go	ga - e - ge - o - go
+a_sa_i_si_u_su	a - sa - i - si - u - su
+sa_e_se_o_so	sa - e - se - o - so
+a_za_i_zi_u_zu	a - za - i - zi - u - zu
+za_e_ze_o_zo	za - e - ze - o - zo
+a_ta_i_ti_u_tu	a - ta - i - ti - u - tu
+ta_e_te_o_to	ta - e - te - o - to
+a_da_i_di_u_du	a - da - i - di - u - du
+da_e_de_o_do	da - e - de - o - do
+a_na_i_ni_u_nu	a - na - i - ni - u - nu
+na_e_ne_o_no	na - e - ne - o - no
+a_ha_i_hi_u_hu	a - ha - i - hi - u - hu
+ha_e_he_o_ho	ha - e - he - o - ho
+a_ba_i_bi_u_bu	a - ba - i - bi - u - bu
+ba_e_be_o_bo	ba - e - be - o - bo
+a_pa_i_pi_u_pu	a - pa - i - pi - u - pu
+pa_e_pe_o_po	pa - e - pe - o - po
+a_ma_i_mi_u_mu	a - ma - i - mi - u - mu
+ma_e_me_o_mo	ma - e - me - o - mo
+a_ra_i_ri_u_ru	a - ra - i - ri - u - ru
+ra_e_re_o_ro	ra - e - re - o - ro
+sha_a_shi_i_shu	sha - a - shi - i - shu
+u_she_e_sho_o_sha	u - she - e - sho - o - sha
+ja_a_ji_i_ju	ja - a - ji - i - ju
+u_je_e_jo_o_ja	u - je - e - jo - o - ja
+cha_a_chi_i_chu	cha - a - chi - i - chu
+u_che_e_cho_o_cha	u - che - e - cho - o - cha
+tsa_a_tsi_i_tsu	tsa - a - tsi - i - tsu
+u_tse_e_tso_o_tsa	u - tse - e - tso - o - tsa
+fa_a_fi_i_fu	fa - a - fi - i - fu
+u_fe_e_fo_o_fa	u - fe - e - fo - o - fa
+va_a_vi_i_vu	va - a - vi - i - vu
+u_ve_e_vo_o_va	u - ve - e - vo - o - va
+ya_a_yu_i_ye_u_yo	ya - a - yu - i - ye - u - yo
+wa_a_wi_i_we_u_wo	wa - a - wi - i - we - u - wo
+kya_a_kyu_i_kye_u_kyo	kya - a - kyu - i - kye - u - kyo
+gya_a_gyu_i_gye_u_gyo	gya - a - gyu - i - gye - u - gyo
+nya_a_nyu_i_nye_u_nyo	nya - a - nyu - i - nye - u - nyo
+hya_a_hyu_i_hye_u_hyo	hya - a - hyu - i - hye - u - hyo
+mya_a_myu_i_mye_u_myo	mya - a - myu - i - mye - u - myo
+rya_a_ryu_i_rye_u_ryo	rya - a - ryu - i - rye - u - ryo
+bya_a_byu_i_bye_u_byo	bya - a - byu - i - bye - u - byo
+pya_a_pyu_i_pye_u_pyo	pya - a - pyu - i - pye - u - pyo
+tya_a_tyi_i_tyu	tya - a - tyi - i - tyu
+u_tye_e_tyo_o_tya	u - tye - e - tyo - o - tya
+dya_a_dyi_i_dyu	dya - a - dyi - i - dyu
+u_dye_e_dyo_o_dya	u - dye - e - dyo - o - dya
+kwa_a_kwi_i_kwe_u_kwo	kwa - a - kwi - i - kwe - u - kwo
+gwa_a_gwi_i_gwe_u_gwo	gwa - a - gwi - i - gwe - u - gwo
+a_N_i_N_u_N	a - N - i - N - u - N  (moraic nasal)
+e_N_o_N_a_N	e - N - o - N - a - N
+N_i_N_u_N_e_N_o	N - i - N - u - N - e - N - o
+aN_kaN_saN_ta	aN - kaN - saN - ta
+aN_naN_maN_ba	aN - naN - maN - ba
+aN_raN_waN_ya	aN - raN - waN - ya
+a_cl_a_i_cl_i_u_cl_u	a'a - i'i - u'u  (short glottal stop)
+e_cl_e_o_cl_o_a_cl_ka	e'e - o'o - a'ka  (geminate stop)
+br_a_br_i_br_u	(breath) a - (breath) i - (breath) u
+br_e_br_o_a_br	(breath) e - (breath) o - a (breath)

@@ -1,0 +1,61 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_e_a_i_a	a - a - e - a - i - a  (ue=ü)	sil a a e a i a sil
+a_o_a_u_a_ue	a - o - a - u - a - ue  (ue=ü)	sil a o a u a y sil
+ue_e_e_i_e_o	ue - e - e - i - e - o  (ue=ü)	sil y e e i e o sil
+o_e_u_e_ue_i	o - e - u - e - ue - i  (ue=ü)	sil o e u e y i sil
+i_i_o_i_u_i	i - i - o - i - u - i  (ue=ü)	sil i i o i u i sil
+i_ue_o_o_u_o	i - ue - o - o - u - o  (ue=ü)	sil i y o o u o sil
+o_ue_u_u_ue_ue	o - ue - u - u - ue - ue  (ue=ü)	sil o y u u y y sil
+ue_a	ue - a  (ue=ü)	sil y a sil
+ii_ih_ee_eh_aa_oh_oo	ih(long i) - i(bitte) - eh - ä - a - o(offen) - oh	sil i I e E a O o sil
+uu_uh_ue_ueh_oe_oeh_e_er	uh - u(Mutter) - üh - ü - öh - ö - e(bitte) - er(Wasser)	sil u U y Y 2 9 @ 6 sil
+ei_au_eu_ier_ehr_ahr_uhr	ei - au - eu - ier - ehr - ahr - uhr	sil ai aU Oy i :6 e :6 a :6 u :6 sil
+pa_api_ipu	pa - api - ipu  (p)	sil p a a p i i p u sil
+epe_opo_uepoe	epe - opo - üpö  (p)	sil e p e o p o y p 2 sil
+ba_abi_ibu	ba - abi - ibu  (b)	sil b a a b i i b u sil
+ebe_obo_ueboe	ebe - obo - übö  (b)	sil e b e o b o y b 2 sil
+ta_ati_itu	ta - ati - itu  (t)	sil t a a t i i t u sil
+ete_oto_uetoe	ete - oto - ütö  (t)	sil e t e o t o y t 2 sil
+da_adi_idu	da - adi - idu  (d)	sil d a a d i i d u sil
+ede_odo_uedoe	ede - odo - üdö  (d)	sil e d e o d o y d 2 sil
+ka_aki_iku	ka - aki - iku  (k)	sil k a a k i i k u sil
+eke_oko_uekoe	eke - oko - ükö  (k)	sil e k e o k o y k 2 sil
+ga_agi_igu	ga - agi - igu  (g)	sil g a a g i i g u sil
+ege_ogo_uegoe	ege - ogo - ügö  (g)	sil e g e o g o y g 2 sil
+pfa_apfi_ipfu	pfa - apfi - ipfu  (pf)	sil pf a a pf i i pf u sil
+epfe_opfo_uepfoe	epfe - opfo - üpfö  (pf)	sil e pf e o pf o y pf 2 sil
+za_azi_izu	za - azi - izu  (ts)	sil ts a a ts i i ts u sil
+eze_ozo_uezoe	eze - ozo - üzö  (ts)	sil e ts e o ts o y ts 2 sil
+tscha_atschi_itschu	tscha - atschi - itschu  (tS)	sil tS a a tS i i tS u sil
+etsche_otscho_uetschoe	etsche - otscho - ütschö  (tS)	sil e tS e o tS o y tS 2 sil
+fa_afi_ifu	fa - afi - ifu  (f)	sil f a a f i i f u sil
+efe_ofo_uefoe	efe - ofo - üfö  (f)	sil e f e o f o y f 2 sil
+wa_awi_iwu	wa - awi - iwu  (v)	sil v a a v i i v u sil
+ewe_owo_uewoe	ewe - owo - üwö  (v)	sil e v e o v o y v 2 sil
+ssa_assi_issu	ssa - assi - issu  (s)	sil s a a s i i s u sil
+esse_osso_uessoe	esse - osso - üssö  (s)	sil e s e o s o y s 2 sil
+sa_asi_isu	sa - asi - isu  (z)	sil z a a z i i z u sil
+ese_oso_uesoe	ese - oso - üsö  (z)	sil e z e o z o y z 2 sil
+scha_aschi_ischu	scha - aschi - ischu  (S)	sil S a a S i i S u sil
+esche_oscho_ueschoe	esche - oscho - üschö  (S)	sil e S e o S o y S 2 sil
+zha_azhi_izhu	zha - azhi - izhu  (Z)	sil Z a a Z i i Z u sil
+ezhe_ozho_uezhoe	ezhe - ozho - üzhö  (Z)	sil e Z e o Z o y Z 2 sil
+ha_ahi_ihu	ha - ahi - ihu  (h)	sil h a a h i i h u sil
+ehe_oho_uehoe	ehe - oho - ühö  (h)	sil e h e o h o y h 2 sil
+ma_ami_imu	ma - ami - imu  (m)	sil m a a m i i m u sil
+eme_omo_uemoe	eme - omo - ümö  (m)	sil e m e o m o y m 2 sil
+na_ani_inu	na - ani - inu  (n)	sil n a a n i i n u sil
+ene_ono_uenoe	ene - ono - ünö  (n)	sil e n e o n o y n 2 sil
+la_ali_ilu	la - ali - ilu  (l)	sil l a a l i i l u sil
+ele_olo_ueloe	ele - olo - ülö  (l)	sil e l e o l o y l 2 sil
+ra_ari_iru	ra - ari - iru  (R)	sil R a a R i i R u sil
+ere_oro_ueroe	ere - oro - ürö  (R)	sil e R e o R o y R 2 sil
+ja_aji_iju	ja - aji - iju  (j)	sil j a a j i i j u sil
+eje_ojo_uejoe	eje - ojo - üjö  (j)	sil e j e o j o y j 2 sil
+ich_ech_uech_ach_och_uch	ich - ech - üch - ach - och - uch  (ich/ach-Laut)	sil i C e C y C a x o x u x sil
+ang_ing_ung_enge_ange	ang - ing - ung - enge - ange  (velar ng)	sil a N I N U N e N @ a N @ sil
+ap_at_ak_af_as_asch_apf_atz	ap - at - ak - af - as - asch - apf - atz	sil a p a t a k a f a s a S a pf a ts sil
+am_an_al_ar_atsch_er_ir	am - an - al - ar - atsch - er - ir	sil a m a n a l a R a tS e 6 i 6 sil
+schpa_schti_schtru_schpre_kna_fra	spa - sti - stru - spre - kna - fra	sil S p a S t i S t R u S p R e k n a f R a sil
+pfa_zwi_kta_nta_lta_rta	pfa - zwi - kta - nta - lta - rta	sil pf a ts v i k t a n t a l t a R t a sil
+a_cl_a_e_cl_e_br_a_br_i	a'a - e'e - (breath) a - (breath) i	sil a cl a e cl e br a br i sil

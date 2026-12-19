@@ -1,0 +1,63 @@
+filename	readable_prompt	silica_r2_phonemes
+a_a_o_a_e_a	a - a - o - a - e - a  (Pinyin vowels)	sil a a o a 7 a sil
+a_i_a_u_a_yu	a - i - a - u - a - yu  (Pinyin vowels)	sil a i a u a y sil
+yu_o_o_e_o_i	yu - o - o - e - o - i  (Pinyin vowels)	sil y o o 7 o i sil
+i_o_u_o_yu_e	i - o - u - o - yu - e  (Pinyin vowels)	sil i o u o y 7 sil
+e_e_i_e_u_e	e - e - i - e - u - e  (Pinyin vowels)	sil 7 7 i 7 u 7 sil
+e_yu_i_i_u_i	e - yu - i - i - u - i  (Pinyin vowels)	sil 7 y i i u i sil
+i_yu_u_u_yu_yu	i - yu - u - u - yu - yu  (Pinyin vowels)	sil i y u u y y sil
+yu_a	yu - a  (Pinyin vowels)	sil y a sil
+a_ai_ao_an_ang	a - ai - ao - an - ang	sil a a :\i AU a :n A N sil
+e_ei_ou_en_eng	e - ei - ou - en - eng	sil 7 e :\i @U @ :n @ N sil
+i_ia_iao_ie_you	i - ia - iao - ie - you	sil i ia iAU ie i@U sil
+ian_in_iang_ing_yong	ian - in - iang - ing - yong	sil iE :n i :n iA N i N iU N sil
+u_ua_uo_uai_wei	u - ua - uo - uai - wei	sil u ua uo ua :\i ue :\i sil
+uan_wen_uang_ong_weng	uan - wen - uang - ong - weng	sil uA :n u@ :n uA N U N u@ N sil
+yu_yue_yuan_yun_er	yu - yue - yuan - yun - er	sil y yE y{ :n y :n @ r\` sil
+zi_ci_si_zhi_chi_shi_ri	zi - ci - si - zhi - chi - shi - ri	sil ts i\ tsh i\ s i\ ts` i` ts`h i` s` i` z` i` sil
+ba_abo_obi_ibu	ba - abo - obi - ibu	sil p a a p o o p i i p u sil
+bei_bao_bie_ban	bei - bao - bie - ban	sil p e :\i p AU p ie p a :n sil
+pa_apo_opi_ipu	pa - apo - opi - ipu	sil ph a a ph o o ph i i ph u sil
+pei_pao_pie_pan	pei - pao - pie - pan	sil ph e :\i ph AU ph ie ph a :n sil
+ma_amo_omi_imu	ma - amo - omi - imu	sil m a a m o o m i i m u sil
+mei_mao_mie_man	mei - mao - mie - man	sil m e :\i m AU m ie m a :n sil
+fa_fo_fu_fei_fan_fang	fa - fo - fu - fei - fan - fang	sil f a f o f u f e :\i f a :n f A N sil
+da_ade_edi_idu	da - ade - edi - idu	sil t a a t 7 7 t i i t u sil
+duo_dao_dou_dang	duo - dao - dou - dang	sil t uo t AU t @U t A N sil
+ta_ate_eti_itu	ta - ate - eti - itu	sil th a a th 7 7 th i i th u sil
+tuo_tao_tou_tang	tuo - tao - tou - tang	sil th uo th AU th @U th A N sil
+na_ane_eni_inu	na - ane - eni - inu	sil n a a n 7 7 n i i n u sil
+nv_nve_nuo_nang	nu(umlaut) - nue - nuo - nang	sil n y n yE n uo n A N sil
+la_ale_eli_ilu	la - ale - eli - ilu	sil l a a l 7 7 l i i l u sil
+lv_lve_luo_lang	lu(umlaut) - lue - luo - lang	sil l y l yE l uo l A N sil
+ga_age_egu_uguo	ga - age - egu - uguo	sil k a a k 7 7 k u u k uo sil
+gai_gao_gou_guang	gai - gao - gou - guang	sil k a :\i k AU k @U k uA N sil
+ka_ake_eku_ukuo	ka - ake - eku - ukuo	sil kh a a kh 7 7 kh u u kh uo sil
+kai_kao_kou_kuang	kai - kao - kou - kuang	sil kh a :\i kh AU kh @U kh uA N sil
+ha_ahe_ehu_uhuo	ha - ahe - ehu - uhuo	sil x a a x 7 7 x u u x uo sil
+hai_hao_hou_huang	hai - hao - hou - huang	sil x a :\i x AU x @U x uA N sil
+ji_ijia_jie_jiao	ji - ijia - jie - jiao	sil ts\ i i ts\ ia ts\ ie ts\ iAU sil
+ju_ujue_jiu_jing	ju(yu) - jue - jiu - jing	sil ts\ y y ts\ yE ts\ i@U ts\ i N sil
+qi_iqia_qie_qiao	qi - iqia - qie - qiao	sil ts\h i i ts\h ia ts\h ie ts\h iAU sil
+qu_uque_qiu_qing	qu(yu) - que - qiu - qing	sil ts\h y y ts\h yE ts\h i@U ts\h i N sil
+xi_ixia_xie_xiao	xi - ixia - xie - xiao	sil s\ i i s\ ia s\ ie s\ iAU sil
+xu_uxue_xiu_xing	xu(yu) - xue - xiu - xing	sil s\ y y s\ yE s\ i@U s\ i N sil
+za_aze_zi_zu	za - aze - zi - zu	sil ts a a ts 7 ts i\ ts u sil
+zuo_zao_zan_zang	zuo - zao - zan - zang	sil ts uo ts AU ts a :n ts A N sil
+ca_ace_ci_cu	ca - ace - ci - cu	sil tsh a a tsh 7 tsh i\ tsh u sil
+cuo_cao_can_cang	cuo - cao - can - cang	sil tsh uo tsh AU tsh a :n tsh A N sil
+sa_ase_si_su	sa - ase - si - su	sil s a a s 7 s i\ s u sil
+suo_sao_san_sang	suo - sao - san - sang	sil s uo s AU s a :n s A N sil
+zha_azhe_zhi_zhu	zha - azhe - zhi - zhu	sil ts` a a ts` 7 ts` i` ts` u sil
+zhuo_zhao_zhan_zhang	zhuo - zhao - zhan - zhang	sil ts` uo ts` AU ts` a :n ts` A N sil
+cha_ache_chi_chu	cha - ache - chi - chu	sil ts`h a a ts`h 7 ts`h i` ts`h u sil
+chuo_chao_chan_chang	chuo - chao - chan - chang	sil ts`h uo ts`h AU ts`h a :n ts`h A N sil
+sha_ashe_shi_shu	sha - ashe - shi - shu	sil s` a a s` 7 s` i` s` u sil
+shuo_shao_shan_shang	shuo - shao - shan - shang	sil s` uo s` AU s` a :n s` A N sil
+ra_are_ri_ru	ra - are - ri - ru	sil z` a a z` 7 z` i` z` u sil
+ruo_rao_ran_rang	ruo - rao - ran - rang	sil z` uo z` AU z` a :n z` A N sil
+wa_wo_wai_wei_wan_wang	wa - wo - wai - wei - wan - wang	sil w a w o w a :\i w e :\i w a :n w A N sil
+ya_ye_yao_you_yan_yang	ya - ye - yao - you - yan - yang	sil j a j e j AU j @U j E :n j A N sil
+anba_enda_inga_wensa	an-ba - en-da - in-ga - wen-sa	sil a :n p a @ :n t a i :n k a u@ :n s a sil
+angma_engna_ingla_ongha	ang-ma - eng-na - ing-la - ong-ha	sil A N m a @ N n a i N l a U N x a sil
+br_a_br_i_br_u_br_yu	(breath) a - (breath) i - (breath) u - (breath) yu	sil br a br i br u br y sil

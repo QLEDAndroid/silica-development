@@ -8,6 +8,8 @@ mod importer;
 mod nofs;
 mod project;
 mod r2_models;
+mod recorder;
+mod recorder_ui;
 mod sfpk;
 mod swiftf0;
 mod svp_preview;
@@ -66,7 +68,7 @@ fn load_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_svdbcreator_theme(ctx: &egui::Context) {
+fn apply_silica_theme(ctx: &egui::Context) {
     load_system_fonts(ctx);
 
     let mut style = (*ctx.style()).clone();
@@ -134,7 +136,7 @@ fn main() -> eframe::Result<()> {
         "Silica Creator",
         options,
         Box::new(|cc| {
-            apply_svdbcreator_theme(&cc.egui_ctx);
+            apply_silica_theme(&cc.egui_ctx);
             Ok(Box::new(ui::SilicaStudioApp::new(cc)))
         }),
     )

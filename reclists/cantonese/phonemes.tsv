@@ -1,0 +1,53 @@
+filename	readable_prompt	silica_r2_phonemes
+aa_aa_e_aa_o_aa	aa - aa - e - aa - o - aa  (Jyutping vowels)	sil a a E a O a sil
+aa_i_aa_u_aa_yu	aa - i - aa - u - aa - yu  (Jyutping vowels)	sil a i a u a y sil
+yu_e_e_o_e_i	yu - e - e - o - e - i  (Jyutping vowels)	sil y E E O E i sil
+i_e_u_e_yu_o	i - e - u - e - yu - o  (Jyutping vowels)	sil i E u E y O sil
+o_o_i_o_u_o	o - o - i - o - u - o  (Jyutping vowels)	sil O O i O u O sil
+o_yu_i_i_u_i	o - yu - i - i - u - i  (Jyutping vowels)	sil O y i i u i sil
+i_yu_u_u_yu_yu	i - yu - u - u - yu - yu  (Jyutping vowels)	sil i y u u y y sil
+yu_aa	yu - aa  (Jyutping vowels)	sil y a sil
+aa_a_e_o_oe_eo	aa - a(short) - e - o - oe - eo  (Jyutping vowels)	sil a 6 E O 9 2 sil
+ei_ou_i_ik_u_uk_yu	e(ei) - o(ou) - i - I - u - U - yu	sil e o i I u U y sil
+aai_aau_ei_ou_eoi_oi	aai - aau - ei - ou - eoi - oi  (diphthongs)	sil ai au ei ou @u oi sil
+iu_ia_ie_ui_au	iu - ia - ie - ui - au	sil iu ia ie u :i 6 :u sil
+m_ng_aam_aan_aang	m(syllabic) - ng(syllabic) - aam - aan - aang	sil m= N= a :m a :n a :N sil
+aap_aat_aak_ip_it_ik	aap - aat - aak - ip - it - ik  (checked stops)	sil a :p_} a :t_} a :k_} i :p_} i :t_} I :k_} sil
+baa_aabi_ibu_ube	baa - aabi - ibu - ube  (Jyutping b)	sil p a a p i i p u u p E sil
+ebo_obyu_yuboe_ban	ebo - obyu - yuboe - ban  (Jyutping b)	sil E p O O p y y p 9 p 6 :n sil
+paa_aapi_ipu_upe	paa - aapi - ipu - upe  (Jyutping p)	sil ph a a ph i i ph u u ph E sil
+epo_opyu_yupoe_pan	epo - opyu - yupoe - pan  (Jyutping p)	sil E ph O O ph y y ph 9 ph 6 :n sil
+daa_aadi_idu_ude	daa - aadi - idu - ude  (Jyutping d)	sil t a a t i i t u u t E sil
+edo_odyu_yudoe_dan	edo - odyu - yudoe - dan  (Jyutping d)	sil E t O O t y y t 9 t 6 :n sil
+taa_aati_itu_ute	taa - aati - itu - ute  (Jyutping t)	sil th a a th i i th u u th E sil
+eto_otyu_yutoe_tan	eto - otyu - yutoe - tan  (Jyutping t)	sil E th O O th y y th 9 th 6 :n sil
+gaa_aagi_igu_uge	gaa - aagi - igu - uge  (Jyutping g)	sil k a a k i i k u u k E sil
+ego_ogyu_yugoe_gan	ego - ogyu - yugoe - gan  (Jyutping g)	sil E k O O k y y k 9 k 6 :n sil
+kaa_aaki_iku_uke	kaa - aaki - iku - uke  (Jyutping k)	sil kh a a kh i i kh u u kh E sil
+eko_okyu_yukoe_kan	eko - okyu - yukoe - kan  (Jyutping k)	sil E kh O O kh y y kh 9 kh 6 :n sil
+gwaa_gwaai_gwo_gwan_gwak	gwaa - gwaai - gwo - gwan - gwak  (Jyutping gw)	sil kw a kw ai kw O kw 6 :n kw 6 :k_} sil
+kwaa_kwaai_kwo_kwan_kwak	kwaa - kwaai - kwo - kwan - kwak  (Jyutping kw)	sil kwh a kwh ai kwh O kwh 6 :n kwh 6 :k_} sil
+maa_aami_imu_ume	maa - aami - imu - ume  (Jyutping m)	sil m a a m i i m u u m E sil
+emo_omyu_yumoe_man	emo - omyu - yumoe - man  (Jyutping m)	sil E m O O m y y m 9 m 6 :n sil
+naa_aani_inu_une	naa - aani - inu - une  (Jyutping n)	sil n a a n i i n u u n E sil
+eno_onyu_yunoe_nan	eno - onyu - yunoe - nan  (Jyutping n)	sil E n O O n y y n 9 n 6 :n sil
+ngaa_aangi_ingu_unge	ngaa - aangi - ingu - unge  (Jyutping ng)	sil N a a N i i N u u N E sil
+engo_ongyu_yungoe_ngan	engo - ongyu - yungoe - ngan  (Jyutping ng)	sil E N O O N y y N 9 N 6 :n sil
+faa_aafi_ifu_ufe	faa - aafi - ifu - ufe  (Jyutping f)	sil f a a f i i f u u f E sil
+efo_ofyu_yufoe_fan	efo - ofyu - yufoe - fan  (Jyutping f)	sil E f O O f y y f 9 f 6 :n sil
+saa_aasi_isu_use	saa - aasi - isu - use  (Jyutping s)	sil s a a s i i s u u s E sil
+eso_osyu_yusoe_san	eso - osyu - yusoe - san  (Jyutping s)	sil E s O O s y y s 9 s 6 :n sil
+haa_aahi_ihu_uhe	haa - aahi - ihu - uhe  (Jyutping h)	sil h a a h i i h u u h E sil
+eho_ohyu_yuhoe_han	eho - ohyu - yuhoe - han  (Jyutping h)	sil E h O O h y y h 9 h 6 :n sil
+zaa_aazi_izu_uze	zaa - aazi - izu - uze  (Jyutping z)	sil ts a a ts i i ts u u ts E sil
+ezo_ozyu_yuzoe_zan	ezo - ozyu - yuzoe - zan  (Jyutping z)	sil E ts O O ts y y ts 9 ts 6 :n sil
+caa_aaci_icu_uce	caa - aaci - icu - uce  (Jyutping c)	sil tsh a a tsh i i tsh u u tsh E sil
+eco_ocyu_yucoe_can	eco - ocyu - yucoe - can  (Jyutping c)	sil E tsh O O tsh y y tsh 9 tsh 6 :n sil
+laa_aali_ilu_ule	laa - aali - ilu - ule  (Jyutping l)	sil l a a l i i l u u l E sil
+elo_olyu_yuloe_lan	elo - olyu - yuloe - lan  (Jyutping l)	sil E l O O l y y l 9 l 6 :n sil
+jaa_aaji_iju_uje	jaa - aaji - iju - uje  (Jyutping j)	sil j a a j i i j u u j E sil
+ejo_ojyu_yujoe_jan	ejo - ojyu - yujoe - jan  (Jyutping j)	sil E j O O j y y j 9 j 6 :n sil
+waa_aawi_iwu_uwe	waa - aawi - iwu - uwe  (Jyutping w)	sil w a a w i i w u u w E sil
+ewo_owyu_yuwoe_wan	ewo - owyu - yuwoe - wan  (Jyutping w)	sil E w O O w y y w 9 w 6 :n sil
+aamba_aanda_aangga_aapsa	aam-ba - aan-da - aang-ga - aap-sa	sil a :m p a a :n t a a :N k a a :p_} s a sil
+aa_cl_aa_i_cl_i_br_aa_br_i	aa'aa - i'i - (breath) aa - (breath) i	sil a cl a i cl i br a br i sil

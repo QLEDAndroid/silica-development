@@ -1,0 +1,62 @@
+a_a_o_a_e_a	a - a - o - a - e - a  (Pinyin vowels)
+a_i_a_u_a_yu	a - i - a - u - a - yu  (Pinyin vowels)
+yu_o_o_e_o_i	yu - o - o - e - o - i  (Pinyin vowels)
+i_o_u_o_yu_e	i - o - u - o - yu - e  (Pinyin vowels)
+e_e_i_e_u_e	e - e - i - e - u - e  (Pinyin vowels)
+e_yu_i_i_u_i	e - yu - i - i - u - i  (Pinyin vowels)
+i_yu_u_u_yu_yu	i - yu - u - u - yu - yu  (Pinyin vowels)
+yu_a	yu - a  (Pinyin vowels)
+a_ai_ao_an_ang	a - ai - ao - an - ang
+e_ei_ou_en_eng	e - ei - ou - en - eng
+i_ia_iao_ie_you	i - ia - iao - ie - you
+ian_in_iang_ing_yong	ian - in - iang - ing - yong
+u_ua_uo_uai_wei	u - ua - uo - uai - wei
+uan_wen_uang_ong_weng	uan - wen - uang - ong - weng
+yu_yue_yuan_yun_er	yu - yue - yuan - yun - er
+zi_ci_si_zhi_chi_shi_ri	zi - ci - si - zhi - chi - shi - ri
+ba_abo_obi_ibu	ba - abo - obi - ibu
+bei_bao_bie_ban	bei - bao - bie - ban
+pa_apo_opi_ipu	pa - apo - opi - ipu
+pei_pao_pie_pan	pei - pao - pie - pan
+ma_amo_omi_imu	ma - amo - omi - imu
+mei_mao_mie_man	mei - mao - mie - man
+fa_fo_fu_fei_fan_fang	fa - fo - fu - fei - fan - fang
+da_ade_edi_idu	da - ade - edi - idu
+duo_dao_dou_dang	duo - dao - dou - dang
+ta_ate_eti_itu	ta - ate - eti - itu
+tuo_tao_tou_tang	tuo - tao - tou - tang
+na_ane_eni_inu	na - ane - eni - inu
+nv_nve_nuo_nang	nu(umlaut) - nue - nuo - nang
+la_ale_eli_ilu	la - ale - eli - ilu
+lv_lve_luo_lang	lu(umlaut) - lue - luo - lang
+ga_age_egu_uguo	ga - age - egu - uguo
+gai_gao_gou_guang	gai - gao - gou - guang
+ka_ake_eku_ukuo	ka - ake - eku - ukuo
+kai_kao_kou_kuang	kai - kao - kou - kuang
+ha_ahe_ehu_uhuo	ha - ahe - ehu - uhuo
+hai_hao_hou_huang	hai - hao - hou - huang
+ji_ijia_jie_jiao	ji - ijia - jie - jiao
+ju_ujue_jiu_jing	ju(yu) - jue - jiu - jing
+qi_iqia_qie_qiao	qi - iqia - qie - qiao
+qu_uque_qiu_qing	qu(yu) - que - qiu - qing
+xi_ixia_xie_xiao	xi - ixia - xie - xiao
+xu_uxue_xiu_xing	xu(yu) - xue - xiu - xing
+za_aze_zi_zu	za - aze - zi - zu
+zuo_zao_zan_zang	zuo - zao - zan - zang
+ca_ace_ci_cu	ca - ace - ci - cu
+cuo_cao_can_cang	cuo - cao - can - cang
+sa_ase_si_su	sa - ase - si - su
+suo_sao_san_sang	suo - sao - san - sang
+zha_azhe_zhi_zhu	zha - azhe - zhi - zhu
+zhuo_zhao_zhan_zhang	zhuo - zhao - zhan - zhang
+cha_ache_chi_chu	cha - ache - chi - chu
+chuo_chao_chan_chang	chuo - chao - chan - chang
+sha_ashe_shi_shu	sha - ashe - shi - shu
+shuo_shao_shan_shang	shuo - shao - shan - shang
+ra_are_ri_ru	ra - are - ri - ru
+ruo_rao_ran_rang	ruo - rao - ran - rang
+wa_wo_wai_wei_wan_wang	wa - wo - wai - wei - wan - wang
+ya_ye_yao_you_yan_yang	ya - ye - yao - you - yan - yang
+anba_enda_inga_wensa	an-ba - en-da - in-ga - wen-sa
+angma_engna_ingla_ongha	ang-ma - eng-na - ing-la - ong-ha
+br_a_br_i_br_u_br_yu	(breath) a - (breath) i - (breath) u - (breath) yu
