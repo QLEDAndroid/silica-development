@@ -1,0 +1,21 @@
+{
+  "id": "silica-pitch-analyzer",
+  "name": "Pitch Register Analyzer",
+  "version": "1.0.0",
+  "description": "Analyze a 5-15s singing sample to find your comfortable vocal range and optimal 1/2/3-pitch sweet spots for Recording Mode and Guide Generator.",
+  "runner": "python",
+  "entry": "silica_pitch_analyzer.py",
+  "modes": [],
+  "ui_buttons": [
+    {
+      "id": "open_pitch_analyzer_gui",
+      "label": "Pitch Register Analyzer...",
+      "placement": "menu",
+      "tooltip": "Analyze a short singing sample to recommend optimal recording pitches",
+      "args": ["gui"],
+      "detached": true
+    }
+  ],
+  "themes": [],
+  "hooks": []
+}

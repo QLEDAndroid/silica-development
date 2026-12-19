@@ -28,13 +28,35 @@ NOTE_OFFSETS = {
     "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11,
 }
 
-PITCH_PRESETS = {
-    "Single (D4)": "D4",
-    "3-Pitch (G3, D4, A4)": "G3, D4, A4",
-    "All 5 Registers (G3, C4, D4, F4, A4)": "G3, C4, D4, F4, A4",
-    "Low / Male (F3, C4, F4)": "F3, C4, F4",
-    "High / Female (A3, E4, A4)": "A3, E4, A4",
-}
+RECOMMENDATION_FILE = Path.home() / ".silica_pitch_recommendation.json"
+
+
+def build_pitch_presets() -> Tuple[Dict[str, str], str]:
+    """Builds non-restrictive pitch suggestions, prioritizing Silica Pitch Analyzer results."""
+    presets: Dict[str, str] = {}
+    default_key = "Custom (Enter Any Pitch)"
+    if RECOMMENDATION_FILE.is_file():
+        try:
+            rec = json.loads(RECOMMENDATION_FILE.read_text(encoding="utf-8"))
+            sel = rec.get("selected") or []
+            if sel:
+                k = f"Silica Recommended ({', '.join(sel)})"
+                presets[k] = ", ".join(sel)
+                default_key = k
+            for n, lbl in [(1, "1-Pitch"), (2, "2-Pitch"), (3, "3-Pitch")]:
+                arr = rec.get(f"recommended_{n}") or []
+                if arr:
+                    k = f"Analyzed {lbl} ({', '.join(arr)})"
+                    presets.setdefault(k, ", ".join(arr))
+        except Exception:
+            pass
+    presets["Custom (Enter Any Pitch)"] = ""
+    presets["Suggested Single (D4)"] = "D4"
+    presets["Suggested 3-Pitch (G3, D4, A4)"] = "G3, D4, A4"
+    presets["Suggested 5-Pitch (G3, C4, D4, F4, A4)"] = "G3, C4, D4, F4, A4"
+    if default_key == "Custom (Enter Any Pitch)":
+        default_key = "Suggested 3-Pitch (G3, D4, A4)"
+    return presets, default_key
 
 # Language metadata: (svp_language, svp_phoneset, best_default_v205_singer, preset_singers)
 LANGUAGE_PROFILES: Dict[str, Tuple[str, str, str, List[str]]] = {
@@ -524,9 +546,10 @@ def launch_gui() -> None:
     nb.add(tab_slice, text="2. Slice Rendered WAV")
 
     # Shared state
+    pitch_presets, default_preset_key = build_pitch_presets()
     lang_var = tk.StringVar(value="Japanese")
-    preset_var = tk.StringVar(value="3-Pitch (G3, D4, A4)")
-    pitches_var = tk.StringVar(value="G3, D4, A4")
+    preset_var = tk.StringVar(value=default_preset_key)
+    pitches_var = tk.StringVar(value=pitch_presets.get(default_preset_key, "D4") or "D4")
     singer_var = tk.StringVar(value="")
     reclist_var = tk.StringVar(value="")
     bpm_var = tk.StringVar(value="110")
@@ -546,12 +569,25 @@ def launch_gui() -> None:
     lang_cb = ttk.Combobox(tab_gen, textvariable=lang_var, values=list(LANGUAGE_PROFILES.keys()), state="readonly", width=26)
     lang_cb.grid(row=0, column=1, sticky="ew", pady=6)
 
-    add_row(tab_gen, 1, "Pitch Preset:")
-    preset_cb = ttk.Combobox(tab_gen, textvariable=preset_var, values=list(PITCH_PRESETS.keys()), state="readonly", width=26)
+    add_row(tab_gen, 1, "Suggested Pitches:")
+    preset_cb = ttk.Combobox(tab_gen, textvariable=preset_var, values=list(pitch_presets.keys()), state="readonly", width=26)
     preset_cb.grid(row=1, column=1, sticky="ew", pady=6)
+
+    def reload_recommendations():
+        nonlocal pitch_presets
+        pitch_presets, def_k = build_pitch_presets()
+        preset_cb["values"] = list(pitch_presets.keys())
+        preset_var.set(def_k)
+        if pitch_presets.get(def_k):
+            pitches_var.set(pitch_presets[def_k])
+
+    tk.Button(tab_gen, text="↻", command=reload_recommendations, bg="#333333", fg=FG, relief="flat", padx=8).grid(
+        row=1, column=2, padx=(8, 0), sticky="ew"
+    )
 
     add_row(tab_gen, 2, "Pitch Register(s):")
     ttk.Entry(tab_gen, textvariable=pitches_var).grid(row=2, column=1, sticky="ew", pady=6)
+    ttk.Label(tab_gen, text="Any (e.g. E2, D4)", style="Muted.TLabel").grid(row=2, column=2, sticky="w", padx=(8, 0))
 
     add_row(tab_gen, 3, "Voice Base (Optional):")
     singer_cb = ttk.Combobox(tab_gen, textvariable=singer_var, values=LANGUAGE_PROFILES["Japanese"][3], width=26)
@@ -598,7 +634,9 @@ def launch_gui() -> None:
         out_svp_var.set(str(cur_out.parent / f"{l.lower()}_guide.svp"))
 
     def on_preset_change(_evt=None):
-        pitches_var.set(PITCH_PRESETS[preset_var.get()])
+        val = pitch_presets.get(preset_var.get(), "")
+        if val:
+            pitches_var.set(val)
 
     lang_cb.bind("<<ComboboxSelected>>", on_lang_change)
     preset_cb.bind("<<ComboboxSelected>>", on_preset_change)

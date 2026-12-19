@@ -13,10 +13,68 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const PITCH_PRESETS: [&str; 17] = [
-    "F3", "G3", "G#3", "A3", "A#3", "B3", "C4", "C#4", "D4", "D#4", "E4", "F4", "F#4", "G4",
-    "G#4", "A4", "B4",
+const CHROMATIC_NOTES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
+
+fn midi_to_note_name(midi: i32) -> String {
+    let note = CHROMATIC_NOTES[(midi.rem_euclid(12)) as usize];
+    let oct = (midi / 12) - 1;
+    format!("{note}{oct}")
+}
+
+fn normalize_pitch_input(raw: &str) -> Option<String> {
+    let t = raw.trim().to_uppercase();
+    if t.len() < 2 || t.len() > 4 {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let letter = match bytes[0] {
+        b'A'..=b'G' => bytes[0] as char,
+        _ => return None,
+    };
+    let mut idx = 1usize;
+    let mut acc = "";
+    if idx < bytes.len() && (bytes[idx] == b'#' || bytes[idx] == b'S') {
+        acc = "#";
+        idx += 1;
+    } else if idx < bytes.len() && bytes[idx] == b'B' && idx + 1 < bytes.len() {
+        acc = "b";
+        idx += 1;
+    }
+    let oct: i32 = t[idx..].parse().ok()?;
+    if !(1..=7).contains(&oct) {
+        return None;
+    }
+    Some(format!("{letter}{acc}{oct}"))
+}
+
+fn load_pitch_recommendations() -> (Vec<String>, bool) {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+    if let Some(h) = home {
+        let rec_path = PathBuf::from(h).join(".silica_pitch_recommendation.json");
+        if let Ok(raw) = fs::read_to_string(&rec_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("selected").and_then(|v| v.as_array()) {
+                    let list: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter_map(normalize_pitch_input)
+                        .collect();
+                    if !list.is_empty() {
+                        return (list, true);
+                    }
+                }
+            }
+        }
+    }
+    (
+        vec!["G3".to_string(), "D4".to_string(), "A4".to_string()],
+        false,
+    )
+}
 
 pub enum RecorderAction {
     None,
@@ -41,6 +99,9 @@ pub struct RecorderWorkspaceState {
     pub standalone_dir: Option<PathBuf>,
     pub active_group: String,
     pub target_pitch: String,
+    pub custom_pitch_draft: String,
+    pub recommended_pitches: Vec<String>,
+    pub recommended_from_analyzer: bool,
     pub show_new_group_popup: bool,
     pub new_group_draft: String,
     pub new_group_is_vc: bool,
@@ -93,6 +154,9 @@ impl Default for RecorderWorkspaceState {
             standalone_dir: None,
             active_group: "D4".to_string(),
             target_pitch: "D4".to_string(),
+            custom_pitch_draft: String::new(),
+            recommended_pitches: vec!["G3".to_string(), "D4".to_string(), "A4".to_string()],
+            recommended_from_analyzer: false,
             show_new_group_popup: false,
             new_group_draft: "A4".to_string(),
             new_group_is_vc: false,
@@ -125,6 +189,9 @@ impl Default for RecorderWorkspaceState {
 
 impl RecorderWorkspaceState {
     pub fn on_enter(&mut self, project: Option<&VoiceProject>, selected_group: &str) {
+        let (rec_list, from_an) = load_pitch_recommendations();
+        self.recommended_pitches = rec_list;
+        self.recommended_from_analyzer = from_an;
         if !self.initialized {
             self.initialized = true;
             self.input_devices = RecorderEngine::list_input_devices();
@@ -781,17 +848,63 @@ impl RecorderWorkspaceState {
 
                     ui.separator();
 
-                    // Target Pitch
+                    // Target Pitch (user chooses any pitch; Silica highlights recommended sweet spots)
                     ui.label(RichText::new("Pitch:").color(Color32::from_rgb(170, 170, 170)));
                     egui::ComboBox::from_id_salt("rec_pitch_combo")
                         .selected_text(&self.target_pitch)
-                        .width(62.0)
+                        .width(68.0_f32)
                         .show_ui(ui, |ui| {
-                            for p in PITCH_PRESETS {
-                                if ui.selectable_label(self.target_pitch == p, p).clicked() {
-                                    self.target_pitch = p.to_string();
+                            ui.horizontal(|ui| {
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_pitch_draft)
+                                        .hint_text("e.g. E3, C#5")
+                                        .desired_width(78.0_f32),
+                                );
+                                let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.small_button("Set").clicked() || enter {
+                                    if let Some(norm) = normalize_pitch_input(&self.custom_pitch_draft) {
+                                        self.target_pitch = norm;
+                                        self.custom_pitch_draft.clear();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            let rec_hdr = if self.recommended_from_analyzer {
+                                "Recommended (Analyzed)"
+                            } else {
+                                "Suggested"
+                            };
+                            ui.label(
+                                RichText::new(rec_hdr)
+                                    .small()
+                                    .color(Color32::from_rgb(144, 238, 145)),
+                            );
+                            let recs = self.recommended_pitches.clone();
+                            for rp in &recs {
+                                let sel = self.target_pitch.eq_ignore_ascii_case(rp);
+                                if ui
+                                    .selectable_label(
+                                        sel,
+                                        RichText::new(format!("★ {rp}")).color(Color32::from_rgb(144, 238, 145)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.target_pitch = rp.clone();
                                 }
                             }
+                            ui.separator();
+                            ui.label(RichText::new("All Pitches (C2 – C6)").small().weak());
+                            egui::ScrollArea::vertical()
+                                .max_height(210.0_f32)
+                                .show(ui, |ui| {
+                                    for midi in 36..=84 {
+                                        let note = midi_to_note_name(midi);
+                                        let sel = self.target_pitch.eq_ignore_ascii_case(&note);
+                                        if ui.selectable_label(sel, &note).clicked() {
+                                            self.target_pitch = note;
+                                        }
+                                    }
+                                });
                         });
                     if ui.button("♪ Tone").on_hover_text("Play reference pitch (T)").clicked() {
                         self.play_reference_tone();
