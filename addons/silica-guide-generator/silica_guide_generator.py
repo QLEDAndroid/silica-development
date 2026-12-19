@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""Silica Creator Addon: Guide Audio Generator (.svp + WAV Auto-Slicer)
+
+Generates v196/SV2-compatible .svp projects with every reclist take separated into
+its own named Note Group and pre-configured with the best first-party voice database
+for each language (or any user-specified singer), plus a built-in WAV auto-slicer
+for Silica Creator's Guide Pronounce mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import struct
+import sys
+import uuid
+import wave
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+BLICKS_PER_BEAT = 705_600_000
+
+NOTE_OFFSETS = {
+    "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3,
+    "E": 4, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8,
+    "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11,
+}
+
+PITCH_PRESETS = {
+    "Single (D4)": "D4",
+    "3-Pitch (G3, D4, A4)": "G3, D4, A4",
+    "All 5 Registers (G3, C4, D4, F4, A4)": "G3, C4, D4, F4, A4",
+    "Low / Male (F3, C4, F4)": "F3, C4, F4",
+    "High / Female (A3, E4, A4)": "A3, E4, A4",
+}
+
+# Language metadata: (svp_language, svp_phoneset, best_default_v205_singer, preset_singers)
+LANGUAGE_PROFILES: Dict[str, Tuple[str, str, str, List[str]]] = {
+    "Japanese": (
+        "japanese", "romaji", "Saki 2",
+        ["Saki 2", "Mai 2", "Ryo 2", "Yuma 2", "Ayame 2", "Eri 2", "Jin 2", "Shun", "Lina", "Nanami", "Kohki"],
+    ),
+    "English": (
+        "english", "arpabet", "Natalie 2",
+        ["Natalie 2", "Kevin 2", "Liam", "Felicia 2", "Ritchy 2", "Hayden 2", "Ninezero 2", "Amara", "Archie", "Etta", "Danny", "Marvin", "Rochelle"],
+    ),
+    "Mandarin": (
+        "mandarin", "xsampa", "An Xiao 2",
+        ["An Xiao 2", "Qing Su 2", "Feng Yi 2", "Mo Chen 2", "Weina 2", "Cong Zheng 2", "D-Lin 2", "Lin Lai 2", "Mo Xu", "Lang Chuan", "Yun Hua"],
+    ),
+    "Cantonese": (
+        "cantonese", "xsampa", "Ling Wan 2",
+        ["Ling Wan 2", "Wei Shu 2"],
+    ),
+    "Spanish": (
+        "spanish", "xsampa", "Camila",
+        ["Camila", "Thiago", "Natalie 2", "Kevin 2"],
+    ),
+    "Korean": (
+        "korean", "xsampa", "Nea",
+        ["Nea", "Toi", "Kaion", "Selvi"],
+    ),
+    "French": (
+        "french", "xsampa", "Natalie 2",
+        ["Natalie 2", "Rochelle", "Kevin 2", "Saki 2"],
+    ),
+    "German": (
+        "german", "xsampa", "Natalie 2",
+        ["Natalie 2", "Kevin 2", "Hayden 2", "Saki 2"],
+    ),
+    "Portuguese": (
+        "portuguese", "xsampa", "Camila",
+        ["Camila", "Thiago", "Natalie 2"],
+    ),
+}
+
+
+def script_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def pitch_to_midi(name: str) -> int:
+    m = re.match(r"^([A-Ga-g][#bB]?)(-?\d+)$", name.strip())
+    if not m:
+        raise ValueError(f"Invalid pitch '{name}' (expected e.g. D4, F#3, A4)")
+    note = m.group(1).upper()
+    octave = int(m.group(2))
+    return (octave + 1) * 12 + NOTE_OFFSETS[note]
+
+
+def load_reclist(language: str, custom_reclist_path: Optional[str]) -> Tuple[str, List[str], Dict[str, str]]:
+    """Loads custom reclist (folder or reclist.txt) or falls back to bundled default reclist."""
+    if custom_reclist_path and custom_reclist_path.strip():
+        p = Path(custom_reclist_path.strip())
+        if p.is_file():
+            reclist_file = p
+            base_dir = p.parent
+            name = base_dir.name
+        else:
+            reclist_file = p / "reclist.txt"
+            base_dir = p
+            name = p.name
+        if not reclist_file.is_file():
+            raise FileNotFoundError(f"reclist.txt not found at {reclist_file}")
+        entries = [
+            l.strip()
+            for l in reclist_file.read_text(encoding="utf-8-sig").splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        ph_map: Dict[str, str] = {}
+        ph_file = base_dir / "phonemes.tsv"
+        if ph_file.is_file():
+            for l in ph_file.read_text(encoding="utf-8-sig").splitlines():
+                l = l.strip()
+                if l and not l.startswith("#") and "\t" in l:
+                    k, v = l.split("\t", 1)
+                    ph_map[k.strip()] = v.strip()
+        return name, entries, ph_map
+
+    # Fallback to bundled default reclist for the chosen language
+    lang_key = language.lower().strip()
+    bundled = script_dir() / "default_reclists.json"
+    if bundled.is_file():
+        all_rec = json.loads(bundled.read_text(encoding="utf-8"))
+        if lang_key in all_rec:
+            rec = all_rec[lang_key]
+            return lang_key, list(rec["entries"]), dict(rec.get("phonemes", {}))
+
+    # Secondary fallback: look for repo reclists/<lang>
+    for rel in [Path("reclists") / lang_key, script_dir().parent.parent / "reclists" / lang_key]:
+        if (rel / "reclist.txt").is_file():
+            return load_reclist(language, str(rel))
+
+    raise FileNotFoundError(f"Default reclist for '{language}' not found.")
+
+
+def split_take_tokens(take_name: str) -> List[str]:
+    toks = [t for t in re.split(r"[_\-\s]+", take_name.strip()) if t]
+    return toks if toks else [take_name.strip()]
+
+
+def empty_sv2_parameters() -> dict:
+    return {
+        "pitchDelta": {"mode": "cubic", "points": []},
+        "vibratoEnv": {"mode": "cubic", "points": []},
+        "loudness": {"mode": "cubic", "points": []},
+        "tension": {"mode": "cubic", "points": []},
+        "breathiness": {"mode": "cubic", "points": []},
+        "voicing": {"mode": "cubic", "points": []},
+        "gender": {"mode": "cubic", "points": []},
+        "toneShift": {"mode": "cubic", "points": []},
+        "mouthOpening": {"mode": "cubic", "points": []},
+    }
+
+
+def make_database_block(singer: str, lang_code: str, phoneset: str) -> dict:
+    return {
+        "name": singer.strip(),
+        "language": lang_code,
+        "phoneset": phoneset,
+        "languageOverride": lang_code,
+        "phonesetOverride": phoneset,
+        "backendType": "",
+        "version": "",
+    }
+
+
+def make_group_ref(group_uuid: str, blick_offset: int, blick_end: int, db_block: dict) -> dict:
+    return {
+        "uuid": str(uuid.uuid4()),
+        "groupID": group_uuid,
+        "blickAbsoluteBegin": blick_offset,
+        "blickAbsoluteEnd": blick_end,
+        "blickOffset": blick_offset,
+        "pitchOffset": 0,
+        "mute": False,
+        "isInstrumental": False,
+        "database": dict(db_block),
+        "dictionary": "",
+        "voice": {
+            "vocalModeInherited": True,
+            "vocalModePreset": "",
+            "vocalModeParams": {},
+            "choirSeatingSeparation": 0.699999988079071,
+        },
+        "voicePresetName": "",
+        "takes": {
+            "activeTakeId": 0,
+            "takes": [
+                {
+                    "id": 0,
+                    "seedDuration": 0,
+                    "seedPitch": 0,
+                    "seedTimbre": 0,
+                    "liked": False,
+                }
+            ],
+        },
+        "timestampLMR": 0,
+        "timestampLRSR": 0,
+    }
+
+
+def make_sv2_mixer() -> dict:
+    return {
+        "gainDecibel": 0.0,
+        "pan": 0.0,
+        "mute": False,
+        "solo": False,
+        "display": True,
+        "fxPresetName": "",
+        "fxParams": {
+            "room": {
+                "enabled": False,
+                "positionX": 0.0,
+                "positionY": 0.0,
+                "size": 15.0,
+                "reflectionGain": 0.0,
+            },
+            "postRoomEq": {
+                "enabled": False,
+                "filters": [
+                    {"freq": 117.69999694824219, "gain": 0.0, "q": 0.709999978542328},
+                    {"freq": 692.7999877929688, "gain": 0.0, "q": 0.709999978542328},
+                    {"freq": 4077.699951171875, "gain": 0.0, "q": 0.709999978542328},
+                ],
+                "lowShelf": {"freq": 25.0, "gain": 0.0},
+            },
+            "compressor": {
+                "enabled": False,
+                "attack": 0.0,
+                "ratio": 4.0,
+                "threshold": -10.0,
+            },
+            "reverb": {
+                "enabled": False,
+                "type": "clean",
+                "preDelay": 0.050000000745058,
+                "decay": 1.0,
+                "dryWetRatio": 0.5,
+            },
+        },
+    }
+
+
+def generate_svp(
+    language: str,
+    pitches: List[str],
+    singer: str,
+    custom_reclist: Optional[str],
+    bpm: float,
+    out_svp: Path,
+    beats_per_syllable: float = 0.5,
+    gap_beats: float = 2.0,
+    lead_in_beats: float = 4.0,
+) -> Tuple[Path, Path, int, str]:
+    lang_title = next(
+        (k for k in LANGUAGE_PROFILES if k.lower() == language.lower().strip()),
+        "Japanese",
+    )
+    lang_code, phoneset, default_singer, _ = LANGUAGE_PROFILES[lang_title]
+    chosen_singer = singer.strip() if singer and singer.strip() else default_singer
+
+    rec_name, entries, phoneme_map = load_reclist(lang_title, custom_reclist)
+    sec_per_beat = 60.0 / bpm
+    syl_blicks = int(round(beats_per_syllable * BLICKS_PER_BEAT))
+    gap_blicks = int(round(gap_beats * BLICKS_PER_BEAT))
+    lead_blicks = int(round(lead_in_beats * BLICKS_PER_BEAT))
+
+    # Build canonical take timings
+    take_spans: List[dict] = []
+    cursor = lead_blicks
+    for entry in entries:
+        tokens = split_take_tokens(entry)
+        dur = len(tokens) * syl_blicks
+        take_spans.append({
+            "name": entry,
+            "tokens": tokens,
+            "phoneme": phoneme_map.get(entry, ""),
+            "start_blicks": cursor,
+            "end_blicks": cursor + dur,
+            "start_sec": round((cursor / BLICKS_PER_BEAT) * sec_per_beat, 6),
+            "end_sec": round(((cursor + dur) / BLICKS_PER_BEAT) * sec_per_beat, 6),
+        })
+        cursor += dur + gap_blicks
+
+    db_block = make_database_block(chosen_singer, lang_code, phoneset)
+    library_groups: List[dict] = []
+    tracks: List[dict] = []
+
+    track_colors = ["ff7db235", "ff4ea8de", "ff9b72cf", "ffe09f3e", "ffe06c75"]
+
+    for t_idx, pitch_name in enumerate(pitches):
+        midi = pitch_to_midi(pitch_name)
+        main_uuid = str(uuid.uuid4())
+        group_refs: List[dict] = []
+
+        for span in take_spans:
+            grp_uuid = str(uuid.uuid4())
+            grp_notes = []
+            local_onset = 0
+            for tok in span["tokens"]:
+                grp_notes.append({
+                    "onset": local_onset,
+                    "duration": syl_blicks,
+                    "lyrics": tok,
+                    "phonemes": span["phoneme"] if (len(span["tokens"]) == 1 and span["phoneme"]) else "",
+                    "pitch": midi,
+                    "detune": 0,
+                    "attributes": {},
+                    "musicalType": "singing",
+                    "systemAttributes": {},
+                })
+                local_onset += syl_blicks
+
+            grp_title = span["name"] if len(pitches) == 1 else f"{span['name']} [{pitch_name}]"
+            library_groups.append({
+                "name": grp_title,
+                "uuid": grp_uuid,
+                "parameters": empty_sv2_parameters(),
+                "vocalModes": {},
+                "pitchControls": [],
+                "notes": grp_notes,
+                "musicalScale": {"type": "Major", "root": "C"},
+            })
+
+            group_refs.append(
+                make_group_ref(
+                    grp_uuid,
+                    span["start_blicks"],
+                    span["end_blicks"],
+                    db_block,
+                )
+            )
+
+        main_ref = make_group_ref(main_uuid, 0, -1, db_block)
+        tracks.append({
+            "name": f"{rec_name}_{pitch_name}",
+            "dispColor": track_colors[t_idx % len(track_colors)],
+            "dispOrder": t_idx,
+            "renderEnabled": True,
+            "mixer": make_sv2_mixer(),
+            "mainGroup": {
+                "name": "main",
+                "uuid": main_uuid,
+                "parameters": empty_sv2_parameters(),
+                "vocalModes": {},
+                "pitchControls": [],
+                "notes": [],
+                "musicalScale": {"type": "Major", "root": "C"},
+            },
+            "mainRef": main_ref,
+            "groups": group_refs,
+        })
+
+    svp = {
+        "version": 196,
+        "uuid": str(uuid.uuid4()),
+        "time": {
+            "meter": [{"index": 0, "numerator": 4, "denominator": 4}],
+            "tempo": [{"position": 0, "bpm": float(bpm)}],
+            "startTimeSeconds": 0.0,
+        },
+        "library": library_groups,
+        "tracks": tracks,
+        "renderConfig": {
+            "destination": str(out_svp.parent.resolve()),
+            "filename": out_svp.stem,
+            "numChannels": 1,
+            "aspirationFormat": "noAspiration",
+            "bitDepth": 16,
+            "sampleRate": 44100,
+            "exportMixDown": len(pitches) == 1,
+            "exportPitch": False,
+            "bypassPan": False,
+            "bypassGain": False,
+            "bypassEffects": False,
+        },
+        "projectMixer": {
+            "linkRoomSettings": True,
+        },
+    }
+
+    out_svp.parent.mkdir(parents=True, exist_ok=True)
+    out_svp.write_text(json.dumps(svp, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    manifest_path = out_svp.with_name(out_svp.stem + "_manifest.json")
+    manifest = {
+        "language": lang_code,
+        "singer": chosen_singer,
+        "reclist": rec_name,
+        "bpm": bpm,
+        "pitches": pitches,
+        "takes": [
+            {
+                "name": sp["name"],
+                "start_sec": sp["start_sec"],
+                "end_sec": sp["end_sec"],
+            }
+            for sp in take_spans
+        ],
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_svp, manifest_path, len(take_spans), chosen_singer
+
+
+def read_wav_mono_f32(wav_path: Path) -> Tuple[List[float], int]:
+    with wave.open(str(wav_path), "rb") as wf:
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if sw == 2:
+        vals = struct.unpack(f"<{n_frames * ch}h", raw)
+        scale = 1.0 / 32768.0
+        if ch == 1:
+            return [v * scale for v in vals], sr
+        return [
+            sum(vals[i * ch + c] for c in range(ch)) * (scale / ch)
+            for i in range(n_frames)
+        ], sr
+    if sw == 3:
+        scale = 1.0 / 8388608.0
+        mono: List[float] = []
+        stride = 3 * ch
+        for f in range(n_frames):
+            acc = 0.0
+            base = f * stride
+            for c in range(ch):
+                off = base + c * 3
+                v = raw[off] | (raw[off + 1] << 8) | (raw[off + 2] << 16)
+                if v & 0x800000:
+                    v -= 0x1000000
+                acc += v * scale
+            mono.append(acc / ch)
+        return mono, sr
+    raise ValueError(f"Unsupported WAV bit depth ({sw * 8}-bit). Export as 16-bit or 24-bit PCM.")
+
+
+def write_wav_mono_i16(wav_path: Path, samples: List[float], sr: int) -> None:
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = bytearray(len(samples) * 2)
+    for i, s in enumerate(samples):
+        v = int(round(max(-1.0, min(1.0, s)) * 32767.0))
+        struct.pack_into("<h", pcm, i * 2, v)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm)
+
+
+def slice_rendered_wav(
+    wav_path: Path,
+    manifest_path: Path,
+    out_dir: Path,
+    pad_ms: float = 45.0,
+    target_rms_db: float = -16.0,
+) -> int:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    samples, sr = read_wav_mono_f32(wav_path)
+    pad_n = int(round((pad_ms / 1000.0) * sr))
+    written = 0
+
+    for take in manifest["takes"]:
+        s0 = max(0, int(round(take["start_sec"] * sr)) - pad_n)
+        s1 = min(len(samples), int(round(take["end_sec"] * sr)) + pad_n)
+        if s1 <= s0:
+            continue
+        clip = list(samples[s0:s1])
+        rms = math.sqrt(sum(x * x for x in clip) / len(clip))
+        peak = max(abs(x) for x in clip)
+        if rms > 1e-6 and peak > 1e-6:
+            gain = min((10.0 ** (target_rms_db / 20.0)) / rms, 0.89 / peak)
+            clip = [x * gain for x in clip]
+        fade_n = min(int(round(0.005 * sr)), len(clip) // 4)
+        for i in range(fade_n):
+            g = i / max(1, fade_n)
+            clip[i] *= g
+            clip[len(clip) - 1 - i] *= g
+        write_wav_mono_i16(out_dir / f"{take['name']}.wav", clip, sr)
+        written += 1
+    return written
+
+
+def launch_gui() -> None:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    BG = "#191919"
+    PANEL = "#242424"
+    ENTRY_BG = "#141414"
+    FG = "#ECECEC"
+    MUTED = "#A0A0A0"
+    ACCENT = "#90EE91"
+
+    root = tk.Tk()
+    root.title("Silica Creator — Guide Audio Generator")
+    root.geometry("580x500")
+    root.configure(bg=BG)
+    root.resizable(False, False)
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TNotebook", background=BG, borderwidth=0)
+    style.configure("TNotebook.Tab", background=PANEL, foreground=FG, padding=(14, 7))
+    style.map("TNotebook.Tab", background=[("selected", "#303030")], foreground=[("selected", ACCENT)])
+    style.configure("TFrame", background=PANEL)
+    style.configure("TLabel", background=PANEL, foreground=FG, font=("Segoe UI", 10))
+    style.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=("Segoe UI", 9))
+    style.configure("TCombobox", fieldbackground=ENTRY_BG, background=PANEL, foreground=FG)
+    style.configure("TEntry", fieldbackground=ENTRY_BG, foreground=FG)
+
+    nb = ttk.Notebook(root)
+    nb.pack(fill="both", expand=True, padx=12, pady=12)
+
+    tab_gen = ttk.Frame(nb, padding=16)
+    tab_slice = ttk.Frame(nb, padding=16)
+    nb.add(tab_gen, text="1. Generate .svp Project")
+    nb.add(tab_slice, text="2. Slice Rendered WAV")
+
+    # Shared state
+    lang_var = tk.StringVar(value="Japanese")
+    preset_var = tk.StringVar(value="3-Pitch (G3, D4, A4)")
+    pitches_var = tk.StringVar(value="G3, D4, A4")
+    singer_var = tk.StringVar(value="")
+    reclist_var = tk.StringVar(value="")
+    bpm_var = tk.StringVar(value="110")
+    default_out = str(Path.home() / "Downloads" / "japanese_guide.svp")
+    out_svp_var = tk.StringVar(value=default_out)
+    status_var = tk.StringVar(value="Leave Singer or Reclist blank to use the recommended defaults.")
+
+    wav_var = tk.StringVar(value="")
+    manifest_var = tk.StringVar(value="")
+    slice_out_var = tk.StringVar(value=str(Path.home() / "Downloads" / "guide_audio"))
+
+    def add_row(parent, row, label_text):
+        ttk.Label(parent, text=label_text).grid(row=row, column=0, sticky="w", pady=6, padx=(0, 10))
+
+    # --- TAB 1: GENERATE .SVP ---
+    add_row(tab_gen, 0, "Language:")
+    lang_cb = ttk.Combobox(tab_gen, textvariable=lang_var, values=list(LANGUAGE_PROFILES.keys()), state="readonly", width=26)
+    lang_cb.grid(row=0, column=1, sticky="ew", pady=6)
+
+    add_row(tab_gen, 1, "Pitch Preset:")
+    preset_cb = ttk.Combobox(tab_gen, textvariable=preset_var, values=list(PITCH_PRESETS.keys()), state="readonly", width=26)
+    preset_cb.grid(row=1, column=1, sticky="ew", pady=6)
+
+    add_row(tab_gen, 2, "Pitch Register(s):")
+    ttk.Entry(tab_gen, textvariable=pitches_var).grid(row=2, column=1, sticky="ew", pady=6)
+
+    add_row(tab_gen, 3, "Voice Base (Optional):")
+    singer_cb = ttk.Combobox(tab_gen, textvariable=singer_var, values=LANGUAGE_PROFILES["Japanese"][3], width=26)
+    singer_cb.grid(row=3, column=1, sticky="ew", pady=6)
+    singer_hint = ttk.Label(tab_gen, text="Auto: Saki 2", style="Muted.TLabel")
+    singer_hint.grid(row=3, column=2, sticky="w", padx=(8, 0))
+
+    add_row(tab_gen, 4, "Reclist (Optional):")
+    ttk.Entry(tab_gen, textvariable=reclist_var).grid(row=4, column=1, sticky="ew", pady=6)
+
+    def browse_reclist():
+        d = filedialog.askdirectory(title="Select Reclist Folder (contains reclist.txt)")
+        if d:
+            reclist_var.set(d)
+
+    tk.Button(tab_gen, text="Browse...", command=browse_reclist, bg="#333333", fg=FG, relief="flat", padx=10).grid(row=4, column=2, padx=(8, 0), sticky="ew")
+
+    add_row(tab_gen, 5, "BPM:")
+    ttk.Entry(tab_gen, textvariable=bpm_var, width=10).grid(row=5, column=1, sticky="w", pady=6)
+
+    add_row(tab_gen, 6, "Output .svp:")
+    ttk.Entry(tab_gen, textvariable=out_svp_var).grid(row=6, column=1, sticky="ew", pady=6)
+
+    def browse_out_svp():
+        f = filedialog.asksaveasfilename(
+            title="Save .svp Guide Project",
+            defaultextension=".svp",
+            filetypes=[("SynthV Project", "*.svp")],
+            initialfile=f"{lang_var.get().lower()}_guide.svp",
+        )
+        if f:
+            out_svp_var.set(f)
+
+    tk.Button(tab_gen, text="Save As...", command=browse_out_svp, bg="#333333", fg=FG, relief="flat", padx=10).grid(row=6, column=2, padx=(8, 0), sticky="ew")
+
+    tab_gen.columnconfigure(1, weight=1)
+
+    def on_lang_change(_evt=None):
+        l = lang_var.get()
+        _, _, def_s, presets = LANGUAGE_PROFILES[l]
+        singer_cb["values"] = presets
+        singer_hint.config(text=f"Auto: {def_s}")
+        cur_out = Path(out_svp_var.get())
+        out_svp_var.set(str(cur_out.parent / f"{l.lower()}_guide.svp"))
+
+    def on_preset_change(_evt=None):
+        pitches_var.set(PITCH_PRESETS[preset_var.get()])
+
+    lang_cb.bind("<<ComboboxSelected>>", on_lang_change)
+    preset_cb.bind("<<ComboboxSelected>>", on_preset_change)
+
+    def do_generate():
+        try:
+            pitches = [p.strip() for p in pitches_var.get().split(",") if p.strip()]
+            if not pitches:
+                raise ValueError("Enter at least one pitch register (e.g. D4 or G3, D4, A4).")
+            bpm = float(bpm_var.get().strip())
+            out_p = Path(out_svp_var.get().strip())
+            svp_p, man_p, n_takes, used_singer = generate_svp(
+                language=lang_var.get(),
+                pitches=pitches,
+                singer=singer_var.get(),
+                custom_reclist=reclist_var.get().strip() or None,
+                bpm=bpm,
+                out_svp=out_p,
+            )
+            manifest_var.set(str(man_p))
+            slice_out_var.set(str(svp_p.parent / f"guide_audio_{lang_var.get().lower()}"))
+            status_var.set(f"Created {svp_p.name} ({n_takes} groups x {len(pitches)} track(s), Singer: {used_singer})")
+            messagebox.showinfo(
+                "Guide .svp Created",
+                f"Saved:\n{svp_p}\n\n"
+                f"• Language: {lang_var.get()}\n"
+                f"• Voice Base: {used_singer}\n"
+                f"• Pitch Tracks: {', '.join(pitches)}\n"
+                f"• Separate Take Groups: {n_takes}\n\n"
+                f"Open the .svp, click Render, then slice the exported WAV in Tab 2.",
+            )
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    tk.Button(
+        tab_gen,
+        text="Generate .svp Guide Project",
+        command=do_generate,
+        bg=ACCENT,
+        fg="#141414",
+        font=("Segoe UI", 10, "bold"),
+        relief="flat",
+        pady=9,
+    ).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(18, 8))
+
+    ttk.Label(tab_gen, textvariable=status_var, style="Muted.TLabel", wraplength=520).grid(
+        row=8, column=0, columnspan=3, sticky="w", pady=(4, 0)
+    )
+
+    # --- TAB 2: SLICE RENDERED WAV ---
+    add_row(tab_slice, 0, "Rendered WAV:")
+    ttk.Entry(tab_slice, textvariable=wav_var).grid(row=0, column=1, sticky="ew", pady=8)
+    tk.Button(
+        tab_slice, text="Browse...", bg="#333333", fg=FG, relief="flat", padx=10,
+        command=lambda: wav_var.set(filedialog.askopenfilename(filetypes=[("WAV Audio", "*.wav")]) or wav_var.get()),
+    ).grid(row=0, column=2, padx=(8, 0), sticky="ew")
+
+    add_row(tab_slice, 1, "Manifest JSON:")
+    ttk.Entry(tab_slice, textvariable=manifest_var).grid(row=1, column=1, sticky="ew", pady=8)
+    tk.Button(
+        tab_slice, text="Browse...", bg="#333333", fg=FG, relief="flat", padx=10,
+        command=lambda: manifest_var.set(filedialog.askopenfilename(filetypes=[("Manifest JSON", "*.json")]) or manifest_var.get()),
+    ).grid(row=1, column=2, padx=(8, 0), sticky="ew")
+
+    add_row(tab_slice, 2, "Output Folder:")
+    ttk.Entry(tab_slice, textvariable=slice_out_var).grid(row=2, column=1, sticky="ew", pady=8)
+    tk.Button(
+        tab_slice, text="Browse...", bg="#333333", fg=FG, relief="flat", padx=10,
+        command=lambda: slice_out_var.set(filedialog.askdirectory() or slice_out_var.get()),
+    ).grid(row=2, column=2, padx=(8, 0), sticky="ew")
+
+    tab_slice.columnconfigure(1, weight=1)
+
+    def do_slice():
+        try:
+            n = slice_rendered_wav(
+                Path(wav_var.get().strip()),
+                Path(manifest_var.get().strip()),
+                Path(slice_out_var.get().strip()),
+            )
+            messagebox.showinfo(
+                "Slicing Complete",
+                f"Sliced {n} normalized Guide Pronounce WAV clips into:\n{slice_out_var.get()}\n\n"
+                f"Load this folder in Recording Mode → Settings → Guide Pronounce.",
+            )
+        except Exception as e:
+            messagebox.showerror("Slice Error", str(e))
+
+    tk.Button(
+        tab_slice,
+        text="Slice into Guide Pronounce Clips",
+        command=do_slice,
+        bg=ACCENT,
+        fg="#141414",
+        font=("Segoe UI", 10, "bold"),
+        relief="flat",
+        pady=9,
+    ).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(20, 8))
+
+    ttk.Label(
+        tab_slice,
+        text="Each take is cut using exact manifest timestamps, faded (5 ms), and RMS-normalized to -16 dBFS.",
+        style="Muted.TLabel",
+        wraplength=520,
+    ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    root.mainloop()
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] == "gui":
+        launch_gui()
+        return
+
+    parser = argparse.ArgumentParser(description="Silica Creator Guide Audio Generator Addon")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("gui", help="Launch graphical interface")
+
+    g = sub.add_parser("generate", help="Generate grouped SV2 .svp guide project")
+    g.add_argument("--language", default="Japanese")
+    g.add_argument("--pitches", default="G3,D4,A4")
+    g.add_argument("--singer", default="")
+    g.add_argument("--reclist", default="")
+    g.add_argument("--bpm", type=float, default=110.0)
+    g.add_argument("--out", required=True)
+
+    s = sub.add_parser("slice", help="Slice rendered WAV into per-take Guide Pronounce clips")
+    s.add_argument("--wav", required=True)
+    s.add_argument("--manifest", required=True)
+    s.add_argument("--out-dir", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "gui":
+        launch_gui()
+    elif args.cmd == "generate":
+        pitches = [p.strip() for p in args.pitches.split(",") if p.strip()]
+        svp_p, man_p, n, used_singer = generate_svp(
+            language=args.language,
+            pitches=pitches,
+            singer=args.singer,
+            custom_reclist=args.reclist or None,
+            bpm=args.bpm,
+            out_svp=Path(args.out),
+        )
+        print(f"Generated {svp_p} ({n} groups x {len(pitches)} tracks, singer={used_singer})")
+        print(f"Manifest: {man_p}")
+    elif args.cmd == "slice":
+        n = slice_rendered_wav(Path(args.wav), Path(args.manifest), Path(args.out_dir))
+        print(f"Sliced {n} clips into {args.out_dir}")
+
+
+if __name__ == "__main__":
+    main()

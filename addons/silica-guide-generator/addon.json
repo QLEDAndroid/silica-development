@@ -1,0 +1,23 @@
+{
+  "id": "silica-guide-generator",
+  "name": "Guide Audio Generator",
+  "version": "1.0.0",
+  "description": "Generate multi-register .svp guide projects (with per-take groups) and auto-slice rendered WAVs for Guide Pronounce.",
+  "runner": "python",
+  "entry": "silica_guide_generator.py",
+  "modes": [],
+  "ui_buttons": [
+    {
+      "id": "open_guide_generator_gui",
+      "label": "Guide Audio Generator...",
+      "placement": "menu",
+      "tooltip": "Generate a .svp pronunciation guide project or slice rendered WAVs",
+      "args": [
+        "gui"
+      ],
+      "detached": true
+    }
+  ],
+  "themes": [],
+  "hooks": []
+}

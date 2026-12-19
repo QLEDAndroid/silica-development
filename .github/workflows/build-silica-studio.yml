@@ -88,6 +88,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-addon/addons | Out-Null
           if (Test-Path addons/silica-importers) { Copy-Item -Recurse addons/silica-importers dist-addon/addons/silica-importers }
           if (Test-Path addons/silica-preview) { Copy-Item -Recurse addons/silica-preview dist-addon/addons/silica-preview }
+          if (Test-Path addons/silica-guide-generator) { Copy-Item -Recurse addons/silica-guide-generator dist-addon/addons/silica-guide-generator }
 
           Compress-Archive -Path dist/Silica-Creator/* -DestinationPath Silica-Creator-Windows-x64.zip -Force
           Compress-Archive -Path dist-cli-mcp/Silica-CLI-MCP/* -DestinationPath Silica-CLI-MCP-Addon-Windows-x64.zip -Force
