@@ -348,7 +348,7 @@ impl RecorderWorkspaceState {
                         .map(|&s| (s * self.bgm_volume).clamp(-0.98, 0.98))
                         .collect();
                     if self.metronome_enabled {
-                        let dur = out.len() as f32 / bsr.max(1) as f32;
+                        let dur = out.len() as f32 / (*bsr).max(1) as f32;
                         let beats = (dur * self.bpm / 60.0) as usize;
                         mix_metronome(&mut out, *bsr, self.bpm, beats, self.bgm_volume * 0.5);
                     }
@@ -1124,7 +1124,7 @@ impl RecorderWorkspaceState {
             egui::Frame::none()
                 .fill(Color32::from_rgb(0x1B, 0x1B, 0x1B))
                 .stroke(Stroke::new(
-                    1.0,
+                    1.0_f32,
                     if self.engine.is_recording {
                         Color32::from_rgb(220, 75, 75)
                     } else {
@@ -1196,7 +1196,7 @@ impl RecorderWorkspaceState {
             if show_vu {
                 egui::Frame::none()
                     .fill(Color32::from_rgb(0x1B, 0x1B, 0x1B))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x34, 0x34, 0x34)))
                     .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
@@ -1241,7 +1241,7 @@ impl RecorderWorkspaceState {
             if show_wave {
                 egui::Frame::none()
                     .fill(Color32::from_rgb(0x1B, 0x1B, 0x1B))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x34, 0x34, 0x34)))
                     .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
@@ -1264,7 +1264,7 @@ impl RecorderWorkspaceState {
                         let mid_y = rect.center().y;
                         p.line_segment(
                             [Pos2::new(rect.left(), mid_y), Pos2::new(rect.right(), mid_y)],
-                            Stroke::new(1.0, Color32::from_rgb(0x2D, 0x2D, 0x2D)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(0x2D, 0x2D, 0x2D)),
                         );
 
                         let pts: &[f32] = if self.engine.is_recording || self.last_take_wave.is_empty() {
