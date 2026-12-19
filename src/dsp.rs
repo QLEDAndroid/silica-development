@@ -342,7 +342,15 @@ impl CoderTables {
 fn estimate_f0_yin(x: &[f32], n_frames: usize, voiced_gate: &[bool], f0_min: f64, f0_max: f64) -> Vec<f32> {
     let mut f0 = vec![0.0f32; n_frames];
     let sr_y = SAMPLE_RATE as f64 * 0.5;
-    let xd: Vec<f32> = x.iter().step_by(2).copied().collect();
+    // Zero-phase 3-tap [0.25, 0.50, 0.25] anti-aliasing pre-filter before 2x decimation
+    // prevents 11-22 kHz sibilance/harmonics from folding into 0-11 kHz and corrupting YIN CMND.
+    let xd_len = (x.len() + 1) / 2;
+    let mut xd = Vec::with_capacity(xd_len);
+    for i in (0..x.len()).step_by(2) {
+        let xm = if i > 0 { x[i - 1] } else { x[i] };
+        let xp = if i + 1 < x.len() { x[i + 1] } else { x[i] };
+        xd.push(0.25 * xm + 0.50 * x[i] + 0.25 * xp);
+    }
     let hop_y = HOP_SAMPLES / 2;
     let w_len = 512usize;
     let max_tau = ((sr_y / f0_min) as usize).min(w_len - 2);
@@ -581,8 +589,9 @@ fn make_synthetic_cl_br_unit(
     thumb_desc.extend_from_slice(&[0x12, 0x01]);
     thumb_desc.extend_from_slice(&0u32.to_le_bytes());
 
-    // Gentle breath spectral envelope (soft pink tilt, never harsh) or dead-quiet glottal stop
-    let mut spec64_all = vec![vec![-10.0f32; 64]; n_frames];
+    // Natural tilted -94..-115 dB silence floor (matching Python _make_silent_chunk) or soft pink breath
+    let floor_64: Vec<f32> = (0..64).map(|k| -10.8 - 2.4 * (k as f32 / 63.0)).collect();
+    let mut spec64_all = vec![floor_64.clone(); n_frames];
     if is_breath {
         let mid_t0 = boundaries.get(1).copied().unwrap_or(0.05);
         let mid_t1 = boundaries.get(2).copied().unwrap_or(dur - 0.05);
@@ -595,7 +604,7 @@ fn make_synthetic_cl_br_unit(
                     let frac = k as f32 / 63.0;
                     // Soft natural breath contour around -5.8 Np -> -7.6 Np
                     let base = -5.8 - 1.8 * frac;
-                    spec64_all[fi][k] = -10.0 + (base - (-10.0)) * env;
+                    spec64_all[fi][k] = floor_64[k] + (base - floor_64[k]) * env;
                 }
             }
         }
@@ -682,7 +691,8 @@ fn make_synthetic_cl_br_unit(
 
 fn make_silent_or_breath_clip(n_frames: usize, f_val: f32, is_breath: bool) -> PhoneClip {
     let n = n_frames.max(2);
-    let mut spec64 = vec![vec![-10.0f32; 64]; n];
+    let floor_64: Vec<f32> = (0..64).map(|k| -10.8 - 2.4 * (k as f32 / 63.0)).collect();
+    let mut spec64 = vec![floor_64.clone(); n];
     if is_breath {
         for fi in 0..n {
             let u = fi as f32 / (n - 1).max(1) as f32;
@@ -690,7 +700,7 @@ fn make_silent_or_breath_clip(n_frames: usize, f_val: f32, is_breath: bool) -> P
             for k in 0..64 {
                 let frac = k as f32 / 63.0;
                 let base = -5.8 - 1.8 * frac;
-                spec64[fi][k] = -10.0 + (base - (-10.0)) * env;
+                spec64[fi][k] = floor_64[k] + (base - floor_64[k]) * env;
             }
         }
     }
@@ -1099,42 +1109,25 @@ fn analyze_and_pack_unit(
         let is_s = is_sil_only || ph == "cl";
         let is_v = is_phone_voiced(ph, voiced_map);
         if is_s {
-            // Keep last 2 frames (10ms) of leading sil before next sound for crisp consonant pre-attack (matching Python L469)
+            // Keep 7-frame (35ms) buffer around sil/phone boundaries when neural_align is active so
+            // genuine speech onsets/offsets aren't nuked to -100 dB before boundary snapping!
+            let guard_f = if neural_align && is_sil_only { 7 } else { 2 };
+            let sil_start = if is_sil_only && i > 0 {
+                (fa + guard_f).min(fb)
+            } else {
+                fa
+            };
             let sil_end = if is_sil_only && i + 1 < n_segs {
-                fb.saturating_sub(2).max(fa)
+                fb.saturating_sub(guard_f).max(sil_start)
             } else {
                 fb
             };
-            for fi in fa..sil_end {
+            for fi in sil_start..sil_end {
                 sil_mask[fi] = true;
             }
-        } else if is_vob_ph(ph.as_str()) {
-            // Trim noisy interior voicing on voiced stops/affricates (SVDBCreator trimObstruentVoicing, Python L471-480)
-            if fb - fa <= 4 {
-                for fi in fa..fb {
-                    v_mask[fi] = true;
-                }
-            } else {
-                if i > 0 {
-                    let prev_p = smp.phonemes[i - 1].as_str();
-                    let prev_v = is_phone_voiced(prev_p, voiced_map);
-                    if prev_v && !is_vob_ph(prev_p) {
-                        for fi in fa..(fa + 2).min(fb) {
-                            v_mask[fi] = true;
-                        }
-                    }
-                }
-                if i + 1 < n_segs {
-                    let next_p = smp.phonemes[i + 1].as_str();
-                    let next_v = is_phone_voiced(next_p, voiced_map);
-                    if next_v && !is_vob_ph(next_p) {
-                        for fi in fb.saturating_sub(2).max(fa)..fb {
-                            v_mask[fi] = true;
-                        }
-                    }
-                }
-            }
-        } else if is_v {
+        } else if is_vob_ph(ph.as_str()) || is_v {
+            // Keep voiced obstruents (b/d/g/z/j/v) naturally voiced (matching official official R2 STD 95.2% voiced vob);
+            // let real F0 detection + BAP5 express mixed voicing & frication instead of forcing unvoiced hiss.
             for fi in fa..fb {
                 v_mask[fi] = true;
             }
@@ -1238,7 +1231,10 @@ fn analyze_and_pack_unit(
     };
     let f0 = if pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
         match crate::swiftf0::estimate_f0_swiftf0(&x, n_frames, &v_mask, f0_min, f0_max) {
-            Ok(s_f0) => s_f0,
+            Ok(mut s_f0) => {
+                refine_f0_harmonic_continuity(&mut s_f0, &v_mask);
+                s_f0
+            }
             Err(_) => {
                 let mut fb = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
                 refine_f0_harmonic_continuity(&mut fb, &v_mask);
@@ -1253,6 +1249,17 @@ fn analyze_and_pack_unit(
         y
     };
     let mut f0 = f0;
+    // Bridge 1-2 frame (<=10ms) isolated pitch dropouts inside voiced segments to eliminate mid-vowel crackles
+    for fi in 1..n_frames.saturating_sub(1) {
+        if v_mask[fi] && f0[fi] <= 65.0 {
+            if f0[fi - 1] > 65.0 && f0[fi + 1] > 65.0 {
+                f0[fi] = 0.5 * (f0[fi - 1] + f0[fi + 1]);
+            } else if fi + 2 < n_frames && f0[fi - 1] > 65.0 && f0[fi + 1] <= 65.0 && f0[fi + 2] > 65.0 && v_mask[fi + 1] {
+                f0[fi] = f0[fi - 1] * (2.0 / 3.0) + f0[fi + 2] * (1.0 / 3.0);
+                f0[fi + 1] = f0[fi - 1] * (1.0 / 3.0) + f0[fi + 2] * (2.0 / 3.0);
+            }
+        }
+    }
     let mut pos_f0: Vec<f32> = Vec::new();
     for fi in 0..n_frames {
         if v_mask[fi] && f0[fi] > 65.0 {
@@ -1289,7 +1296,7 @@ fn analyze_and_pack_unit(
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![0.80f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.015f32, 0.16, 0.52, 0.80, 0.93];
+    let bap_floor = [0.010f32, 0.08, 0.35, 0.68, 0.82];
     let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
 
     let mut hrms_dbs = Vec::new();
@@ -1404,7 +1411,7 @@ fn analyze_and_pack_unit(
             }
             ifft.process(&mut cep_buf);
             let inv_n = 1.0f32 / N_FFT as f32;
-            let f0_lift = (f as f32).max(150.0);
+            let f0_lift = (f as f32).max(85.0);
             for q in 0..1025 {
                 let q_arg = f0_lift * (q as f32 / SAMPLE_RATE as f32);
                 let w = if q_arg < 0.75 {
@@ -1430,7 +1437,8 @@ fn analyze_and_pack_unit(
             }
             // 5-band Harmonic-Comb Valley-to-Peak Aperiodicity (BAP5) matching Python:
             // Directly separates Clear (low BAP), Normal (mid BAP), and Whisper (high BAP)!
-            let bap_edges: [(usize, usize); 5] = [(1, 140), (140, 279), (279, 465), (465, 743), (743, 1024)];
+            // Exact libllsm2/coder.c uniform 204-bin BAP5 bands & true power ratio P_noise/(P_harm+P_noise)
+            let bap_edges: [(usize, usize); 5] = [(1, 204), (204, 408), (408, 612), (612, 816), (816, 1020)];
             let f0_bap = f.max(65.0);
             for (b, &(s0, s1)) in bap_edges.iter().enumerate() {
                 let mut h_log = 0.0f64;
@@ -1440,16 +1448,17 @@ fn analyze_and_pack_unit(
                 for k in s0..s1 {
                     let frac = ((k as f64 * df) / f0_bap).fract();
                     let lp = (pwr[k] as f64).max(1e-20).ln();
-                    if frac < 0.22 || frac > 0.78 {
+                    if frac < 0.20 || frac > 0.80 {
                         h_log += lp;
                         h_cnt += 1;
-                    } else if frac > 0.35 && frac < 0.65 {
+                    } else if frac > 0.40 && frac < 0.60 {
                         v_log += lp;
                         v_cnt += 1;
                     }
                 }
                 let nhr = if h_cnt > 0 && v_cnt > 0 {
-                    (0.5 * (v_log / v_cnt as f64 - h_log / h_cnt as f64)).exp().clamp(0.0, 1.0) as f32
+                    let p_ratio = (v_log / v_cnt as f64 - h_log / h_cnt as f64).clamp(-20.0, 20.0).exp();
+                    (p_ratio / (1.0 + p_ratio)).clamp(0.0, 1.0) as f32
                 } else {
                     bap_floor[b]
                 };
@@ -1458,15 +1467,15 @@ fn analyze_and_pack_unit(
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
             let tilt_db = 10.0 * (low_e / mid_e).log10();
-            let low_f0_warmth = ((230.0 - f as f32) / 90.0).clamp(0.0, 1.0) * 0.14;
-            let breathy_rd = (bap5_all[fi][0] - 0.12).max(0.0) * 1.40;
-            rd_all[fi] = (0.88 + low_f0_warmth + 0.010 * tilt_db.max(0.0) + breathy_rd).clamp(0.85, 1.85);
+            // Universal acoustic glottal Rd spanning modal/power (~0.4), clear (~0.75), normal (~1.0), nasal (~1.6), & whisper (~1.9-2.4)
+            let breathy_rd = (bap5_all[fi][0] - 0.03).max(0.0) * 2.20;
+            rd_all[fi] = (0.32 + 0.024 * tilt_db.clamp(0.0, 24.0) + breathy_rd).clamp(0.30, 2.50);
         }
 
         // Project 0.5 * ln(sm) onto 64 Mel bins
         let mut sp = vec![0.0f32; 64];
         for i in 0..1025 {
-            let lv = (0.5 * sm[i].ln()).max(-10.0);
+            let lv = (0.5 * sm[i].max(1e-30).ln()).max(-20.0);
             let row = &tables.proj_spec64[i * 64..(i + 1) * 64];
             for k in 0..64 {
                 let w = row[k];
@@ -1571,7 +1580,7 @@ fn analyze_and_pack_unit(
         hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
         let cons_only_att = if smp.phonemes.iter().any(|p| is_vowel(p)) { 0.0 } else { -7.5 };
-        let target_hdb = -17.1 + reg_comp_db + (target_dbfs - (-16.0)) + cons_only_att;
+        let target_hdb = target_dbfs + reg_comp_db + cons_only_att;
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
         let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
@@ -1592,7 +1601,7 @@ fn analyze_and_pack_unit(
                 if h_mask[fi] {
                     // Keep aspirate h/hy/hh genuinely soft airy breath (matching Python L787-789)
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += -0.95 - 1.10 * (k as f32 / 63.0);
+                        *v += -0.35 - 0.55 * (k as f32 / 63.0);
                     }
                 }
                 let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
@@ -1700,7 +1709,7 @@ fn analyze_and_pack_unit(
             }
             if h_mask[fi] {
                 for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    *v += -0.95 - 1.10 * (k as f32 / 63.0);
+                    *v += -0.35 - 0.55 * (k as f32 / 63.0);
                 }
             }
             let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;

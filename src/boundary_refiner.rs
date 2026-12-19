@@ -398,10 +398,18 @@ pub fn refine_drafted_wav_boundaries(
         b
     };
 
-    let Ok(x) = crate::dsp::load_wav_mono_44k(wav_path) else {
+    let Ok(mut x) = crate::dsp::load_wav_mono_44k(wav_path) else {
         let edge = (dur * 0.10).clamp(0.04, 0.18);
         return make_fallback(edge, (dur - edge).max(edge + 0.05));
     };
+    // Normalize analysis copy to -6 dBFS peak so Mel-64 matches boundary_refiner.bin's training distribution
+    let x_pk = x.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    if x_pk > 1e-4 {
+        let g = 0.50f32 / x_pk;
+        for s in &mut x {
+            *s *= g;
+        }
+    }
     let sr = 44100usize;
     let hop = 220usize;
     let hop_sec = hop as f64 / sr as f64;
@@ -489,8 +497,17 @@ pub fn refine_drafted_wav_boundaries(
     sorted_db.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let peak_db = sorted_db[(sorted_db.len() * 98 / 100).min(sorted_db.len() - 1)];
     let sil_thr = peak_db - 32.0;
-    let first_act = rms_db.iter().position(|&d| d > sil_thr).unwrap_or(0);
-    let last_act = rms_db.iter().rposition(|&d| d > sil_thr).unwrap_or(n_frames - 1);
+    // Require 3 consecutive active frames (15ms) to reject isolated lip smacks/clicks/mic pops
+    let first_act = (0..n_frames.saturating_sub(2))
+        .find(|&i| rms_db[i] > sil_thr && rms_db[i + 1] > sil_thr && rms_db[i + 2] > sil_thr)
+        .or_else(|| rms_db.iter().position(|&d| d > sil_thr))
+        .unwrap_or(0);
+    let last_act = (0..n_frames.saturating_sub(2))
+        .rev()
+        .find(|&i| rms_db[i] > sil_thr && rms_db[i + 1] > sil_thr && rms_db[i + 2] > sil_thr)
+        .map(|i| i + 2)
+        .or_else(|| rms_db.iter().rposition(|&d| d > sil_thr))
+        .unwrap_or(n_frames - 1);
     for fi in 0..n_frames {
         let low_lf = spec64[fi][1..12].iter().sum::<f32>() / 11.0;
         let hi_hf = spec64[fi][36..60].iter().sum::<f32>() / 24.0;

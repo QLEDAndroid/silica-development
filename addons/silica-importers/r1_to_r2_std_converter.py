@@ -1395,7 +1395,7 @@ def compute_lcod72_features(
             g_lf = (1.0 - hf) * lf_row[h0] + hf * lf_row[h0 + 1]
 
             spec_env = np.zeros(1025, dtype=np.float32)
-            # Calibrated -10.0 dB offset aligns rendered RMS (~-23 dBFS) & peak (<0.5) to Miku (-22.45 dBFS) & GENBU (-23.40 dBFS) with zero clipping
+            # Calibrated -10.0 dB offset aligns rendered RMS (~-23 dBFS) & peak (<0.5) to Miku (-22.45 dBFS) & official R2 STD (-23.40 dBFS) with zero clipping
             spec_env[1:] = np.power(10.0, np.clip(vtmagn[1:] + gain_db, -130.0, 40.0) / 20.0) * g_lf * lip_mag_np
             spec_env[0] = spec_env[1]
             # coder.c line 117: for(j=1; j<ns; j++) spec_env[j] *= spec_env[j] * 44100 / 4 / f0
@@ -1404,7 +1404,7 @@ def compute_lcod72_features(
 
             ratio_1020 = spec_env[:1020] / np.maximum(spec_psd[:1020], 1e-30)
             raw_bap5 = 1.0 - ratio_1020.reshape(5, 204).mean(axis=1)
-            # Natural vocal high-frequency aperiodicity floor (calibrated to official GENBU & Miku)
+            # Natural vocal high-frequency aperiodicity floor (calibrated to official official R2 STD & Miku)
             # eliminates synthetic sawtooth buzz above 4.4 kHz while keeping 0-4.4 kHz formants crisp
             vocal_bap_floor = np.array([0.015, 0.20, 0.55, 0.80, 0.95], dtype=np.float32)
             bap5_np = np.clip(np.maximum(raw_bap5, vocal_bap_floor), 0.001, 1.0)
@@ -1440,7 +1440,7 @@ def _get_thumb32_dct_mat():
     if HAS_NUMPY:
         k = np.arange(1, 33, dtype=np.float64)[:, None]
         n = np.arange(64, dtype=np.float64)[None, :]
-        # Normalized DCT-II cepstral basis (k=1..32, zero-mean across dims, matching GENBU/Miku Thumb32)
+        # Normalized DCT-II cepstral basis (k=1..32, zero-mean across dims, matching official R2 STD/Miku Thumb32)
         mat = (np.cos(math.pi * k * (n + 0.5) / 64.0) * (math.sqrt(2.0 / 64.0) * 0.25)).T.astype(np.float32)
         _THUMB32_DCT_MAT = mat
     return _THUMB32_DCT_MAT
@@ -1452,7 +1452,7 @@ def compute_thumb32_features(
 ) -> List[float]:
     """
     Computes the 32-float zero-mean cepstral thumbnail vector for
-    `"<group>\x82thumb\x82<unit>\x81thumb"` matching official GENBU and Miku Thumb32
+    `"<group>\x82thumb\x82<unit>\x81thumb"` matching official official R2 STD and Miku Thumb32
     (centered near 0.0 across all 32 dimensions, never mixing raw log-magnitude
     Nepers with R1 xgyf cepstra).
     """
@@ -1507,7 +1507,7 @@ def encode_lcod72_and_thumb_unit(
     n_frames = len(frames)
     lcod_items: List[bytes] = []
     thumb_items: List[bytes] = []
-    thumb_block = 6  # Matches GENBU & Hatsune Miku V4X Dark (~6 frames per thumb item)
+    thumb_block = 6  # Matches official R2 STD & Hatsune Miku V4X Dark (~6 frames per thumb item)
 
     if HAS_NUMPY and n_frames > 0:
         tabs = _get_llsm_coder_tables(fnyq)
@@ -1638,7 +1638,7 @@ def encode_lcod72_and_thumb_unit(
         if np.any(v_mask_arr):
             med_rms_np = float(np.median(frame_rms_np[v_mask_arr]))
             if math.isfinite(med_rms_np) and -12.0 < med_rms_np < 4.0:
-                target_rms_np = -2.590  # ~ -22.5 dBFS matching official GENBU (-23.4) & Miku (-22.45)
+                target_rms_np = -2.590  # ~ -22.5 dBFS matching official official R2 STD (-23.4) & Miku (-22.45)
                 delta_np = max(-0.9210, min(0.9210, 0.85 * (target_rms_np - med_rms_np)))  # clamped ±8 dB
                 spec64_all[v_mask_arr] = spec64_all[v_mask_arr] + np.float32(delta_np)
                 frame_rms_np[v_mask_arr] = frame_rms_np[v_mask_arr] + np.float32(delta_np)
@@ -1899,7 +1899,7 @@ def encode_llsm_table(
                     for p in (fr.noise_env_phases[b][:b_nh] if b < len(fr.noise_env_phases) else [])
                 ]
                 if b_nh == 0 or not ampls:
-                    # Match official GENBU Col 8 layout: always 5 harmonics (60 bytes total = 4 * 15B)
+                    # Match official official R2 STD Col 8 layout: always 5 harmonics (60 bytes total = 4 * 15B)
                     blob8 += struct.pack("<Bf", 5, 0.0) + (b"\x00" * 10)
                 else:
                     b_scale = _f32(max(max(ampls), 1e-6))
@@ -2029,7 +2029,7 @@ def build_root_config_x91(
 ) -> bytes:
     """
     Builds the consolidated `b"\x91"` `0x0000FEFF` voice configuration table matching
-    the exact schema of official R2 STD voicebanks (verified against `GENBU/voice.100.nofs`):
+    the exact schema of official R2 STD voicebanks (verified against `official R2 STD/voice.100.nofs`):
       - `default_group`: `[group_label_0]`
       - `group_priority`: `[group_label_0, ...]`
       - `group_mapdir`: `[group_label, dir_name, ""]` per group (3rd slot is empty string!)
@@ -2040,7 +2040,9 @@ def build_root_config_x91(
       - `concat_reg_fade`: `type_tag = 1` (float64, e.g. `[0.25]`), NOT int32!
     """
     _ = (name, version)
-    unitsynth_vals = ["", ""] if use_enc_only else ["dir_enc_fwd", "dir_enc_bwd"]
+    _donor_us = (donor_cfg.get(0, {}).get("unitsynth", []) if donor_cfg else [])
+    _use_unitsynth = (not use_enc_only) and (len(_donor_us) == 2 and bool(_donor_us[0]) and bool(_donor_us[1]))
+    unitsynth_vals = ["dir_enc_fwd", "dir_enc_bwd"] if _use_unitsynth else ["", ""]
 
     def _to_canonical_pitch(label: str) -> str:
         """Converts R2 dir label (e.g. 'Gs3', 'Fs4', 'Soft_Ds4') -> canonical pitch spelling ('G#3', 'F#4', 'D#4')."""
@@ -2126,7 +2128,7 @@ def build_root_config_x91(
         return list(default)
 
     rows: List[Tuple[int, str, Sequence[Union[str, float, int]]]] = [
-        # Exact row ordering & types verified against GENBU & Hatsune Miku V4X Dark
+        # Exact row ordering & types verified against official R2 STD & Hatsune Miku V4X Dark
         (0, "language", [language]),
         (0, "phoneset", [phoneset]),
         (2, "use_enc_only", [1 if use_enc_only else 0]),
@@ -2144,9 +2146,9 @@ def build_root_config_x91(
         (1, "voc_maxnhar", _fval("voc_maxnhar", [120.0])),
         (1, "voc_maxnhar_e", _fval("voc_maxnhar_e", [5.0])),
         (1, "voc_npsd", _fval("voc_npsd", [256.0])),
-        (1, "voc_fnyq", _fval("voc_fnyq", [22050.0 if use_enc_only else 24000.0])),
+        (1, "voc_fnyq", _fval("voc_fnyq", [float(sample_rate) * 0.5])),
         (1, "voc_nchannel", _fval("voc_nchannel", [4.0])),
-        (1, "voc_chanfreq", _fval("voc_chanfreq", [2000.0, 4000.0, 8000.0])),
+        (1, "voc_chanfreq", _fval("voc_chanfreq", [3000.0, 6000.0, 10000.0])),
         (1, "voc_nspec", _fval("voc_nspec", [1025.0])),
         (1, "voc_lipradius", _fval("voc_lipradius", [1.5])),
         (1, "voc_order_spec", _fval("voc_order_spec", [64.0])),
@@ -2162,17 +2164,17 @@ def build_root_config_x91(
         *pt_rows,
         (1, "dur_offset_svwl", _fval("dur_offset_svwl", [0.25])),
         (1, "concat_reg_warp", _fval("concat_reg_warp", [1.0])),
-        (1, "concat_reg_fade", [0.5] if use_enc_only else ([0.5] if donor_cfg is None else _fval("concat_reg_fade", [0.5]))),
+        (1, "concat_reg_fade", [0.25] if use_enc_only else ([0.25] if donor_cfg is None else _fval("concat_reg_fade", [0.25]))),
         (2, "concat_force_ct", [0] if (use_enc_only or donor_cfg is None) else _ival("concat_force_ct", [0])),
         (0, "ude_ensemble", [str(i) for i in range(5)]),
         (0, "ude_arch", ["factorized"]),
         (0, "res_generator", ["psdres.weights"]),
-        (1, "res_db_ceil", [9.0] if use_enc_only else _fval("res_db_ceil", [9.0])),
+        (1, "res_db_ceil", [12.0] if use_enc_only else _fval("res_db_ceil", [12.0])),
         (1, "res_db_floor", _fval("res_db_floor", [-24.0])),
         (0, "unitsynth", unitsynth_vals),
-        *([] if use_enc_only else embd_rows),
-        *([(1, "pf_eq_voiced", [0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5]),
-           (1, "pf_eq_unvoiced", [0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0])] if use_enc_only else []),
+        *(embd_rows if _use_unitsynth else []),
+        (1, "pf_eq_voiced", _fval("pf_eq_voiced", [0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5])),
+        (1, "pf_eq_unvoiced", _fval("pf_eq_unvoiced", [0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0])),
     ]
     return encode_feff_table(rows)
 
@@ -2229,7 +2231,7 @@ def build_unit_timeline_txt(
             segments = [(ep * scale, fl, lb) for (ep, fl, lb) in segments]
         if segments[-1][2] in ("a", "i", "u", "e", "o", "N") and total_duration_sec > segments[-1][0] + 0.01:
             # Ensure units ending on a vowel/nasal expose a trailing 'sil' release diphone (e.g. a->sil)
-            # without creating artificial unvoiced 's->sil' diphones (GENBU/Miku have s->sil == 0)
+            # without creating artificial unvoiced 's->sil' diphones (official R2 STD/Miku have s->sil == 0)
             segments.append((total_duration_sec, 1, "sil"))
 
     # Merge consecutive identical phoneme labels (e.g. unit 273 duplicate 's'->'s')
@@ -2240,7 +2242,7 @@ def build_unit_timeline_txt(
         else:
             merged.append((ep, flag, label))
     # Prevent SynthV from selecting degenerate unvoiced-consonant->sil endings (e.g. unit 273 's'->'sil';
-    # both official GENBU and Miku have s->sil == 0) by setting flag=0 on trailing sil after non-vowels
+    # both official official R2 STD and Miku have s->sil == 0) by setting flag=0 on trailing sil after non-vowels
     if len(merged) >= 2 and merged[-1][2] in ("sil", "pau") and merged[-2][2] not in ("a", "i", "u", "e", "o", "N", "sil", "pau"):
         merged[-1] = (merged[-1][0], 0, merged[-1][2])
 
@@ -2421,7 +2423,7 @@ def build_unitsynth_encoder_stream(num_phonemes: int = 59) -> bytes:
           Dual-Linear `(384, 192, d)` + Linear `(384, 96)` + Linear `(256, 192)` + Linear `(192, 192)`
       - 3 Tail Linear layers: `(256, 96)`, `(256, 256)`, `(280, 256)`
     """
-    # Japanese romaji uses 43 phones -> in_ch = 3 * 43 = 129 (10,595,688 bytes, exact match to official GENBU!)
+    # Japanese romaji uses 43 phones -> in_ch = 3 * 43 = 129 (10,595,688 bytes, exact match to official official R2 STD!)
     # Mandarin xsampa uses 59 phones -> in_ch = 3 * 59 = 177 (10,832,232 bytes)
     in_ch = 3 * int(num_phonemes) if int(num_phonemes) > 0 else 129
     floats: List[float] = [
@@ -2451,8 +2453,9 @@ def build_unitsynth_encoder_stream(num_phonemes: int = 59) -> bytes:
 
     floats.extend(_pack_linear_layer(256, 96))
     floats.extend(_pack_linear_layer(256, 256))
-    # Safe non-zero tail bias: b0=0.45 (mid-range normalized -> rd~1.2, spec~-4.6, bap~0.45), b1=0.02 (finite >0 std)
-    tail_bias = [0.45] * 70 + [0.02] * 70 + [0.0] * 70 + [0.0] * 70
+    # Neutral non-restrictive tail bias: b0=0.45 (mid-range normalized), b1=1.0 (wide unit std so dummy
+    # zero-weight unitsynth never imposes a 2500x false Gaussian penalty that corrupts unit selection!)
+    tail_bias = [0.45] * 70 + [1.0] * 70 + [0.0] * 70 + [0.0] * 70
     floats.extend(_pack_linear_layer(280, 256, bias=tail_bias))
 
     return struct.pack(f"<{len(floats)}f", *floats)
@@ -3462,7 +3465,7 @@ def upgrade_existing_nofs_models(
     Upgrades the top-level configuration (`\x91`, `\x92`, `\x93`, metadata) and neural model
     entries (`ude_ensemble`, `unitsynth`, `unitsynth_embd`, `pt_model0`, `res_generator`)
     inside an already-converted `.nofs` v10 archive by grafting from an official donor R2 STD
-    `.nofs` (such as `GENBU/voice.100.nofs`) and shifting all downstream unit table offsets
+    `.nofs` (such as `official R2 STD/voice.100.nofs`) and shifting all downstream unit table offsets
     in-memory in < 1 second, without re-encoding the multi-hundred-MB `.lcod`/`.llsm`/`.thumb` tables.
     """
     def _log(msg: str) -> None:
@@ -3662,7 +3665,7 @@ def upgrade_existing_nofs_models(
                 res_blob = donor_reader.entries_by_name[rk].data
     prefix_writer.add_plaintext(b"psdres.weights", res_blob, encode_separators=False)
 
-    # Inject missing .txtp entries (required by synthv-studio.mz during note synthesis, verified against GENBU)
+    # Inject missing .txtp entries (required by synthv-studio.mz during note synthesis, verified against official R2 STD)
     unit_entries = reader.entries_list[first_unit_idx:]
     existing_raw_names = {e.raw_name for e in unit_entries}
     for u_ent in unit_entries:
@@ -3708,7 +3711,7 @@ def upgrade_existing_nofs_models(
         new_e_off = u_ent.offset + delta
         all_tokens_offsets.append((nofs_hash_name(u_ent.raw_name), new_e_off))
         rel_e_off = u_ent.offset - old_unit_start
-        # Patch group catalogue (<group>\x82\x93) FEFF row type_tag from 0 -> 3 (verified against GENBU)
+        # Patch group catalogue (<group>\x82\x93) FEFF row type_tag from 0 -> 3 (verified against official R2 STD)
         if u_ent.entry_type == NOFS_TYPE_PLAINTEXT and u_ent.raw_name.endswith(b"\x82\x93"):
             name_len = len(u_ent.raw_name)
             data_rel = rel_e_off + 12 + name_len
@@ -3857,7 +3860,7 @@ def _estimate_r1_bank_gain_db(s5d: R1S5DData, target_rms_dbfs: float = -22.5, fn
     Auto-calibrates per-group gain (dB) using f0-invariant Parseval RMS energy
     (`RMS = sqrt(mean(spec_psd[1:]))`) over ~160 sampled voiced frames at 0 dB,
     aligning every pitch group (C4, F4, A4, etc.) to the exact same target loudness
-    (`-22.5 dBFS`, matching official GENBU `-23.4 dBFS` & Miku `-22.45 dBFS`).
+    (`-22.5 dBFS`, matching official official R2 STD `-23.4 dBFS` & Miku `-22.45 dBFS`).
     """
     rms_dbs: List[float] = []
     step_e = max(1, len(s5d.entries) // 40)
@@ -3945,7 +3948,7 @@ def _build_synthetic_cl_br_units(
     closure) or `br` (breath) phonemes, synthesizes clean native R2 units for them:
       - `cl`: `sil -> cl -> sil` plus `<vowel> -> cl -> sil` for every vowel/nasal
         (a, i, u, e, o, N) using real steady-state vowel frames from the bank fading
-        smoothly into dead-silent `cl` closure (matching official GENBU Lite).
+        smoothly into dead-silent `cl` closure (matching official official R2 STD Lite).
       - `br`: `sil -> br -> sil` with a smooth, natural shaped vocal breath envelope
         (soft 1.2-4.5 kHz breath noise, fade-in/out).
     """
@@ -4183,7 +4186,7 @@ def _encode_single_unit_worker(args):
                     release_taper[fk] = 0.5 * (1.0 - math.cos(math.pi * u))
 
     # Enforce clean unvoiced consonants (prevents 's->i' boundary voicing bleed like 'desi')
-    # and clean silent closure on 'cl' after 10ms (matches official GENBU Lite 'cl' silence)
+    # and clean silent closure on 'cl' after 10ms (matches official official R2 STD Lite 'cl' silence)
     _unvoiced_cons = frozenset({"s", "sh", "f", "h", "p", "t", "k", "ch", "ts", "cl", "py", "ty", "ky"})
     if len(txt_bytes) >= 8:
         _, u_cnt = struct.unpack_from("<II", txt_bytes, 0)
@@ -4407,7 +4410,7 @@ def convert_r1_to_r2_std(
         pitch_names = [dp_clean]
 
     src_hop_size = float(s5d.hop_size) if s5d.hop_size > 0 else (220.0 / 44100.0)
-    # Match official GENBU & Hatsune Miku V4X Dark standard 220/44100 frame rate (~4.9887 ms)
+    # Match official official R2 STD & Hatsune Miku V4X Dark standard 220/44100 frame rate (~4.9887 ms)
     sample_rate = 44100
     hop_samples = 220
     hop_size = float(hop_samples) / float(sample_rate)
@@ -4502,7 +4505,7 @@ def convert_r1_to_r2_std(
 
     # 4. Pitch-Timbre Model (`pt_model0`) & Residual Generator (`res_generator`)
     # ALWAYS keep neutral zero-delta pt_model_0 & zero-residual psdres.weights:
-    # copying another singer's pt_model_0 (e.g., male GENBU A3) extrapolates +30 dB
+    # copying another singer's pt_model_0 (e.g., male official R2 STD A3) extrapolates +30 dB
     # upper-mid harshness & clipping on high notes (C5+) of female voices.
     pt_blob = build_pt_model0_stream(hop_size=hop_size)
     for g_idx in range(len(group_names)):

@@ -289,11 +289,20 @@ impl PhoneUsbBridge {
         if let Some(ref s) = target_serial {
             rev.args(["-s", s]);
         }
-        let rev_out = rev
+        let rev_out = match rev
             .args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
             .output()
-            .map_err(|e| format!("Failed to run adb reverse: {e}"))?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                return Err(format!("Failed to run adb reverse: {e}"));
+            }
+        };
         if !rev_out.status.success() {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = worker.join();
             let err = String::from_utf8_lossy(&rev_out.stderr);
             return Err(format!("adb reverse failed: {}", err.trim()));
         }
@@ -547,15 +556,10 @@ fn serve_websocket_pcm(
                 mono_buf.reserve(n_samples);
                 let mut peak = 0.0_f32;
                 let mut sum_sq = 0.0_f32;
-                let gain = f32::from_bits(input_gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 16.0_f32);
+                let gain = f32::from_bits(input_gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 8.0_f32);
                 for chunk in payload.chunks_exact(2) {
                     let s16 = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    let raw = (s16 as f32) / 32768.0_f32 * gain;
-                    let s = if raw.abs() > 0.92_f32 {
-                        raw.signum() * (0.92_f32 + 0.07_f32 * ((raw.abs() - 0.92_f32) * 4.0_f32).tanh())
-                    } else {
-                        raw
-                    };
+                    let s = ((s16 as f32) / 32768.0_f32 * gain).clamp(-1.0_f32, 1.0_f32);
                     let a = s.abs();
                     if a > peak {
                         peak = a;
@@ -755,11 +759,10 @@ const PHONE_MIC_HTML: &str = r#"<!doctype html>
   .sub { color: #9c9c9c; font-size: 13px; margin-bottom: 16px; }
   .row { text-align: left; margin-bottom: 12px; }
   .row label { display: flex; justify-content: space-between; font-size: 12px; color: #b6b6b6; margin-bottom: 5px; }
-  select, input[type=range] {
+  select {
     width: 100%; box-sizing: border-box; background: #181818; color: #ececec;
     border: 1px solid #3c3c3c; border-radius: 8px; padding: 8px 10px; font-size: 13px;
   }
-  input[type=range] { padding: 0; accent-color: #90EE91; }
   .btn {
     width: 100%; padding: 14px 18px; border-radius: 10px; border: 0; font-size: 16px;
     font-weight: 600; cursor: pointer; background: #90EE91; color: #141414; margin-top: 4px;
@@ -776,39 +779,24 @@ const PHONE_MIC_HTML: &str = r#"<!doctype html>
 <body>
 <div class="card">
   <h1>Silica USB Mic</h1>
-  <div class="sub">Studio 48 kHz Raw Mono PCM over USB</div>
+  <div class="sub">Unprocessed 48 kHz Raw Mono PCM over USB</div>
   <div class="row">
     <label><span>Phone Microphone</span></label>
     <select id="micSel"><option value="">Default Built-in Mic</option></select>
   </div>
-  <div class="row">
-    <label><span>Mic Boost</span><span id="gainVal">+6.0 dB (2.0x)</span></label>
-    <input id="gainSlider" type="range" min="1.0" max="5.0" step="0.1" value="2.0">
-  </div>
   <button id="toggle" class="btn">Connect Mic</button>
   <div class="meter-wrap"><div id="fill" class="meter-fill"></div></div>
   <div id="status" class="status">Tap Connect Mic to stream to Silica Creator</div>
-  <div class="hint">Disconnect Bluetooth earbuds from your phone (pair them to PC only) so Android uses its full-quality built-in mic instead of low-quality Bluetooth HFP.</div>
+  <div class="hint">Pair Bluetooth earbuds to PC only (disconnect from phone) so Android uses its clean built-in mic. Adjust Mic Gain in Silica Creator if needed.</div>
 </div>
 <script>
 const btn = document.getElementById('toggle');
 const fill = document.getElementById('fill');
 const statusEl = document.getElementById('status');
 const micSel = document.getElementById('micSel');
-const gainSlider = document.getElementById('gainSlider');
-const gainVal = document.getElementById('gainVal');
 
 let ws = null, ctx = null, stream = null, proc = null, running = false;
-let phoneGain = 2.0;
 let lastUiMs = 0;
-
-function updateGainLabel() {
-  phoneGain = parseFloat(gainSlider.value) || 2.0;
-  const db = 20 * Math.log10(phoneGain);
-  gainVal.textContent = `+${db.toFixed(1)} dB (${phoneGain.toFixed(1)}x)`;
-}
-gainSlider.addEventListener('input', updateGainLabel);
-updateGainLabel();
 
 async function refreshMics() {
   try {
@@ -858,7 +846,7 @@ async function startMic() {
       btn.classList.add('active');
       const track = stream.getAudioTracks()[0];
       const lbl = track && track.label ? ` • ${track.label}` : '';
-      statusEl.textContent = `Connected • ${(ctx.sampleRate/1000).toFixed(1)} kHz Mono${lbl}`;
+      statusEl.textContent = `Connected • ${(ctx.sampleRate/1000).toFixed(1)} kHz Raw PCM${lbl}`;
     };
     ws.onclose = () => stopMic('Disconnected');
     ws.onerror = () => stopMic('USB connection error');
@@ -868,11 +856,8 @@ async function startMic() {
       const input = ev.inputBuffer.getChannelData(0);
       const out = new Int16Array(input.length);
       let peak = 0;
-      const g = phoneGain;
       for (let i = 0; i < input.length; i++) {
-        let s = input[i] * g;
-        if (s > 0.92) s = 0.92 + 0.07 * Math.tanh((s - 0.92) * 4.0);
-        else if (s < -0.92) s = -0.92 - 0.07 * Math.tanh((-s - 0.92) * 4.0);
+        let s = input[i];
         if (s > 1) s = 1; else if (s < -1) s = -1;
         const a = Math.abs(s);
         if (a > peak) peak = a;
@@ -882,7 +867,7 @@ async function startMic() {
       const now = performance.now();
       if (now - lastUiMs > 65) {
         lastUiMs = now;
-        fill.style.width = Math.min(100, peak * 110).toFixed(0) + '%';
+        fill.style.width = Math.min(100, peak * 115).toFixed(0) + '%';
       }
     };
 

@@ -197,7 +197,7 @@ impl ReclistEntry {
     }
 
     pub fn syllable_count(&self) -> usize {
-        self.syllable_tokens().len().clamp(4, 16)
+        self.syllable_tokens().len().clamp(2, 16)
     }
 }
 
@@ -505,6 +505,7 @@ pub fn parse_cue_sheet(path: &Path, sample_rate: u32) -> Result<CueSheet, String
     if events.is_empty() {
         return Err("Cue sheet contained no valid timing rows.".to_string());
     }
+    events.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     let total_sec = events.iter().map(|e| e.time_sec).fold(0.0_f64, f64::max);
     Ok(CueSheet { events, total_sec })
 }
@@ -562,12 +563,19 @@ pub fn decode_audio_file_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
 }
 
 /// Mixes a crisp metronome click train into `buf` at `sr` Hz starting at `start_sec`.
-pub fn mix_metronome(buf: &mut [f32], sr: u32, bpm: f32, beats: usize, gain: f32) {
+pub fn mix_metronome(
+    buf: &mut [f32],
+    sr: u32,
+    bpm: f32,
+    beats: usize,
+    accent_beat: usize,
+    gain: f32,
+) {
     let beat_sec = 60.0 / bpm.clamp(40.0, 240.0);
     let click_len = (0.040 * sr as f32) as usize;
     for b in 0..beats {
         let start_idx = ((b as f32 * beat_sec) * sr as f32) as usize;
-        let is_downbeat = b == 0 || b == 4;
+        let is_downbeat = b == 0 || (accent_beat > 0 && b == accent_beat);
         let freq = if is_downbeat { 1180.0_f32 } else { 800.0_f32 };
         for i in 0..click_len {
             let pos = start_idx + i;
@@ -602,7 +610,7 @@ pub fn synth_pitch_tone(hz: f32, dur_sec: f32, sr: u32, gain: f32) -> Vec<f32> {
     out
 }
 
-/// Generates a complete built-in Auto-BGM buffer (4-beat count-in + syllable-matched singing phrase + 1 sustain beat).
+/// Generates a complete built-in Auto-BGM buffer (3-2-1 count-in + syllable-matched singing phrase + 1 sustain beat).
 pub fn build_builtin_bgm(
     pitch_hz: f32,
     bpm: f32,
@@ -612,15 +620,15 @@ pub fn build_builtin_bgm(
     bgm_gain: f32,
 ) -> (Vec<f32>, f64, f64, f64) {
     let beat_sec = 60.0 / bpm.clamp(60.0, 200.0) as f64;
-    let count_in_beats = 4usize;
-    let sing_beats = syllable_beats.clamp(4, 16) + 1; // 1 beat per syllable + 1 full sustain/release beat
+    let count_in_beats = 3usize; // 3, 2, 1 count-in
+    let sing_beats = syllable_beats.clamp(2, 16) + 1; // 1 beat per syllable + 1 full sustain/release beat
     let count_in_sec = beat_sec * count_in_beats as f64;
     let sing_sec = beat_sec * sing_beats as f64;
     let total_sec = count_in_sec + sing_sec + 0.40; // +400ms safe tail
     let total_samples = (total_sec * sr as f64).round() as usize;
     let mut buf = vec![0.0_f32; total_samples];
 
-    // Soft pitch drone starting 1 beat before singing through the entire phrase
+    // Soft pitch drone starting on count-in "1" through the entire singing phrase
     let tone_start = ((beat_sec * (count_in_beats - 1) as f64) * sr as f64) as usize;
     let tone_dur = (beat_sec * (sing_beats + 1) as f64) as f32;
     let tone = synth_pitch_tone(pitch_hz, tone_dur, sr, bgm_gain * 0.45);
@@ -631,7 +639,7 @@ pub fn build_builtin_bgm(
     }
 
     if metronome {
-        mix_metronome(&mut buf, sr, bpm, count_in_beats + sing_beats, bgm_gain * 0.75);
+        mix_metronome(&mut buf, sr, bpm, count_in_beats + sing_beats, count_in_beats, bgm_gain * 0.75);
     }
 
     (buf, count_in_sec, count_in_sec + sing_sec, total_sec)
@@ -641,30 +649,10 @@ pub fn build_builtin_bgm(
 // 3. Voicebank-Safe Lightweight Denoiser + Post-Take QC
 // ============================================================================
 
-fn apply_highpass_80hz(samples: &mut [f32], sr: u32) {
-    if samples.len() < 2 {
-        return;
-    }
-    let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
-    let dt = 1.0 / sr as f32;
-    let alpha = rc / (rc + dt);
-    let mut prev_y = 0.0_f32;
-    let mut prev_x = samples[0];
-    samples[0] = 0.0;
-    for s in samples.iter_mut().skip(1) {
-        let x = *s;
-        let y = alpha * (prev_y + x - prev_x);
-        *s = y;
-        prev_y = y;
-        prev_x = x;
-    }
-}
-
-pub fn apply_lightweight_denoiser(samples: &mut [f32], sr: u32, mode: DenoiserMode) {
+pub fn apply_lightweight_denoiser(samples: &mut [f32], _sr: u32, mode: DenoiserMode) {
     if mode == DenoiserMode::Off || samples.len() < 1024 {
         return;
     }
-    apply_highpass_80hz(samples, sr);
 
     let fft_len = 1024usize;
     let hop = fft_len / 4;
@@ -716,7 +704,7 @@ pub fn apply_lightweight_denoiser(samples: &mut [f32], sr: u32, mode: DenoiserMo
     frame_rms.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let quiet_frames: Vec<usize> = frame_rms
         .iter()
-        .filter(|(_, r)| *r < 0.0158_f32)
+        .filter(|(_, r)| *r < 0.010_f32)
         .take((frame_rms.len() / 10).max(2))
         .map(|(fi, _)| *fi)
         .collect();
@@ -737,18 +725,35 @@ pub fn apply_lightweight_denoiser(samples: &mut [f32], sr: u32, mode: DenoiserMo
 
     let (over_sub, min_gain) = match mode {
         DenoiserMode::Off => (0.0_f32, 1.0_f32),
-        DenoiserMode::Light => (0.85_f32, 0.40_f32),
-        DenoiserMode::Medium => (1.25_f32, 0.22_f32),
+        DenoiserMode::Light => (0.65_f32, 0.50_f32),
+        DenoiserMode::Medium => (1.10_f32, 0.28_f32),
     };
+
+    // Power-domain Wiener gains with 3-frame temporal smoothing [0.25, 0.50, 0.25]
+    // to eliminate single-frame "musical noise" warble on quiet consonants & breaths.
+    let mut raw_gains: Vec<Vec<f32>> = Vec::with_capacity(n_frames);
+    for spec in &frame_specs {
+        let mut g = Vec::with_capacity(fft_len);
+        for (k, c) in spec.iter().enumerate() {
+            let pwr = c.norm_sqr().max(1e-18_f32);
+            let n_pwr = noise_mag[k] * noise_mag[k];
+            let wiener = (1.0_f32 - over_sub * (n_pwr / pwr)).clamp(min_gain, 1.0_f32);
+            g.push(wiener);
+        }
+        raw_gains.push(g);
+    }
 
     let mut out = vec![0.0_f32; padded.len()];
     let mut norm = vec![0.0_f32; padded.len()];
 
     for (fi, spec) in frame_specs.iter_mut().enumerate() {
+        let prev_i = fi.saturating_sub(1);
+        let next_i = (fi + 1).min(n_frames - 1);
         for (k, c) in spec.iter_mut().enumerate() {
-            let mag = c.norm().max(1e-9_f32);
-            let gain = ((mag - over_sub * noise_mag[k]) / mag).clamp(min_gain, 1.0_f32);
-            *c *= gain;
+            let g_sm = 0.25_f32 * raw_gains[prev_i][k]
+                + 0.50_f32 * raw_gains[fi][k]
+                + 0.25_f32 * raw_gains[next_i][k];
+            *c *= g_sm;
         }
         ifft.process(spec);
         let off = fi * hop;
@@ -831,30 +836,66 @@ pub fn save_wav_44k_mono(path: &Path, samples: &[f32]) -> Result<(), String> {
         .map_err(|e| format!("WAV finalize error: {e}"))
 }
 
+pub fn apply_highpass_70hz(samples: &mut [f32], sr: u32) {
+    if samples.len() < 8 || sr < 8000 {
+        return;
+    }
+    // Clean 2nd-order Butterworth 70 Hz HPF: removes sub-bass mic handling rumble & plosive DC thumps
+    // without touching singing fundamentals (>= 80 Hz / E2).
+    let w0 = 2.0_f64 * std::f64::consts::PI * 70.0_f64 / sr as f64;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / std::f64::consts::SQRT_2;
+    let a0 = 1.0 + alpha;
+    let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+    let b1 = -(1.0 + cos_w0) / a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for s in samples.iter_mut() {
+        let x0 = *s as f64;
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        *s = y0 as f32;
+    }
+}
+
 pub fn write_starter_lab(wav_path: &Path, phonemes: &[String], dur_sec: f64) -> Result<(), String> {
     if phonemes.is_empty() || dur_sec <= 0.05 {
         return Ok(());
     }
     let lab_path = wav_path.with_extension("lab");
     let n = phonemes.len();
-    let mut bounds = Vec::with_capacity(n + 1);
-    bounds.push(0.0_f64);
-    if n >= 3 && phonemes[0] == "sil" && phonemes[n - 1] == "sil" {
-        let pad = (dur_sec * 0.12).clamp(0.05, 0.20);
-        let inner = (dur_sec - 2.0 * pad).max(0.05);
-        let step = inner / (n - 2) as f64;
-        bounds.push(pad);
-        for i in 1..(n - 2) {
-            bounds.push(pad + step * i as f64);
-        }
-        bounds.push(dur_sec - pad);
+
+    // Use Silica's built-in acoustic speech detector + 3-pass neural 1D-CNN boundary refiner
+    // instead of blind equal spacing so recorded takes align cleanly to real phoneme transitions!
+    let refined = crate::boundary_refiner::refine_drafted_wav_boundaries(wav_path, phonemes, dur_sec);
+    let bounds = if refined.len() == n + 1 && (1..refined.len()).all(|k| refined[k] >= refined[k - 1]) {
+        refined
     } else {
-        let step = dur_sec / n as f64;
-        for i in 1..n {
-            bounds.push(step * i as f64);
+        let mut fallback = Vec::with_capacity(n + 1);
+        fallback.push(0.0_f64);
+        if n >= 3 && phonemes[0] == "sil" && phonemes[n - 1] == "sil" {
+            let pad = (dur_sec * 0.12).min(0.20).min(dur_sec * 0.25);
+            let inner = (dur_sec - 2.0 * pad).max(0.001);
+            let step = inner / (n - 2) as f64;
+            fallback.push(pad);
+            for i in 1..(n - 2) {
+                fallback.push(pad + step * i as f64);
+            }
+            fallback.push((dur_sec - pad).max(pad + 0.001));
+        } else {
+            let step = dur_sec / n as f64;
+            for i in 1..n {
+                fallback.push(step * i as f64);
+            }
         }
-    }
-    bounds.push(dur_sec);
+        fallback.push(dur_sec);
+        fallback
+    };
 
     let mut lines = Vec::with_capacity(n);
     for (i, ph) in phonemes.iter().enumerate() {
@@ -988,6 +1029,8 @@ pub struct RecorderEngine {
     pub active_cue_sheet: Option<CueSheet>,
     pub last_triggered_cue: usize,
     pub active_cue_label: String,
+    pub active_count_in_num: Option<u8>,
+    pub active_syllable_idx: Option<usize>,
     pub builtin_rec_start_sec: f64,
     pub builtin_rec_stop_sec: f64,
     pub builtin_total_sec: f64,
@@ -1028,6 +1071,8 @@ impl RecorderEngine {
             active_cue_sheet: None,
             last_triggered_cue: 0,
             active_cue_label: String::new(),
+            active_count_in_num: None,
+            active_syllable_idx: None,
             builtin_rec_start_sec: 0.0,
             builtin_rec_stop_sec: 0.0,
             builtin_total_sec: 0.0,
@@ -1232,17 +1277,10 @@ impl RecorderEngine {
             if mono_chunk.is_empty() {
                 return;
             }
-            let g = f32::from_bits(gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 16.0_f32);
+            let g = f32::from_bits(gain_bits.load(Ordering::Relaxed)).clamp(0.25_f32, 8.0_f32);
             let gained: Vec<f32> = mono_chunk
                 .iter()
-                .map(|&raw| {
-                    let v = raw * g;
-                    if v.abs() > 0.92_f32 {
-                        v.signum() * (0.92_f32 + 0.07_f32 * ((v.abs() - 0.92_f32) * 4.0_f32).tanh())
-                    } else {
-                        v
-                    }
-                })
+                .map(|&raw| (raw * g).clamp(-1.0_f32, 1.0_f32))
                 .collect();
             let mono_chunk = &gained[..];
             let mut peak = 0.0_f32;
@@ -1422,6 +1460,8 @@ impl RecorderEngine {
         self.active_cue_sheet = None;
         self.last_triggered_cue = 0;
         self.active_cue_label.clear();
+        self.active_count_in_num = None;
+        self.active_syllable_idx = None;
     }
 
     pub fn begin_capture(&mut self) {
@@ -1472,8 +1512,30 @@ impl RecorderEngine {
             trimmed.to_vec()
         };
 
+        // Remove DC offset and sub-70 Hz handling/breath rumble before denoising & auto-leveling
+        if !out.is_empty() {
+            let mean = out.iter().copied().sum::<f32>() / out.len() as f32;
+            for s in &mut out {
+                *s -= mean;
+            }
+            apply_highpass_70hz(&mut out, SAMPLE_RATE as u32);
+        }
         // Optional lightweight voicebank-safe denoiser
         apply_lightweight_denoiser(&mut out, SAMPLE_RATE as u32, denoiser);
+        // Clean linear peak safety trim (prevents hard digital clipping from HPF inter-sample overshoot while
+        // preserving Clipped QC > -0.3 dB) + clean linear auto-level to -3.0 dB peak on quiet takes.
+        let peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        if peak > 0.99_f32 {
+            let scale = 0.985_f32 / peak;
+            for s in &mut out {
+                *s *= scale;
+            }
+        } else if peak > 0.025_f32 && peak < 0.707_f32 {
+            let scale = (0.7079_f32 / peak).min(4.0_f32); // up to +12 dB pure linear boost
+            for s in &mut out {
+                *s = (*s * scale).clamp(-0.99_f32, 0.99_f32);
+            }
+        }
         // Safe 10ms edge de-click fade
         apply_edge_fades(&mut out, SAMPLE_RATE as u32, 10.0);
         out

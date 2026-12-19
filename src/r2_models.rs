@@ -116,8 +116,8 @@ fn decode_vt_and_psd_db(
         vt_out[bin] = (lv * NP_TO_DB).clamp(-120.0, 40.0);
     }
 
-    // 5 BAP bands span [0, 0.06, 0.14, 0.28, 0.56, 1.0] of Nyquist
-    const BAND_CENTERS: [f64; 5] = [0.03, 0.10, 0.21, 0.42, 0.78];
+    // Exact libllsm2 uniform 5-band BAP centers across [0, 0.2, 0.4, 0.6, 0.8, 1.0] of Nyquist
+    const BAND_CENTERS: [f64; 5] = [0.10, 0.30, 0.50, 0.70, 0.90];
     for i in 0..256 {
         let u = i as f64 / 255.0;
         let bap = if u <= BAND_CENTERS[0] {
@@ -133,7 +133,7 @@ fn decode_vt_and_psd_db(
             (1.0 - t) * bap5[seg] as f64 + t * bap5[seg + 1] as f64
         };
         let vt_bin = (i * 4).min(1024);
-        let bap_db = 20.0 * bap.clamp(0.01, 0.999).log10();
+        let bap_db = 10.0 * bap.clamp(0.01, 0.999).log10();
         psd_out[i] = (vt_out[vt_bin] + bap_db).clamp(-120.0, 40.0);
     }
 }

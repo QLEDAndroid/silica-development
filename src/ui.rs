@@ -133,7 +133,7 @@ impl SilicaStudioApp {
             voice_vendor: "Silica Creator".to_string(),
             profile_png_path: String::new(),
             background_png_path: String::new(),
-            target_dbfs: -22.0,
+            target_dbfs: -17.5,
             auto_sanitize: true,
             export_sfpk: true,
             synth_missing_cl_br: true,
@@ -965,7 +965,8 @@ impl SilicaStudioApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.addon_export_sfpk, "Export .sfpk");
-                    ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode");
+                    ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode")
+                        .on_hover_text("Store full 10-column LLSM tables (larger .nofs file; Standard mode is smaller and recommended for most banks)");
                     ui.checkbox(&mut self.addon_create_project, "Create Project")
                         .on_hover_text("Export an editable Silica Creator project folder (.wav + .lab) to manually adjust boundaries");
                 });
@@ -1135,18 +1136,21 @@ impl eframe::App for SilicaStudioApp {
                                 }
                             }
                         }
-                        if (nudge_left || nudge_right) && self.selected_boundary.is_some() {
-                            let bi = self.selected_boundary.unwrap();
-                            if bi >= 1 && bi + 1 < smp.boundaries.len() {
-                                let step = if shift_held { 0.010_f64 } else { 0.001_f64 };
-                                let delta = if nudge_right { step } else { -step };
-                                let lo = smp.boundaries[bi - 1] + 0.005;
-                                let hi = smp.boundaries[bi + 1] - 0.005;
-                                self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
-                                self.redo_stack.clear();
-                                smp.boundaries[bi] = (smp.boundaries[bi] + delta).clamp(lo, hi);
-                                smp.dirty = true;
-                                smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                        if nudge_left || nudge_right {
+                            if let Some(bi) = self.selected_boundary {
+                                if bi >= 1 && bi + 1 < smp.boundaries.len() {
+                                    let step = if shift_held { 0.010_f64 } else { 0.001_f64 };
+                                    let delta = if nudge_right { step } else { -step };
+                                    let lo = smp.boundaries[bi - 1] + 0.005;
+                                    let hi = smp.boundaries[bi + 1] - 0.005;
+                                    if lo <= hi {
+                                        self.undo_stack.push((smp.phonemes.clone(), smp.boundaries.clone()));
+                                        self.redo_stack.clear();
+                                        smp.boundaries[bi] = (smp.boundaries[bi] + delta).clamp(lo, hi);
+                                        smp.dirty = true;
+                                        smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1469,6 +1473,11 @@ impl eframe::App for SilicaStudioApp {
                         self.selected_group = name;
                     }
                     self.recorder_ui.refresh_recorded_map(self.project.as_ref());
+                }
+                RecorderAction::OutputDeviceChanged(dev) => {
+                    if let Err(e) = self.audio_player.select_device(dev.as_deref()) {
+                        self.log(format!("Audio device error: {e}"));
+                    }
                 }
             }
             return;
@@ -1877,7 +1886,7 @@ impl eframe::App for SilicaStudioApp {
                         self.background_png_path.clear();
                     }
                 });
-                ui.add(egui::Slider::new(&mut self.target_dbfs, -28.0..=-16.0).text("Loudness (dB)"));
+                ui.add(egui::Slider::new(&mut self.target_dbfs, -24.0..=-12.0).text("Loudness (dB)"));
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
@@ -2615,7 +2624,7 @@ impl eframe::App for SilicaStudioApp {
                     }
                 }
                 if let Some(bi) = self.dragging_boundary {
-                    if resp.dragged() {
+                    if resp.dragged() && bi >= 1 && bi + 1 < smp.boundaries.len() {
                         let ripple = ui.input(|i| i.modifiers.shift);
                         if ripple {
                             let old_t = smp.boundaries[bi];
@@ -2623,18 +2632,24 @@ impl eframe::App for SilicaStudioApp {
                             let last_interior = smp.boundaries.len().saturating_sub(2);
                             let max_shift = (aud.duration_sec - 0.005) - smp.boundaries[last_interior];
                             let min_shift = lo - old_t;
-                            let delta = (x_to_sec(pos.x) - old_t).clamp(min_shift, max_shift);
-                            for k in bi..=last_interior {
-                                smp.boundaries[k] += delta;
+                            if min_shift <= max_shift {
+                                let delta = (x_to_sec(pos.x) - old_t).clamp(min_shift, max_shift);
+                                for k in bi..=last_interior {
+                                    smp.boundaries[k] += delta;
+                                }
+                                smp.dirty = true;
+                                smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
                             }
                         } else {
                             let lo = smp.boundaries[bi - 1] + 0.005;
                             let hi = smp.boundaries[bi + 1] - 0.005;
-                            let t = x_to_sec(pos.x).clamp(lo, hi);
-                            smp.boundaries[bi] = t;
+                            if lo <= hi {
+                                let t = x_to_sec(pos.x).clamp(lo, hi);
+                                smp.boundaries[bi] = t;
+                                smp.dirty = true;
+                                smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
+                            }
                         }
-                        smp.dirty = true;
-                        smp.health = evaluate_sample_health(&smp.phonemes, &smp.boundaries);
                     }
                 }
                 if resp.drag_stopped() {
@@ -2659,7 +2674,7 @@ impl eframe::App for SilicaStudioApp {
             // SVDBCreator-style Right-Click Context Menu on Spectrogram/Waveform
             if resp.secondary_clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    self.ctx_menu_time = x_to_sec(pos.x).clamp(0.0, aud.duration_sec);
+                    self.ctx_menu_time = x_to_sec(pos.x).clamp(0.0, aud.duration_sec.max(0.0));
                 }
             }
             let ctx_t = self.ctx_menu_time;

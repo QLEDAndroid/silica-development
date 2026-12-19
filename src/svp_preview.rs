@@ -1154,15 +1154,20 @@ fn render_hybrid_track(
                 "notes": rynth_notes
             });
             if std::fs::write(&score_path, score_json.to_string()).is_ok() {
-                if let Ok(st) = Command::new(&engine)
-                    .arg("render-score")
+                let mut cmd = Command::new(&engine);
+                cmd.arg("render-score")
                     .arg("--voice")
                     .arg(nofs_path)
                     .arg("--input")
                     .arg(&score_path)
                     .arg("--wav")
-                    .arg(&out_wav)
-                    .status()
+                    .arg(&out_wav);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                if let Ok(st) = cmd.status()
                 {
                     if st.success() {
                         if let Ok(samples) = load_wav_mono_44k(&out_wav) {
@@ -1439,7 +1444,7 @@ impl SvpPreviewState {
             ui.horizontal(|ui| {
                 if ui.button("Open .SVP...").clicked() {
                     if let Some(f) = rfd::FileDialog::new()
-                        .add_filter("SynthV Project (.svp)", &["svp"])
+                        .add_filter("SVP Project (.svp)", &["svp"])
                         .pick_file()
                     {
                         match parse_svp_file(&f) {
@@ -1597,13 +1602,13 @@ impl SvpPreviewState {
                     0.0,
                     if is_black { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(32, 35, 40) },
                 );
-                painter.line_segment([Pos2::new(grid_rect.left(), y1), Pos2::new(grid_rect.right(), y1)], Stroke::new(1.0, Color32::from_rgb(42, 46, 54)));
+                painter.line_segment([Pos2::new(grid_rect.left(), y1), Pos2::new(grid_rect.right(), y1)], Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)));
                 painter.rect_filled(
                     Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.left() + key_w, y1)),
                     0.0,
                     if is_black { Color32::from_rgb(34, 36, 42) } else { Color32::from_rgb(212, 215, 222) },
                 );
-                painter.line_segment([Pos2::new(rect.left(), y1), Pos2::new(rect.left() + key_w, y1)], Stroke::new(1.0, Color32::from_rgb(70, 74, 82)));
+                painter.line_segment([Pos2::new(rect.left(), y1), Pos2::new(rect.left() + key_w, y1)], Stroke::new(1.0_f32, Color32::from_rgb(70, 74, 82)));
                 if ((midi % 12) + 12) % 12 == 0 {
                     painter.text(Pos2::new(rect.left() + key_w - 6.0, (y0 + y1) * 0.5), egui::Align2::RIGHT_CENTER, midi_name(midi), FontId::proportional(10.5), Color32::from_rgb(30, 32, 38));
                 }
@@ -1620,7 +1625,7 @@ impl SvpPreviewState {
                 let is_bar = b % beats_per_bar == 0;
                 painter.line_segment(
                     [Pos2::new(x, grid_rect.top()), Pos2::new(x, grid_rect.bottom())],
-                    Stroke::new(if is_bar { 1.2 } else { 0.8 }, if is_bar { Color32::from_rgb(68, 74, 86) } else { Color32::from_rgb(40, 44, 52) }),
+                    Stroke::new(if is_bar { 1.2_f32 } else { 0.8_f32 }, if is_bar { Color32::from_rgb(68, 74, 86) } else { Color32::from_rgb(40, 44, 52) }),
                 );
                 if is_bar {
                     let bar_num = (t / bar_sec).round() as i32 + 1;
@@ -1646,7 +1651,7 @@ impl SvpPreviewState {
                             if pk > 0.005 {
                                 let x = grid_rect.left() + col as f32;
                                 let dh = pk.min(1.0) * amp_h;
-                                painter.line_segment([Pos2::new(x, mid_y - dh), Pos2::new(x, mid_y + dh)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(195, 205, 215, 78)));
+                                painter.line_segment([Pos2::new(x, mid_y - dh), Pos2::new(x, mid_y + dh)], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(195, 205, 215, 78)));
                             }
                         }
                     }
@@ -1664,7 +1669,7 @@ impl SvpPreviewState {
                         let y1 = y0 + self.row_height - 2.0;
                         let nrect = Rect::from_min_max(Pos2::new(x0.max(grid_rect.left()), y0), Pos2::new(x1.min(grid_rect.right()).max(x0 + 4.0), y1));
                         painter.rect_filled(nrect, 2.5, Color32::from_rgb(138, 198, 64));
-                        painter.rect_stroke(nrect, 2.5, Stroke::new(1.0, Color32::from_rgb(186, 232, 118)));
+                        painter.rect_stroke(nrect, 2.5, Stroke::new(1.0_f32, Color32::from_rgb(186, 232, 118)));
 
                         painter.text(Pos2::new(nrect.left() + 4.0, nrect.center().y), egui::Align2::LEFT_CENTER, &n.lyric, FontId::proportional(11.0), Color32::from_rgb(20, 26, 16));
                         if !n.phonemes.is_empty() {
@@ -1692,7 +1697,7 @@ impl SvpPreviewState {
                                 pts.push(Pos2::new(px, py.clamp(grid_rect.top(), grid_rect.bottom())));
                             }
                             if pts.len() >= 2 {
-                                painter.add(egui::Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(238, 242, 248, 210))));
+                                painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(238, 242, 248, 210))));
                             }
                         }
                     }
@@ -1711,7 +1716,7 @@ impl SvpPreviewState {
             // Playhead vertical line
             let ph_x = grid_rect.left() + ((self.playhead_sec - self.scroll_sec) * self.zoom_px_per_sec as f64) as f32;
             if ph_x >= grid_rect.left() && ph_x <= grid_rect.right() {
-                painter.line_segment([Pos2::new(ph_x, rect.top()), Pos2::new(ph_x, rect.bottom())], Stroke::new(1.5, Color32::WHITE));
+                painter.line_segment([Pos2::new(ph_x, rect.top()), Pos2::new(ph_x, rect.bottom())], Stroke::new(1.5_f32, Color32::WHITE));
             }
 
             // Bottom Parameters Lane (SynthV-style!)
@@ -1729,7 +1734,7 @@ impl SvpPreviewState {
                 pp.rect_filled(prect, 0.0, Color32::from_rgb(20, 22, 26));
                 let pgrid = Rect::from_min_max(Pos2::new(prect.left() + key_w, prect.top()), prect.max);
                 let mid_y = pgrid.center().y;
-                pp.line_segment([Pos2::new(pgrid.left(), mid_y), Pos2::new(pgrid.right(), mid_y)], Stroke::new(1.0, Color32::from_rgb(52, 58, 68)));
+                pp.line_segment([Pos2::new(pgrid.left(), mid_y), Pos2::new(pgrid.right(), mid_y)], Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 68)));
 
                 if let Some(doc) = &self.doc {
                     if let Some(tr) = doc.tracks.get(self.active_track) {
@@ -1750,7 +1755,7 @@ impl SvpPreviewState {
                             pts.push(Pos2::new(x, y));
                         }
                         if pts.len() >= 2 {
-                            pp.add(egui::Shape::line(pts, Stroke::new(1.6, col)));
+                            pp.add(egui::Shape::line(pts, Stroke::new(1.6_f32, col)));
                         } else {
                             pp.text(pgrid.center(), egui::Align2::CENTER_CENTER, "No automation points on this lane", FontId::proportional(11.0), Color32::from_rgb(100, 108, 120));
                         }

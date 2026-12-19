@@ -46,21 +46,21 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
 
     let mut map = HashMap::new();
     for eoff in entry_offsets {
-        let p = eoff as usize;
-        if p + 12 > raw.len() {
+        let Ok(p) = usize::try_from(eoff) else { continue; };
+        if p.saturating_add(12) > raw.len() {
             continue;
         }
         let _blk_sz = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
         let etype = u16::from_le_bytes(raw[p + 4..p + 6].try_into().unwrap());
         let nlen = u16::from_le_bytes(raw[p + 6..p + 8].try_into().unwrap()) as usize;
-        if p + 8 + nlen + 4 > raw.len() {
+        if p.saturating_add(12).saturating_add(nlen) > raw.len() {
             continue;
         }
         let name = raw[p + 8..p + 8 + nlen].to_vec();
         let dsz = u32::from_le_bytes(raw[p + 8 + nlen..p + 12 + nlen].try_into().unwrap()) as usize;
         let dstart = p + 12 + nlen;
         if etype == NOFS_TYPE_PLAINTEXT {
-            if dstart + dsz <= raw.len() {
+            if dstart.checked_add(dsz).map_or(false, |end| end <= raw.len()) {
                 map.insert(
                     name,
                     ParsedNofsEntry {
@@ -124,14 +124,14 @@ fn decode_feff_strings(blob: &[u8]) -> HashMap<String, Vec<String>> {
         let vcnt = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
         if tag == 0 || tag == 3 {
-            let mut vals = Vec::with_capacity(vcnt);
+            let mut vals = Vec::with_capacity(vcnt.min(1024));
             for _ in 0..vcnt {
-                if off + 2 > blob.len() {
+                if off.saturating_add(2) > blob.len() {
                     break;
                 }
                 let slen = u16::from_le_bytes(blob[off..off + 2].try_into().unwrap()) as usize;
                 off += 2;
-                if off + slen > blob.len() {
+                if off.saturating_add(slen) > blob.len() {
                     break;
                 }
                 vals.push(String::from_utf8_lossy(&blob[off..off + slen]).to_string());
@@ -139,9 +139,9 @@ fn decode_feff_strings(blob: &[u8]) -> HashMap<String, Vec<String>> {
             }
             out.entry(key).or_insert_with(Vec::new).extend(vals);
         } else if tag == 1 {
-            off += vcnt * 8;
+            off = off.saturating_add(vcnt.saturating_mul(8));
         } else if tag == 2 {
-            off += vcnt * 4;
+            off = off.saturating_add(vcnt.saturating_mul(4));
         } else {
             break;
         }
@@ -530,7 +530,11 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
         .into_iter()
         .flatten()
         {
-            for rel in ["python/r1_to_r2_std_converter.py", "r1_to_r2_std_converter.py"] {
+            for rel in [
+                "addons/silica-importers/r1_to_r2_std_converter.py",
+                "python/r1_to_r2_std_converter.py",
+                "r1_to_r2_std_converter.py",
+            ] {
                 let cand = base.join(rel);
                 if cand.is_file() {
                     script = Some(cand);
@@ -550,13 +554,18 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
         let _ = std::fs::create_dir_all(&out_dir);
         let temp_nofs = out_dir.join("_s5l_import_stage.nofs");
         let py_bin = if cfg!(target_os = "windows") { "python" } else { "python3" };
-        let status = Command::new(py_bin)
-            .arg(&script_path)
+        let mut cmd = Command::new(py_bin);
+        cmd.arg(&script_path)
             .arg("--input")
             .arg(s5l_path.parent().unwrap_or(&s5l_path))
             .arg("--output")
-            .arg(&temp_nofs)
-            .status();
+            .arg(&temp_nofs);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status();
         match status {
             Ok(st) if st.success() && temp_nofs.is_file() => {
                 // Now unpack the staged .nofs into editable WAV+LAB takes and remove temp .nofs

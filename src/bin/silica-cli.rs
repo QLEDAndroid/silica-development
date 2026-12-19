@@ -913,7 +913,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         .unwrap_or(0);
     let target_dbfs = flag_val(args, "--target-dbfs")
         .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(-22.0);
+        .unwrap_or(-17.5);
     let selected_groups: Vec<String> = flag_val(args, "--groups")
         .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
@@ -1279,7 +1279,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "build_voicebank",
-            "description": "Compile a Silica Creator project into a Synthesizer V R2 Standard .nofs (and optional .sfpk) voicebank.",
+            "description": "Compile a Silica Creator project into an R2 Standard .nofs (and optional .sfpk) voicebank.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1480,7 +1480,7 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                     .to_string(),
                 profile_png: args.get("profile_png").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from),
                 background_png: args.get("background_png").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from),
-                target_dbfs: args.get("target_dbfs").and_then(|v| v.as_f64()).unwrap_or(-22.0),
+                target_dbfs: args.get("target_dbfs").and_then(|v| v.as_f64()).unwrap_or(-17.5),
                 auto_sanitize: args.get("auto_sanitize").and_then(|v| v.as_bool()).unwrap_or(true),
                 export_sfpk: args.get("export_sfpk").and_then(|v| v.as_bool()).unwrap_or(true),
                 selected_groups,

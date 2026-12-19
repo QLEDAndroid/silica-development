@@ -638,7 +638,9 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                     m_phs.push(phs[i].clone());
                     m_bnds.push(bnds[i]);
                 }
-                m_bnds.push(*bnds.last().unwrap());
+                if let Some(&last_b) = bnds.last() {
+                    m_bnds.push(last_b);
+                }
                 phs = m_phs;
                 bnds = m_bnds;
 
@@ -949,14 +951,14 @@ pub fn draft_phonemes_from_stem(stem: &str) -> Vec<String> {
                 }
             }
         }
-        if !matched && low.len() == 2 {
+        if !matched && low.is_ascii() && low.len() == 2 {
             let mut chars = low.chars();
-            let c0 = chars.next().unwrap();
-            let c1 = chars.next().unwrap();
-            if "kstnhmyrwgzdbpfjv".contains(c0) && "aiueo".contains(c1) {
-                phones.push(c0.to_string());
-                phones.push(c1.to_string());
-                matched = true;
+            if let (Some(c0), Some(c1)) = (chars.next(), chars.next()) {
+                if "kstnhmyrwgzdbpfjv".contains(c0) && "aiueo".contains(c1) {
+                    phones.push(c0.to_string());
+                    phones.push(c1.to_string());
+                    matched = true;
+                }
             }
         }
         if !matched {

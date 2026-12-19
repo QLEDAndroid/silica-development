@@ -2,6 +2,10 @@ use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::mpsc::Sender;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -227,6 +231,10 @@ pub fn build_addon_command(addon: &DiscoveredAddon) -> Command {
         Command::new(&entry_path)
     };
     cmd.current_dir(&addon.dir).env("PYTHONUNBUFFERED", "1");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 

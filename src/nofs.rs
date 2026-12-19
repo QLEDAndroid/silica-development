@@ -402,9 +402,9 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_maxnhar".into(), vec![120.0]),
         FeffRow::F64("voc_maxnhar_e".into(), vec![5.0]),
         FeffRow::F64("voc_npsd".into(), vec![256.0]),
-        FeffRow::F64("voc_fnyq".into(), vec![if use_enc_only { sample_rate as f64 * 0.5 } else { 24000.0 }]),
+        FeffRow::F64("voc_fnyq".into(), vec![sample_rate as f64 * 0.5]),
         FeffRow::F64("voc_nchannel".into(), vec![4.0]),
-        FeffRow::F64("voc_chanfreq".into(), vec![2000.0, 4000.0, 8000.0]),
+        FeffRow::F64("voc_chanfreq".into(), vec![3000.0, 6000.0, 10000.0]),
         FeffRow::F64("voc_nspec".into(), vec![1025.0]),
         FeffRow::F64("voc_lipradius".into(), vec![1.5]),
         FeffRow::F64("voc_order_spec".into(), vec![64.0]),
@@ -427,7 +427,7 @@ pub fn build_root_config_x91(
     rows.extend(vec![
         FeffRow::F64("dur_offset_svwl".into(), vec![0.25]),
         FeffRow::F64("concat_reg_warp".into(), vec![1.0]),
-        FeffRow::F64("concat_reg_fade".into(), vec![0.5]),
+        FeffRow::F64("concat_reg_fade".into(), vec![0.25]),
         FeffRow::I32("concat_force_ct".into(), vec![0]),
         FeffRow::Str(
             "ude_ensemble".into(),
@@ -435,7 +435,7 @@ pub fn build_root_config_x91(
         ),
         FeffRow::Str("ude_arch".into(), vec!["factorized".into()]),
         FeffRow::Str("res_generator".into(), vec!["psdres.weights".into()]),
-        FeffRow::F64("res_db_ceil".into(), vec![9.0]),
+        FeffRow::F64("res_db_ceil".into(), vec![12.0]),
         FeffRow::F64("res_db_floor".into(), vec![-24.0]),
         FeffRow::Str(
             "unitsynth".into(),
@@ -580,14 +580,18 @@ pub fn build_scratch_ude(
     let w5 = vec![0.0f32; 32 * 64];
     let b5 = vec![0.0f32; 32];
     let mut w6 = vec![0.0f32; 96];
-    let b6 = vec![(base_dur * (1.0 + 0.0075 * (member_idx as f64 - 2.0))) as f32];
+    let spread = (1.0 + 0.0075 * (member_idx as f64 - 2.0)) as f32;
+    let b6 = vec![0.0f32];
 
+    // Encode strictly positive measured durations (>0) into emb32[pi * 32] so fast consonants
+    // shorter than base_dur are never zeroed out by ReLU in Lin2/Lin3 (also <0.1% linear in tanh).
     for (pi, &pnm) in phoneme_inv.iter().enumerate() {
+        let mut med = base_dur;
         if let Some(ds) = ph_durs.get(pnm) {
             if !ds.is_empty() {
                 let mut sorted = ds.clone();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let mut med = sorted[sorted.len() / 2];
+                med = sorted[sorted.len() / 2];
                 if matches!(pnm, "k" | "t" | "p" | "ky" | "ty" | "py" | "g" | "d" | "b" | "gy" | "dy" | "by") {
                     med = med.clamp(0.046, 0.068);
                 } else if matches!(pnm, "ts" | "ch" | "jh" | "tr" | "dr") {
@@ -597,14 +601,13 @@ pub fn build_scratch_ude(
                 } else if matches!(pnm, "m" | "n" | "my" | "ny" | "J") {
                     med = med.clamp(0.040, 0.058);
                 }
-                let delta = (med - base_dur).clamp(-0.035, 0.048) as f32;
-                emb32[pi * 32] = delta;
             }
         }
+        emb32[pi * 32] = med.clamp(0.024, 0.140) as f32;
     }
     w2[0] = 1.0;
     w3[0] = 1.0;
-    w6[0] = 1.0;
+    w6[0] = spread;
 
     let mut floats: Vec<f32> = Vec::new();
     floats.push(p_cnt as f32);

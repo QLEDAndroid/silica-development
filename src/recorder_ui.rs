@@ -80,6 +80,7 @@ pub enum RecorderAction {
     None,
     BackToEditor { reload_project: bool },
     CreateProjectGroup { name: String, is_voice_color: bool },
+    OutputDeviceChanged(Option<String>),
 }
 
 pub struct RecorderWorkspaceState {
@@ -182,7 +183,7 @@ impl Default for RecorderWorkspaceState {
             visuals: MonitorVisuals::Both,
             monitor_mode: MonitorAudioMode::BgmOnly,
             monitor_volume: 0.8_f32,
-            input_gain_db: 6.0_f32,
+            input_gain_db: 0.0_f32,
             denoiser: DenoiserMode::Off,
             latency_ms: 50,
             auto_lab: true,
@@ -242,7 +243,10 @@ impl RecorderWorkspaceState {
 
     pub fn on_leave(&mut self) {
         self.engine.stop_all();
+        self.phase = RecPhase::Idle;
+        self.auto_phase_start = None;
         self.engine.set_voice_monitor(false, self.monitor_volume);
+        self.engine.close_input();
     }
 
     pub fn set_output_device(&mut self, device: Option<&str>) {
@@ -298,12 +302,18 @@ impl RecorderWorkspaceState {
     }
 
     fn play_reference_tone(&mut self) {
+        if self.engine.is_recording || self.engine.is_bgm_running {
+            return;
+        }
         let hz = note_name_to_hz(&self.target_pitch);
         let tone = synth_pitch_tone(hz, 0.85, SAMPLE_RATE as u32, self.bgm_volume * 0.65);
         self.engine.play_buffer(tone, SAMPLE_RATE as u32);
     }
 
     fn play_guide_pronounce_clip(&mut self) {
+        if self.engine.is_recording || self.engine.is_bgm_running {
+            return;
+        }
         let Some(entry) = self.reclist.entries.get(self.selected_idx) else {
             return;
         };
@@ -326,6 +336,9 @@ impl RecorderWorkspaceState {
     }
 
     fn play_recorded_take(&mut self, project: Option<&VoiceProject>) {
+        if self.engine.is_recording || self.engine.is_bgm_running {
+            return;
+        }
         let Some(dir) = self.current_output_dir(project) else {
             return;
         };
@@ -395,7 +408,7 @@ impl RecorderWorkspaceState {
                 if self.metronome_enabled {
                     let mut buf = vec![0.0_f32; sr as usize * 12];
                     let beats = (12.0 * self.bpm / 60.0) as usize;
-                    mix_metronome(&mut buf, sr, self.bpm, beats, self.bgm_volume * 0.7);
+                    mix_metronome(&mut buf, sr, self.bpm, beats, 0, self.bgm_volume * 0.7);
                     self.engine.play_buffer(buf, sr);
                 }
             }
@@ -408,7 +421,7 @@ impl RecorderWorkspaceState {
                     if self.metronome_enabled {
                         let dur = out.len() as f32 / bsr.max(1) as f32;
                         let beats = (dur * self.bpm / 60.0) as usize;
-                        mix_metronome(&mut out, bsr, self.bpm, beats, self.bgm_volume * 0.55);
+                        mix_metronome(&mut out, bsr, self.bpm, beats, 0, self.bgm_volume * 0.55);
                     }
                     self.engine.play_buffer(out, bsr);
                 } else {
@@ -416,7 +429,7 @@ impl RecorderWorkspaceState {
                     let mut out = synth_pitch_tone(hz, 10.0, sr, self.bgm_volume * 0.40);
                     if self.metronome_enabled {
                         let beats = (10.0 * self.bpm / 60.0) as usize;
-                        mix_metronome(&mut out, sr, self.bpm, beats, self.bgm_volume * 0.65);
+                        mix_metronome(&mut out, sr, self.bpm, beats, 0, self.bgm_volume * 0.65);
                     }
                     self.engine.play_buffer(out, sr);
                 }
@@ -444,7 +457,7 @@ impl RecorderWorkspaceState {
                     if self.metronome_enabled {
                         let dur = out.len() as f32 / (*bsr).max(1) as f32;
                         let beats = (dur * self.bpm / 60.0) as usize;
-                        mix_metronome(&mut out, *bsr, self.bpm, beats, self.bgm_volume * 0.5);
+                        mix_metronome(&mut out, *bsr, self.bpm, beats, 0, self.bgm_volume * 0.5);
                     }
                     self.engine.play_buffer(out, *bsr);
                     self.engine.active_cue_sheet = Some(cue.clone());
@@ -475,7 +488,9 @@ impl RecorderWorkspaceState {
                 self.engine.builtin_rec_start_sec = (rec_start - 0.12).max(0.0);
                 self.engine.builtin_rec_stop_sec = rec_stop + 0.35; // +350ms safe tail
                 self.engine.builtin_total_sec = total_sec;
-                self.engine.active_cue_label = "Count-in (1 / 4)".to_string();
+                self.engine.active_cue_label = "Count-in: 3".to_string();
+                self.engine.active_count_in_num = Some(3);
+                self.engine.active_syllable_idx = None;
                 self.status_msg = format!("Count-in ({syl_beats} beats)...");
             }
             GuideAudioMode::GuidePronounce => {
@@ -506,8 +521,8 @@ impl RecorderWorkspaceState {
                     .unwrap_or(0.0);
                 let sing_beats = (syl_beats + 1).max((clip_dur_sec / beat_sec).ceil() as usize);
                 let lead_beats = match self.pronounce_timing {
-                    PronounceTiming::LeadIn => 4usize.max((clip_dur_sec / beat_sec).ceil() as usize),
-                    PronounceTiming::Overlay => 4usize,
+                    PronounceTiming::LeadIn => 3usize.max((clip_dur_sec / beat_sec).ceil() as usize),
+                    PronounceTiming::Overlay => 3usize,
                 };
                 let lead_sec = beat_sec * lead_beats as f64;
                 let sing_sec = beat_sec * sing_beats as f64;
@@ -536,6 +551,7 @@ impl RecorderWorkspaceState {
                         sr,
                         effective_bpm,
                         lead_beats + sing_beats,
+                        lead_beats,
                         self.bgm_volume * 0.7,
                     );
                 }
@@ -548,7 +564,7 @@ impl RecorderWorkspaceState {
                 self.engine.builtin_total_sec = total_sec;
                 self.engine.active_cue_label = match self.pronounce_timing {
                     PronounceTiming::LeadIn => "Listen to Guide...".to_string(),
-                    PronounceTiming::Overlay => "Count-in (1 / 4)".to_string(),
+                    PronounceTiming::Overlay => "Count-in: 3".to_string(),
                 };
                 self.status_msg = "Guide Pronounce running...".to_string();
             }
@@ -562,12 +578,12 @@ impl RecorderWorkspaceState {
                     .map(|e| e.syllable_count())
                     .unwrap_or(6);
                 let sing_beats = syl_beats + 1;
-                let lead_sec = beat_sec * 4.0;
+                let lead_sec = beat_sec * 3.0;
                 let sing_sec = beat_sec * sing_beats as f64;
                 let total_sec = lead_sec + sing_sec + 0.40;
                 if self.metronome_enabled {
                     let mut buf = vec![0.0_f32; (total_sec * sr as f64).round() as usize];
-                    mix_metronome(&mut buf, sr, self.bpm, 4 + sing_beats, self.bgm_volume * 0.75);
+                    mix_metronome(&mut buf, sr, self.bpm, 3 + sing_beats, 3, self.bgm_volume * 0.75);
                     self.engine.play_buffer(buf, sr);
                 }
                 self.engine.is_bgm_running = true;
@@ -575,7 +591,9 @@ impl RecorderWorkspaceState {
                 self.engine.builtin_rec_start_sec = (lead_sec - 0.12).max(0.0);
                 self.engine.builtin_rec_stop_sec = lead_sec + sing_sec + 0.35;
                 self.engine.builtin_total_sec = total_sec;
-                self.engine.active_cue_label = "Count-in (1 / 4)".to_string();
+                self.engine.active_cue_label = "Count-in: 3".to_string();
+                self.engine.active_count_in_num = Some(3);
+                self.engine.active_syllable_idx = None;
                 self.status_msg = format!("Count-in ({syl_beats} beats)...");
             }
         }
@@ -651,18 +669,28 @@ impl RecorderWorkspaceState {
         if !self.engine.is_recording {
             if elapsed >= self.engine.builtin_rec_start_sec {
                 self.engine.begin_capture();
+                self.engine.active_count_in_num = None;
                 self.status_msg = "Recording...".to_string();
-            } else if self.guide_mode != GuideAudioMode::GuidePronounce
-                || self.pronounce_timing != PronounceTiming::LeadIn
-            {
-                let b = ((elapsed / beat_sec).floor() as usize + 1).min(4);
-                self.engine.active_cue_label = format!("Count-in ({b} / 4)");
+            } else {
+                let rem_beats = ((sing_zero_sec - elapsed) / beat_sec).ceil() as i32;
+                self.engine.active_syllable_idx = None;
+                let is_lead_in = self.guide_mode == GuideAudioMode::GuidePronounce
+                    && self.pronounce_timing == PronounceTiming::LeadIn;
+                if is_lead_in && rem_beats > 3 {
+                    self.engine.active_count_in_num = None;
+                    self.engine.active_cue_label = "Listen to Guide...".to_string();
+                } else {
+                    let count_num = rem_beats.clamp(1, 3) as u8;
+                    self.engine.active_count_in_num = Some(count_num);
+                    self.engine.active_cue_label = format!("Count-in: {count_num}");
+                }
             }
         }
         if self.engine.is_recording {
             if elapsed >= self.engine.builtin_rec_stop_sec {
                 self.finish_and_save_current(project, true);
             } else if elapsed >= sing_zero_sec {
+                self.engine.active_count_in_num = None;
                 let sing_beat = ((elapsed - sing_zero_sec) / beat_sec).floor() as usize;
                 let toks = self
                     .reclist
@@ -671,13 +699,17 @@ impl RecorderWorkspaceState {
                     .map(|e| e.syllable_tokens())
                     .unwrap_or_default();
                 if sing_beat < toks.len() {
+                    self.engine.active_syllable_idx = Some(sing_beat);
                     self.engine.active_cue_label =
                         format!("Sing: {}  ({} / {})", toks[sing_beat], sing_beat + 1, toks.len());
                 } else {
+                    self.engine.active_syllable_idx = None;
                     self.engine.active_cue_label = "Hold / Release...".to_string();
                 }
             } else {
-                self.engine.active_cue_label = "Get ready...".to_string();
+                self.engine.active_count_in_num = Some(1);
+                self.engine.active_syllable_idx = None;
+                self.engine.active_cue_label = "Count-in: 1".to_string();
             }
         }
     }
@@ -758,8 +790,20 @@ impl RecorderWorkspaceState {
     }
 
     fn advance_next_take(&mut self) {
-        if self.selected_idx + 1 < self.reclist.entries.len() {
+        let len = self.reclist.entries.len();
+        if self.filter_missing_only {
+            for idx in (self.selected_idx + 1)..len {
+                let name = &self.reclist.entries[idx].name;
+                if !self.recorded_quality.contains_key(name) {
+                    self.selected_idx = idx;
+                    self.last_take_wave.clear();
+                    return;
+                }
+            }
+        }
+        if self.selected_idx + 1 < len {
             self.selected_idx += 1;
+            self.last_take_wave.clear();
         }
     }
 
@@ -767,8 +811,14 @@ impl RecorderWorkspaceState {
         let Some(backup) = self.undo_stack.pop() else {
             return;
         };
+        self.last_take_wave.clear();
         if let Some(bytes) = backup.prev_wav_bytes {
             let _ = fs::write(&backup.wav_path, bytes);
+            if let Ok((samples, sr)) = decode_audio_file_mono(&backup.wav_path) {
+                let (qc, db) = evaluate_take_quality(&samples, sr);
+                self.recorded_quality.insert(backup.take_name.clone(), (qc, db));
+                self.last_take_wave = downsample_wave(&samples, 240);
+            }
         } else {
             let _ = fs::remove_file(&backup.wav_path);
             self.recorded_quality.remove(&backup.take_name);
@@ -828,8 +878,8 @@ impl RecorderWorkspaceState {
             ctx.request_repaint();
         }
 
-        // Mouse-free keyboard shortcuts (only when not typing in search/inputs)
-        if !ctx.wants_keyboard_input() {
+        // Mouse-free keyboard shortcuts (only when not typing in search/inputs or modal)
+        if !ctx.wants_keyboard_input() && !self.show_new_group_popup {
             if ctx.input(|i| i.key_pressed(Key::Space)) {
                 self.trigger_record_toggle(project);
             } else if ctx.input(|i| i.key_pressed(Key::P)) {
@@ -840,11 +890,16 @@ impl RecorderWorkspaceState {
                 self.play_reference_tone();
             } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
                 self.engine.stop_all();
-                self.selected_idx = self.selected_idx.saturating_sub(1);
+                let next = self.selected_idx.saturating_sub(1);
+                if next != self.selected_idx {
+                    self.selected_idx = next;
+                    self.last_take_wave.clear();
+                }
             } else if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
                 self.engine.stop_all();
                 if self.selected_idx + 1 < self.reclist.entries.len() {
                     self.selected_idx += 1;
+                    self.last_take_wave.clear();
                 }
             } else if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
                 self.undo_last_take(project);
@@ -879,7 +934,10 @@ impl RecorderWorkspaceState {
                                 for g in &proj.groups_order {
                                     if ui.selectable_label(&self.active_group == g, g).clicked() {
                                         self.engine.stop_all();
+                                        self.phase = RecPhase::Idle;
+                                        self.auto_phase_start = None;
                                         self.active_group = g.clone();
+                                        self.last_take_wave.clear();
                                         self.sync_pitch_from_group(g);
                                         self.refresh_recorded_map(project);
                                     }
@@ -898,7 +956,11 @@ impl RecorderWorkspaceState {
                             .unwrap_or_else(|| "Output Folder...".to_string());
                         if ui.button(folder_lbl).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.engine.stop_all();
+                                self.phase = RecPhase::Idle;
+                                self.auto_phase_start = None;
                                 self.standalone_dir = Some(dir);
+                                self.last_take_wave.clear();
                                 self.refresh_recorded_map(project);
                             }
                         }
@@ -921,10 +983,13 @@ impl RecorderWorkspaceState {
                                 let sel = !self.is_custom_reclist && self.builtin_reclist == b;
                                 if ui.selectable_label(sel, b.label()).clicked() {
                                     self.engine.stop_all();
+                                    self.phase = RecPhase::Idle;
+                                    self.auto_phase_start = None;
                                     self.builtin_reclist = b;
                                     self.is_custom_reclist = false;
                                     self.reclist = b.load();
                                     self.selected_idx = 0;
+                                    self.last_take_wave.clear();
                                     self.refresh_recorded_map(project);
                                 }
                             }
@@ -934,9 +999,12 @@ impl RecorderWorkspaceState {
                                     match load_custom_reclist_dir(&dir) {
                                         Ok(pack) => {
                                             self.engine.stop_all();
+                                            self.phase = RecPhase::Idle;
+                                            self.auto_phase_start = None;
                                             self.reclist = pack;
                                             self.is_custom_reclist = true;
                                             self.selected_idx = 0;
+                                            self.last_take_wave.clear();
                                             self.refresh_recorded_map(project);
                                             self.status_msg = format!(
                                                 "Loaded custom reclist ({} takes)",
@@ -1097,7 +1165,7 @@ impl RecorderWorkspaceState {
 
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.input_gain_db, 0.0_f32..=24.0_f32)
+                                egui::Slider::new(&mut self.input_gain_db, -6.0_f32..=18.0_f32)
                                     .suffix(" dB")
                                     .text("Mic Gain"),
                             )
@@ -1125,7 +1193,10 @@ impl RecorderWorkspaceState {
                                     {
                                         self.selected_output_device = None;
                                         match self.engine.open_output_device(None) {
-                                            Ok(()) => self.status_msg = "Output: System Default".to_string(),
+                                            Ok(()) => {
+                                                self.status_msg = "Output: System Default".to_string();
+                                                action = RecorderAction::OutputDeviceChanged(None);
+                                            }
                                             Err(e) => self.status_msg = e,
                                         }
                                     }
@@ -1135,7 +1206,10 @@ impl RecorderWorkspaceState {
                                         if ui.selectable_label(sel, &o).clicked() {
                                             self.selected_output_device = Some(o.clone());
                                             match self.engine.open_output_device(Some(&o)) {
-                                                Ok(()) => self.status_msg = format!("Output: {o}"),
+                                                Ok(()) => {
+                                                    self.status_msg = format!("Output: {o}");
+                                                    action = RecorderAction::OutputDeviceChanged(Some(o.clone()));
+                                                }
                                                 Err(e) => self.status_msg = e,
                                             }
                                         }
@@ -1373,7 +1447,10 @@ impl RecorderWorkspaceState {
                                 }
                                 if resp.clicked() {
                                     self.engine.stop_all();
-                                    self.selected_idx = idx;
+                                    if self.selected_idx != idx {
+                                        self.selected_idx = idx;
+                                        self.last_take_wave.clear();
+                                    }
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(badge).small().color(bcol));
@@ -1444,8 +1521,14 @@ impl RecorderWorkspaceState {
             egui::Frame::none()
                 .fill(Color32::from_rgb(0x1B, 0x1B, 0x1B))
                 .stroke(Stroke::new(
-                    1.0_f32,
-                    if self.engine.is_recording {
+                    if self.engine.is_recording || self.engine.active_count_in_num.is_some() {
+                        2.0_f32
+                    } else {
+                        1.0_f32
+                    },
+                    if self.engine.active_count_in_num.is_some() {
+                        Color32::from_rgb(230, 184, 76)
+                    } else if self.engine.is_recording {
                         Color32::from_rgb(220, 75, 75)
                     } else {
                         Color32::from_rgb(0x38, 0x38, 0x38)
@@ -1499,6 +1582,109 @@ impl RecorderWorkspaceState {
                                         .size(13.0)
                                         .color(Color32::from_rgb(175, 175, 175)),
                                 );
+                            }
+
+                            // Visual 3 - 2 - 1 Count-In & Live Syllable Beat Bar
+                            if let Some(cnt) = self.engine.active_count_in_num {
+                                ui.add_space(14.0_f32);
+                                ui.horizontal(|ui| {
+                                    let row_w = 3.0_f32 * 52.0_f32 + 2.0_f32 * 10.0_f32;
+                                    let pad = ((ui.available_width() - row_w) * 0.5_f32).max(0.0_f32);
+                                    ui.add_space(pad);
+                                    for num in [3u8, 2u8, 1u8] {
+                                        let active = cnt == num;
+                                        let passed = cnt < num;
+                                        let bg = if active {
+                                            if num == 1 {
+                                                Color32::from_rgb(0x2E, 0x62, 0x3B)
+                                            } else {
+                                                Color32::from_rgb(0x6B, 0x52, 0x1E)
+                                            }
+                                        } else if passed {
+                                            Color32::from_rgb(0x26, 0x26, 0x26)
+                                        } else {
+                                            Color32::from_rgb(0x16, 0x16, 0x16)
+                                        };
+                                        let fg = if active {
+                                            if num == 1 {
+                                                Color32::from_rgb(144, 238, 145)
+                                            } else {
+                                                Color32::from_rgb(255, 220, 120)
+                                            }
+                                        } else {
+                                            Color32::from_rgb(110, 110, 110)
+                                        };
+                                        let border = if active { fg } else { Color32::from_rgb(0x38, 0x38, 0x38) };
+                                        egui::Frame::none()
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.5_f32, border))
+                                            .rounding(Rounding::same(8.0_f32))
+                                            .inner_margin(egui::Margin::symmetric(16.0_f32, 6.0_f32))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{num}"))
+                                                        .size(22.0_f32)
+                                                        .strong()
+                                                        .color(fg),
+                                                );
+                                            });
+                                        if num > 1 {
+                                            ui.add_space(10.0_f32);
+                                        }
+                                    }
+                                });
+                            } else if self.engine.is_recording && self.engine.is_bgm_running {
+                                let toks = e.syllable_tokens();
+                                if !toks.is_empty() {
+                                    ui.add_space(14.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let est_w = toks.len() as f32 * 48.0_f32;
+                                        let pad = ((ui.available_width() - est_w) * 0.5_f32).max(0.0_f32);
+                                        ui.add_space(pad);
+                                        for (ti, tok) in toks.iter().enumerate() {
+                                            let is_cur = self.engine.active_syllable_idx == Some(ti);
+                                            let is_done = self
+                                                .engine
+                                                .active_syllable_idx
+                                                .map(|cur| ti < cur)
+                                                .unwrap_or(true);
+                                            let bg = if is_cur {
+                                                Color32::from_rgb(0x2E, 0x62, 0x3B)
+                                            } else if is_done {
+                                                Color32::from_rgb(0x24, 0x2C, 0x26)
+                                            } else {
+                                                Color32::from_rgb(0x16, 0x16, 0x16)
+                                            };
+                                            let fg = if is_cur {
+                                                Color32::from_rgb(144, 238, 145)
+                                            } else if is_done {
+                                                Color32::from_rgb(150, 180, 155)
+                                            } else {
+                                                Color32::from_rgb(130, 130, 130)
+                                            };
+                                            let border = if is_cur {
+                                                Color32::from_rgb(144, 238, 145)
+                                            } else {
+                                                Color32::from_rgb(0x34, 0x34, 0x34)
+                                            };
+                                            egui::Frame::none()
+                                                .fill(bg)
+                                                .stroke(Stroke::new(1.2_f32, border))
+                                                .rounding(Rounding::same(6.0_f32))
+                                                .inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(tok)
+                                                            .monospace()
+                                                            .size(16.0_f32)
+                                                            .strong()
+                                                            .color(fg),
+                                                    );
+                                                });
+                                            ui.add_space(4.0_f32);
+                                        }
+                                    });
+                                }
                             }
                         }
                     });
@@ -1604,7 +1790,7 @@ impl RecorderWorkspaceState {
                                 let h = (amp.clamp(0.0, 1.0) * rect.height() * 0.46).max(1.0);
                                 p.line_segment(
                                     [Pos2::new(x, mid_y - h), Pos2::new(x, mid_y + h)],
-                                    Stroke::new((step * 0.8).max(1.2), wave_col),
+                                    Stroke::new((step * 0.8_f32).max(1.2_f32), wave_col),
                                 );
                             }
                         }
@@ -1617,12 +1803,17 @@ impl RecorderWorkspaceState {
             ui.horizontal(|ui| {
                 if ui.add_sized([74.0, 34.0], egui::Button::new("↑ Prev")).clicked() {
                     self.engine.stop_all();
-                    self.selected_idx = self.selected_idx.saturating_sub(1);
+                    let next = self.selected_idx.saturating_sub(1);
+                    if next != self.selected_idx {
+                        self.selected_idx = next;
+                        self.last_take_wave.clear();
+                    }
                 }
                 if ui.add_sized([74.0, 34.0], egui::Button::new("↓ Next")).clicked() {
                     self.engine.stop_all();
                     if self.selected_idx + 1 < self.reclist.entries.len() {
                         self.selected_idx += 1;
+                        self.last_take_wave.clear();
                     }
                 }
                 ui.separator();

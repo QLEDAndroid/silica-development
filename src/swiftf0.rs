@@ -79,8 +79,9 @@ pub fn estimate_f0_swiftf0(
         let c1 = conf[k1];
         let hz0 = pitch_hz[k0];
         let hz1 = pitch_hz[k1];
-        let ok0 = c0 >= 0.85 && hz0 >= f0_min as f32 && hz0 <= f0_max as f32;
-        let ok1 = c1 >= 0.85 && hz1 >= f0_min as f32 && hz1 <= f0_max as f32;
+        // Use official SwiftF0 0.50 voicing threshold so soft vowels, nasals (m/n/N), and breathy tails don't drop out
+        let ok0 = c0 >= 0.50 && hz0 >= f0_min as f32 && hz0 <= f0_max as f32;
+        let ok1 = c1 >= 0.50 && hz1 >= f0_min as f32 && hz1 <= f0_max as f32;
         if ok0 && ok1 {
             out_f0[fi] = hz0 * (1.0 - frac) + hz1 * frac;
         } else if ok0 {
