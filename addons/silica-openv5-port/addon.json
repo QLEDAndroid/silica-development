@@ -23,7 +23,7 @@
     {
       "id": "import_openv5_reclist_native",
       "label": "Port via OpenV5 Reclist...",
-      "placement": "file_import",
+      "placement": "menu",
       "tooltip": "Mass-render a .ddi/.ddb voicebank through OpenV5 reclists and compile to .nofs/.sfpk",
       "open_mode_id": "openv5_reclist_port"
     }
