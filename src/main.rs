@@ -6,6 +6,7 @@ mod audio;
 mod dsp;
 mod importer;
 mod nofs;
+mod phone_mic;
 mod project;
 mod r2_models;
 mod recorder;

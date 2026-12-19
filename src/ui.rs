@@ -1182,6 +1182,12 @@ impl eframe::App for SilicaStudioApp {
                             }
                             ui.close_menu();
                         }
+                        if ui.button(RichText::new("● Recording Mode").color(Color32::from_rgb(235, 110, 110))).clicked() {
+                            self.audio_player.stop();
+                            self.active_workspace = 2;
+                            self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
+                            ui.close_menu();
+                        }
                         if ui.add_enabled(self.project.is_some(), egui::Button::new("Import WAVs into Group...")).clicked() {
                             if let Some(files) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_files() {
                                 let grp = self.selected_group.clone();
@@ -1411,14 +1417,7 @@ impl eframe::App for SilicaStudioApp {
                         }
                         self.active_workspace = 0;
                     }
-                    if ui.selectable_label(
-                        self.active_workspace == 2,
-                        RichText::new("● Recording Mode").strong().color(Color32::from_rgb(235, 110, 110)),
-                    ).clicked() {
-                        self.audio_player.stop();
-                        self.active_workspace = 2;
-                        self.recorder_ui.on_enter(self.project.as_ref(), &self.selected_group);
-                    }
+
                     if let Some(pdir) = self.svp_preview_addon_dir() {
                         self.svp_preview.addon_dir = Some(pdir);
                         if ui.selectable_label(self.active_workspace == 1, RichText::new("Silica Studio").strong().color(Color32::from_rgb(138, 198, 64))).clicked() {

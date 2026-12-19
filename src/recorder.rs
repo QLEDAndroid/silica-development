@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -878,6 +878,8 @@ pub struct UndoTakeBackup {
 
 pub struct RecorderEngine {
     input_stream: Option<Stream>,
+    phone_bridge: Option<crate::phone_mic::PhoneUsbBridge>,
+    phone_sample_rate: Arc<AtomicU32>,
     input_sample_rate: u32,
     pub active_input_device: String,
 
@@ -915,6 +917,8 @@ impl RecorderEngine {
         };
         Self {
             input_stream: None,
+            phone_bridge: None,
+            phone_sample_rate: Arc::new(AtomicU32::new(44100)),
             input_sample_rate: 44100,
             active_input_device: "System Default".to_string(),
             _out_stream: out_stream,
@@ -956,6 +960,14 @@ impl RecorderEngine {
                 }
             }
         }
+        let usb_phones = crate::phone_mic::list_usb_android_devices();
+        if usb_phones.is_empty() {
+            names.push(format!("{}Auto-Detect Android", crate::phone_mic::PHONE_USB_PREFIX));
+        } else {
+            for dev in usb_phones {
+                names.push(dev.display_name());
+            }
+        }
         names
     }
 
@@ -982,6 +994,28 @@ impl RecorderEngine {
 
     pub fn open_input_device(&mut self, device_name: Option<&str>) -> Result<(), String> {
         self.close_input();
+        if let Some(target) = device_name {
+            if crate::phone_mic::is_phone_usb_label(target) {
+                let serial = crate::phone_mic::parse_serial_from_label(target);
+                self.phone_sample_rate.store(44100, Ordering::Relaxed);
+                let bridge = crate::phone_mic::PhoneUsbBridge::start(
+                    serial,
+                    self.capturing.clone(),
+                    self.captured_buf.clone(),
+                    self.meter_state.clone(),
+                    self.monitor_ring.clone(),
+                    self.monitor_enabled.clone(),
+                    self.phone_sample_rate.clone(),
+                )?;
+                self.input_sample_rate = bridge.sample_rate();
+                self.active_input_device = target.to_string();
+                self.phone_bridge = Some(bridge);
+                let en = self.monitor_enabled.load(Ordering::Relaxed);
+                let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8);
+                self.set_voice_monitor(en, g);
+                return Ok(());
+            }
+        }
         let host = rodio::cpal::default_host();
         let device = match device_name {
             None => host
@@ -1154,10 +1188,17 @@ impl RecorderEngine {
     pub fn close_input(&mut self) {
         self.stop_all();
         self.input_stream = None;
+        self.phone_bridge = None;
     }
 
     pub fn is_input_open(&self) -> bool {
-        self.input_stream.is_some()
+        self.input_stream.is_some() || self.phone_bridge.is_some()
+    }
+
+    pub fn phone_usb_status(&self) -> Option<(bool, u16)> {
+        self.phone_bridge
+            .as_ref()
+            .map(|b| (b.is_connected(), b.port()))
     }
 
     pub fn meter_snapshot(&self) -> LiveMeterSnapshot {
@@ -1218,9 +1259,15 @@ impl RecorderEngine {
             return raw;
         }
 
+        let active_sr = if let Some(ref pb) = self.phone_bridge {
+            pb.sample_rate()
+        } else {
+            self.input_sample_rate
+        };
+
         // Trim leading round-trip latency compensation
         let trim_samples =
-            ((latency_trim_ms as f64 / 1000.0) * self.input_sample_rate as f64).round() as usize;
+            ((latency_trim_ms as f64 / 1000.0) * active_sr as f64).round() as usize;
         let trimmed = if trim_samples < raw.len() {
             &raw[trim_samples..]
         } else {
@@ -1228,8 +1275,8 @@ impl RecorderEngine {
         };
 
         // Resample to 44.1 kHz mono
-        let mut out = if self.input_sample_rate != SAMPLE_RATE as u32 {
-            resample_sinc_aa(trimmed, self.input_sample_rate, SAMPLE_RATE as u32)
+        let mut out = if active_sr != SAMPLE_RATE as u32 {
+            resample_sinc_aa(trimmed, active_sr, SAMPLE_RATE as u32)
         } else {
             trimmed.to_vec()
         };

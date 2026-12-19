@@ -846,8 +846,15 @@ impl RecorderWorkspaceState {
                                         let sel = self.selected_input_device.as_deref() == Some(d.as_str());
                                         if ui.selectable_label(sel, &d).clicked() {
                                             self.selected_input_device = Some(d.clone());
-                                            if let Err(e) = self.engine.open_input_device(Some(&d)) {
-                                                self.status_msg = e;
+                                            match self.engine.open_input_device(Some(&d)) {
+                                                Ok(()) => {
+                                                    if crate::phone_mic::is_phone_usb_label(&d) {
+                                                        self.status_msg = "Phone (USB) ready — tap 'Connect Mic' on your phone.".to_string();
+                                                    } else {
+                                                        self.status_msg = format!("Input mic: {d}");
+                                                    }
+                                                }
+                                                Err(e) => self.status_msg = e,
                                             }
                                         }
                                     }
@@ -856,6 +863,21 @@ impl RecorderWorkspaceState {
                                 self.input_devices = RecorderEngine::list_input_devices();
                             }
                         });
+                        if let Some((connected, port)) = self.engine.phone_usb_status() {
+                            if connected {
+                                ui.label(
+                                    RichText::new(format!("Phone USB Mic connected (port {port})"))
+                                        .small()
+                                        .color(Color32::from_rgb(144, 238, 145)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Waiting for phone — tap 'Connect Mic' on screen")
+                                        .small()
+                                        .color(Color32::from_rgb(230, 184, 76)),
+                                );
+                            }
+                        }
 
                         ui.add_space(8.0);
                         ui.label(RichText::new("Recording Style").strong());
