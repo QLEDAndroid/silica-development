@@ -231,12 +231,10 @@ impl RecorderWorkspaceState {
     }
 
     fn sync_pitch_from_group(&mut self, group: &str) {
-        let upper = group.trim().to_uppercase();
-        for p in PITCH_PRESETS {
-            if upper == p || upper.ends_with(&format!("_{p}")) {
-                self.target_pitch = p.to_string();
-                return;
-            }
+        let trimmed = group.trim();
+        let candidate = trimmed.rsplit('_').next().unwrap_or(trimmed);
+        if let Some(norm) = normalize_pitch_input(candidate) {
+            self.target_pitch = norm;
         }
     }
 
