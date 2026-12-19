@@ -1,0 +1,33 @@
+{
+  "id": "silica-openv5-port",
+  "name": "OpenV5 Reclist Port",
+  "version": "1.5.0",
+  "description": "Mass-renders V2-V5 (.ddi/.ddb) voicebanks through headless OpenV5 using Silica Creator's built-in reclists (Japanese, English, Mandarin, Spanish, Korean) and compiles directly to R2 Standard (.nofs / .sfpk).",
+  "runner": "python",
+  "entry": "silica_openv5_port.py",
+  "modes": [
+    {
+      "id": "openv5_reclist_port",
+      "label": "OpenV5 Reclist Port (.ddi)",
+      "subcommand": "port",
+      "input_flag": "--ddi",
+      "input_kind": "file",
+      "file_filter_name": "V2-V5 Voicebank (.ddi)",
+      "file_filter_exts": [
+        "ddi"
+      ],
+      "extra_args": []
+    }
+  ],
+  "ui_buttons": [
+    {
+      "id": "import_openv5_reclist_native",
+      "label": "Port via OpenV5 Reclist...",
+      "placement": "file_import",
+      "tooltip": "Mass-render a .ddi/.ddb voicebank through OpenV5 reclists and compile to .nofs/.sfpk",
+      "open_mode_id": "openv5_reclist_port"
+    }
+  ],
+  "themes": [],
+  "hooks": []
+}
