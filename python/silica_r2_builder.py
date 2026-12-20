@@ -963,9 +963,11 @@ def analyze_wav_to_features(
                 np.clip((_target_hrms_np - _h_sm) * np.float32(0.45), np.float32(-0.48), np.float32(0.54)),
                 np.float32(0.0),
             ).astype(np.float32)
-            # Smooth gain curve across 75ms (15 frames) for zero vibrato pumping
+            # Smooth gain curve across 75ms (15 frames) and let it ramp smoothly across voiced
+            # consonants/transitions (only zeroing on silence/unvoiced/release_taper) — avoids hard
+            # +/-4.5 dB step chops at m/n/l/r/w/y/v/z/dh <-> vowel boundaries!
             _corr_sm = np.convolve(np.pad(_raw_corr, 7, mode="edge"), np.ones(15, dtype=np.float32) / np.float32(15.0), mode="valid").astype(np.float32)
-            _corr_sm = np.where(_active_v, _corr_sm, np.float32(0.0))
+            _corr_sm = np.where(v_mask & ~silence_mask & (release_taper <= 0.01), _corr_sm, np.float32(0.0))
             spec64 = spec64 + _corr_sm[:, None]
             hrms_np_all = hrms_np_all + _corr_sm
             frame_gain_np = frame_gain_np + _corr_sm
@@ -994,15 +996,19 @@ def analyze_wav_to_features(
         if np.any(_air_mask):
             _v_low = np.mean(spec64[_air_mask, 0:16], axis=1)
             _v_air = np.mean(spec64[_air_mask, 48:64], axis=1)
-            _air_need = np.where(
+            _air_need_full = np.zeros(n_frames, dtype=np.float32)
+            _air_need_full[_air_mask] = np.where(
                 _v_air >= np.float32(-8.0),
                 np.clip((_v_low - np.float32(6.60)) - _v_air, np.float32(0.0), np.float32(0.35)),
                 np.float32(0.0),
             )
+            # Smooth 45ms (9-frame) crossfade so 8-22 kHz air never hard-steps at dark-consonant <-> vowel boundaries
+            _air_sm = np.convolve(np.pad(_air_need_full, 4, mode="edge"), np.ones(9, dtype=np.float32) / np.float32(9.0), mode="valid").astype(np.float32)
+            _air_sm = np.where(v_mask & ~silence_mask, _air_sm, np.float32(0.0))
             _air_ramp = np.zeros(64, dtype=np.float32)
             _air_ramp[42:52] = np.linspace(0.0, 1.0, 10, dtype=np.float32)
             _air_ramp[52:] = np.float32(1.0)
-            spec64[_air_mask] += _air_need[:, None] * _air_ramp[None, :]
+            spec64 += _air_sm[:, None] * _air_ramp[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
     _bin_knee = np.float32(-0.30)

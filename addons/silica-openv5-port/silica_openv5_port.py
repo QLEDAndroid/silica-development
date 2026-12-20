@@ -238,17 +238,49 @@ def _english_supplement_lines() -> List[str]:
         "ahn|ihn|ehn|aen|ayn|ern|axn|uhn",
         "ahng|ihng|ehng|aeng|ahl|ihl|ail|axl|erl|aar|ihr|ehr",
         "aark|aart|aard|aarm|aarn",
-        # 5. Alveolar flap `dx` (shot/but/land/water) + silence-isolated `dx` releases
+        # 5. Alveolar flap `dx` (shot/but/land/water) + full vowel CV/VC coverage
         "shaadx|buhdx|laendx|ahdx|ihdx|ehdx|aedx",
         "dxah_dxax_dxih_dxeh_dxay_dxai_dxee_dxuu",
-        # 6. High-frequency English CC & VV transitions (miles/from/comfort/traveled/shot/make/I am)
-        "ahmf_ihmf_uhmf_ehmf",
-        "ailz_aylz_ohlz_uhlz",
-        "ahzf_ihzf_ahkb_ihkb",
-        "axsh_axdh_axd_axn_axt",
-        "ahvt_ihvt_ahdl_ahdm_ahmk_ahmm_ahlm_ahndh",
-        "ai_ae_ai_ax_ee_ax_uu_ax",
-        "trah_tree_truu_trae_tray_trih_treh_troh", "drah_dree_druu_drae_dray_drih_dreh_droh", "krah_kree_kruu_krae_kray",
+        "dxer_dxoh_dxaw_dxuh_dxae_dxoo_dxoy_dxoww",
+        "uhdx_axdx_erdx_ohdx_awdx_eedx_uudx_aidx",
+        # 6. Full `ah` (token `uh`) and `ax` (schwa) VC coverage (two highest-frequency English vowels!)
+        "uht_uhk_uhp_uhd_uhg_uhb_uhs_uhz",
+        "uhf_uhv_uhth_uhdh_uhsh_uhzh_uhch_uhjh",
+        "uhm_uhn_uhng_uhl_uhr_uhw_uhy_uhh",
+        "axt_axk_axp_axd_axg_axb_axs_axz",
+        "axf_axv_axth_axdh_axsh_axzh_axch_axjh",
+        "axm_axn_axng_axl_axr_axw_axy_axh",
+        # 7. Missing VC transitions on er/ow/ey/ay/uw/iy/ao (comfort/rather/no/place/miles/forever)
+        "erb_erd_ert_erk_erp_erz_ers_erm_ern_erw",
+        "ohp_ohk_oht_ohd_ohm_ohn_ohs_ohz_ohl_ohv",
+        "ays_ayk_ayt_ayd_aym_ayn_ayv_ayz_ayl_ayb",
+        "aid_ait_aim_ain_ail_aiz_aiv_ais_aib_aik",
+        # 8. Complete `tr`, `dr`, `ng` vowel coverage
+        "trah_tree_truu_trae_tray_trih_treh_troh",
+        "truh_trax_trai_traw_trer_troo_troy_troww",
+        "drah_dree_druu_drae_dray_drih_dreh_droh",
+        "druh_drax_drai_draw_drer_droo_droy_droww",
+        "ahng_ihng_ehng_aeng_uhng_axng_awng_ohng",
+        "ngah_ngih_ngeh_ngae_nguh_ngax_ngee_nguu",
+        # 9. High-frequency English CC legato transitions (cross-word & cluster smoothness)
+        "ahmf_ihmf_uhmf_ehmf_ahmp_ahmz_ahmd_ahmt_ahms_ahmw",
+        "ailz_aylz_ohlz_uhlz_ahld_ahlt_ahlk_ahlp_ahlf_ahlv_ahlm_ahln_ahlw_ahly",
+        "ahzf_ihzf_ahzl_ahzy_ahzm_ahzw_ahzs_ahzd_ahkb_ihkb",
+        "ahns_ahnd_ahnt_ahnk_ahnz_ahnw_ahny_ahnl_ahnm_ahnf_ahnv_ahndh",
+        "ahrb_ahrd_ahrt_ahrk_ahrp_ahrf_ahrv_ahrm_ahrn_ahrl_ahrw_ahry_ahrs_ahrz",
+        "ahts_ahtw_ahty_ahtm_ahtn_ahtl_ahds_ahdw_ahdy_ahdm_ahdn_ahdl_ahdb",
+        "ahks_ahkt_ahkw_ahkl_ahkr_ahps_ahpt_ahpl_ahpr_ahst_ahsk_ahsp",
+        "ahsm_ahsn_ahsl_ahsw_ahsf_ahft_ahfs_ahfl_ahfr_ahfm_ahfn",
+        "ahvd_ahvz_ahvm_ahvn_ahvl_ahvy_ahvt_ihvt_ahdhm_ahdhz_ahdhw_ahths_ahthr",
+        "ahngk_ahngz_ahngd_ahngs_ahngw_ahngl_ahngm_ahsht_ahshm_ahshw",
+        # 10. High-frequency English VV legato transitions (smooth vowel-to-vowel glides)
+        "ai_ae_ai_ax_ee_ax_uu_ax_ay_ax_oh_ax_er_ax_aw_ax",
+        "ee_ah_ee_ih_ee_eh_ee_ae_ee_uu_ee_oh_ee_er_ee_uh",
+        "uu_ah_uu_ih_uu_eh_uu_ae_uu_ee_uu_oh_uu_er_uu_uh",
+        "oh_ah_oh_ih_oh_eh_oh_ae_oh_ee_oh_uu_oh_er_oh_uh",
+        "ay_ah_ay_ih_ay_eh_ay_ee_ay_uu_ai_ah_ai_ih_ai_ee",
+        "er_ah_er_ih_er_eh_er_ae_er_ee_er_uu_er_oh_er_uh",
+        "krah_kree_kruu_krae_kray",
         "prah_pree_pruu_brah_bree_frah_free_grah_gree",
         "plah_plee_klah_klee_flah_flee_slah_slee_stah_skah_spah",
     ]
@@ -634,8 +666,8 @@ def slice_batch(
 
     for line_idx, raw_line, n0, n1, note_overrides in meta:
         segs: List[Tuple[float, float, str]] = []
-        _merge_tr = language == "english" and raw_line.startswith("trah_tree_truu_trae_tray")
-        _merge_dr = language == "english" and raw_line.startswith("drah_dree_druu_drae_dray")
+        _merge_tr = language == "english" and (raw_line.startswith("trah_tree_truu_trae_tray") or raw_line.startswith("truh_trax_"))
+        _merge_dr = language == "english" and (raw_line.startswith("drah_dree_druu_drae_dray") or raw_line.startswith("druh_drax_"))
         for ni in range(n0, n1):
             it = by_note.get(ni)
             if not it:

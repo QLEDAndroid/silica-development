@@ -1716,7 +1716,7 @@ fn analyze_and_pack_unit(
             }
         }
         for fi in 0..n_frames {
-            if active_v[fi] {
+            if v_mask[fi] && !sil_mask[fi] && release_taper[fi] <= 0.01 {
                 let lo = fi.saturating_sub(7);
                 let hi = (fi + 8).min(n_frames);
                 let c_sm: f32 = raw_corr[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
@@ -1724,9 +1724,10 @@ fn analyze_and_pack_unit(
                 hrms_np_all[fi] += c_sm;
             }
         }
-        // Final soft voiced harmonic-RMS peak ceiling + adaptive 8-22 kHz studio air restoration
+        // Final soft voiced harmonic-RMS peak ceiling + smoothed 8-22 kHz studio air restoration
         let fmt_knee = target_hrms_np + 0.10;
         let fmt_head = 0.12f32;
+        let mut air_need_all = vec![0.0f32; n_frames];
         for fi in 0..n_frames {
             if v_mask[fi] && !sil_mask[fi] {
                 if hrms_np_all[fi] > fmt_knee {
@@ -1734,22 +1735,26 @@ fn analyze_and_pack_unit(
                     let att = lim - hrms_np_all[fi];
                     for v in &mut spec64_all[fi] { *v += att; }
                 }
-                // Gentle air restoration only on active non-dark voiced frames (never inject HF hiss into dark u/o/N!)
                 let is_dark_v = seg_id[fi] >= 0 && matches!(
                     smp.phonemes[seg_id[fi] as usize].as_str(),
                     "u" | "o" | "N" | "m" | "n" | "my" | "ny" | "ng" | "uw" | "uh" | "ow" | "ao" | "w"
                 );
                 let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
                 let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
-                let air_need = if is_dark_v || v_air < -8.0 {
-                    0.0f32
-                } else {
-                    ((v_low - 6.60) - v_air).clamp(0.0, 0.35)
-                };
-                if air_need > 0.0 {
+                if !is_dark_v && v_air >= -8.0 {
+                    air_need_all[fi] = ((v_low - 6.60) - v_air).clamp(0.0, 0.35);
+                }
+            }
+        }
+        for fi in 0..n_frames {
+            if v_mask[fi] && !sil_mask[fi] {
+                let lo = fi.saturating_sub(4);
+                let hi = (fi + 5).min(n_frames);
+                let air_sm: f32 = air_need_all[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
+                if air_sm > 0.0 {
                     for k in 42..64 {
                         let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
-                        spec64_all[fi][k] += air_need * w;
+                        spec64_all[fi][k] += air_sm * w;
                     }
                 }
             }
