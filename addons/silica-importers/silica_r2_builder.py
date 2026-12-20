@@ -1077,10 +1077,9 @@ def pack_txt_from_boundaries(phonemes: Sequence[str], boundaries: Sequence[float
             segs[-1] = (ep, segs[-1][1], ph)
         else:
             segs.append((ep, 1, ph))
-    # Set flag=0 on any silence immediately after an unvoiced consonant (prevents degenerate tail loops on coda lines)
-    for _si in range(1, len(segs)):
-        if segs[_si][2] in _DEFAULT_SILENCE_PHONES and segs[_si - 1][2] in _DEFAULT_UNVOICED_PHONES:
-            segs[_si] = (segs[_si][0], 0, segs[_si][2])
+    # Keep flag=1 on all segments (SynthV 0x1400ab93d requires flag==1 on BOTH segments of every
+    # candidate diphone; setting flag=0 on trailing `sil` disabled all coda `t->sil`/`k->sil`/`p->sil`
+    # and `br->sil` diphones in English/multilingual banks, forcing `t-><vowel>` fallbacks!)
 
     out = bytearray(struct.pack("<II", 0x0000FCFC, len(segs)))
     for ep, fl, lb in segs:
@@ -1416,6 +1415,26 @@ def _make_silent_chunk(n: int, f0_val: float) -> Tuple[np.ndarray, np.ndarray, n
     )
 
 
+def _make_breath_chunk(n: int, f0_val: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Synthesizes a soft, natural unvoiced breath-intake contour (`n` frames, ~180 ms) matching
+    human airy inhale acoustics (~14 dB below singing vowels: low -5.5 Np, mid -6.3 Np, hi -7.4 Np)
+    so `br` notes always produce a gentle audible breath intake instead of dead silence.
+    """
+    n_use = max(6, int(n))
+    v = np.zeros(n_use, dtype=np.float32)
+    f0 = np.full(n_use, float(f0_val), dtype=np.float32)
+    rd = np.full(n_use, 1.20, dtype=np.float32)
+    frac = np.linspace(0.0, 1.0, 64, dtype=np.float32)
+    floor_64 = np.float32(-10.8) - np.float32(2.4) * frac
+    base_64 = np.float32(-5.20) - np.float32(2.60) * frac
+    u = np.linspace(0.0, 1.0, n_use, dtype=np.float32)
+    env = np.power(np.clip(np.sin(np.pi * u), 0.0, 1.0), 0.85).astype(np.float32)
+    sp64 = floor_64[None, :] + (base_64 - floor_64)[None, :] * env[:, None]
+    bp5 = np.ones((n_use, 5), dtype=np.float32)
+    return v, f0, rd, sp64, bp5
+
+
 def _concat_chunks(
     chunks: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1450,16 +1469,26 @@ def build_complete_cl_br_units(
     cur_idx = start_unit_idx
     n_sil = 10  # 50 ms silence padding
     n_cl = 8    # 40 ms crisp natural Japanese glottal closure (not 180 ms!)
-    n_br = 20   # 100 ms breath
+    n_br = 36   # 180 ms natural breath intake (stretches cleanly across 150-600 ms `br` notes)
     sil_c = _make_silent_chunk(n_sil, med_f0)
     cl_gap_c = _make_silent_chunk(n_cl, med_f0)
-    # If recordings include a real `br` clip (e.g. Luka br1), reuse a clean unvoiced tapered slice of it
+    # Reuse real `br` clip only when it contains genuine audible breath energy (p75 mean > -8.8 Np);
+    # otherwise synthesize a warm, airy unvoiced breath-intake contour so `br` is never dead silence.
     _real_br = phone_clips.get("br")
-    if _real_br is not None and len(_real_br[0]) >= 6:
-        _bn = min(len(_real_br[0]), 24)
+    _real_br_audible = (
+        _real_br is not None
+        and len(_real_br[0]) >= 6
+        and float(np.percentile(np.mean(_real_br[3], axis=1), 75)) > -8.8
+    )
+    if _real_br_audible:
+        _bn = min(len(_real_br[0]), 36)
         _bv, _bf0, _brd, _bsp, _bbp = [a[:_bn].copy() for a in _real_br]
         _bv[:] = np.float32(0.0)
         _bbp[:] = np.float32(1.0)
+        # Normalize real breath peak gently into the natural -6.20 Np airy band
+        _p75 = float(np.percentile(np.mean(_bsp, axis=1), 75))
+        _adj = float(np.clip(-6.20 - _p75, -2.50, 2.20))
+        _bsp = np.clip(_bsp + np.float32(_adj), np.float32(-12.0), np.float32(-3.5))
         # Gentle 15ms edge fade on real breath clip so it splices cleanly with zero clicks
         _ek = min(3, _bn // 2)
         if _ek > 0:
@@ -1467,7 +1496,7 @@ def build_complete_cl_br_units(
             _bsp[-_ek:] = np.maximum(np.float32(-12.0), _bsp[-_ek:] + np.linspace(-0.4, -2.5, _ek, dtype=np.float32)[:, None])
         br_gap_c = (_bv, _bf0, _brd, _bsp, _bbp)
     else:
-        br_gap_c = _make_silent_chunk(n_br, med_f0)
+        br_gap_c = _make_breath_chunk(n_br, med_f0)
 
     def _taper_vowel_to_cl(clip: Tuple[np.ndarray, ...]) -> Tuple[np.ndarray, ...]:
         """Natural 15ms (3-frame) glottal closure taper at the end of a vowel before `cl`."""
@@ -2025,7 +2054,7 @@ def build_r2_std_from_project(
                         cand_clips.append((ph, (v[c0:c1], f0[c0:c1], rd[c0:c1], sp64[c0:c1], bp5[c0:c1])))
                         seen_local.add(ph)
                     elif (ph in _act_c_set or ph == "br") and (f_b - f_a) >= 4:
-                        c1 = min(f_b, f_a + 28)
+                        c1 = min(f_b, f_a + (36 if ph == "br" else 28))
                         cand_clips.append((ph, (v[f_a:c1], f0[f_a:c1], rd[f_a:c1], sp64[f_a:c1], bp5[f_a:c1])))
                         seen_local.add(ph)
 

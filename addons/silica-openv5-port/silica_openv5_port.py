@@ -447,7 +447,7 @@ def _split_reclist_line_to_notes(line: str, language: str, bank_phones: Set[str]
         grp_start = len(notes)
         for tok in toks:
             tl = tok.lower()
-            if tl == "br":
+            if tl == "br" and (len(toks) == 1 or language != "english"):
                 br_ph = next((b for b in ("br1", "br2", "br3", "Asp") if b in bank_phones), None)
                 if br_ph:
                     if notes:
@@ -701,7 +701,7 @@ def slice_batch(
         stem = re.sub(r"[^A-Za-z0-9_-]+", "", raw_line.replace("|", "_"))[:48].strip("_") or f"take_{line_idx:03d}"
         fname = f"{line_idx:03d}_{stem}"
         _is_breath_only = all(p in ("sil", "br", "cl") for _, _, p in merged)
-        _write_wav_i16(out_dir / f"{fname}.wav", clip, sr, target_peak=(0.12 if _is_breath_only else 0.707))
+        _write_wav_i16(out_dir / f"{fname}.wav", clip, sr, target_peak=(0.22 if _is_breath_only else 0.707))
         (out_dir / f"{fname}.lab").write_text(
             "\n".join(f"{int(round(a * 1e7))} {int(round(b * 1e7))} {p}" for a, b, p in merged if b > a) + "\n",
             encoding="utf-8",

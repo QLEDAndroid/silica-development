@@ -696,10 +696,10 @@ fn make_silent_or_breath_clip(n_frames: usize, f_val: f32, is_breath: bool) -> P
     if is_breath {
         for fi in 0..n {
             let u = fi as f32 / (n - 1).max(1) as f32;
-            let env = (std::f32::consts::PI * u.clamp(0.0, 1.0)).sin();
+            let env = (std::f32::consts::PI * u.clamp(0.0, 1.0)).sin().max(0.0).powf(0.85);
             for k in 0..64 {
                 let frac = k as f32 / 63.0;
-                let base = -5.8 - 1.8 * frac;
+                let base = -5.20 - 2.60 * frac;
                 spec64[fi][k] = floor_64[k] + (base - floor_64[k]) * env;
             }
         }
@@ -952,19 +952,8 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
         }
         segs.push((ep, 1u8, ph.clone()));
     }
-    for si in 1..segs.len() {
-        let cur_sil = is_silence(&segs[si].2);
-        let prev_unv = matches!(
-            segs[si - 1].2.as_str(),
-            "p" | "t" | "k" | "s" | "sh" | "h" | "hy" | "hh" | "f" | "fy" | "ch" | "ts" | "tr"
-            | "th" | "py" | "ty" | "ky" | "kw" | "kwh" | "C" | "x" | "cl" | "br" | "q"
-            | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "ts`h" | "s`" | "s\\"
-            | "p_t" | "t_t" | "k_t" | "s_t" | ":p_}" | ":t_}" | ":k_}" | "pf" | "tS" | "S" | "T"
-        );
-        if cur_sil && prev_unv {
-            segs[si].1 = 0;
-        }
-    }
+    // Keep flag=1 on all segments so English/multilingual coda releases (t->sil, k->sil, p->sil, s->sil)
+    // and br->sil diphones remain selectable by SynthV Studio instead of triggering C->vowel fallbacks.
 
     let mut txt = Vec::new();
     txt.extend_from_slice(&0x0000_FCFCu32.to_le_bytes());
@@ -2300,7 +2289,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                     }
                     out
                 })
-                .unwrap_or_else(|| make_silent_or_breath_clip(20, g_med, true));
+                .unwrap_or_else(|| make_silent_or_breath_clip(36, g_med, true));
 
             let mut added_syn = 0usize;
             if need_cl {
