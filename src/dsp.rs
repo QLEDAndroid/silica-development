@@ -1761,7 +1761,7 @@ fn analyze_and_pack_unit(
             }
         }
         for fi in 0..n_frames {
-            if v_mask[fi] && !sil_mask[fi] && release_taper[fi] <= 0.01 {
+            if v_mask[fi] && !sil_mask[fi] {
                 let lo = fi.saturating_sub(7);
                 let hi = (fi + 8).min(n_frames);
                 let c_sm: f32 = raw_corr[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
