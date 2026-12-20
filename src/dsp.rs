@@ -1610,7 +1610,7 @@ fn analyze_and_pack_unit(
                     p,
                     "a" | "i" | "u" | "e" | "o"
                     | "aa" | "ae" | "ah" | "ao" | "ax" | "eh" | "er" | "ih" | "iy" | "uh" | "uw"
-                    | "i\" | "7" | "y" | "@`" | "E" | "A" | "O" | "M" | "V" | "6" | "9" | "2" | "I" | "U"
+                    | "i\\" | "7" | "y" | "@`" | "E" | "A" | "O" | "M" | "V" | "6" | "9" | "2" | "I" | "U"
                 )
             };
             if is_steady_v
