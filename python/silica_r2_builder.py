@@ -754,11 +754,26 @@ def analyze_wav_to_features(
                 + np.float32(0.50) * rd_orig[idx_s]
                 + np.float32(0.25) * rd_orig[idx_s + 1]
             )
-        # 7-frame interior Gaussian pass strictly inside sustained same-phoneme voiced cores
-        # (reduces interior spec64 flux from ~2.9 -> ~0.8 matching all 11 official R2 STD banks!)
+        # 7-frame (35ms) interior Gaussian pass strictly inside steady monophthong vowel cores —
+        # NEVER blur voiced consonants (l/r/w/y/m/n/b/d/g/v/z/dh/jh/dx) or diphthong glides
+        # (ay/ey/oy/aw/ow), which would smear formant transitions and cause English slurring!
         if n_frames >= 7:
+            _steady_vowel_set = (
+                (set(_DEFAULT_VOWELS) | set(_EN_ARPABET_VOWELS) | set(_ZH_XSAMPA_VOWELS)
+                 | set(_YUE_XSAMPA_VOWELS) | set(_KO_XSAMPA_VOWELS) | set(_ES_XSAMPA_VOWELS)
+                 | set(_FR_XSAMPA_VOWELS) | set(_DE_XSAMPA_VOWELS) | set(_PT_XSAMPA_VOWELS))
+                - {"ay", "ey", "oy", "aw", "ow", "aI", "eI", "OI", "aU", "@U", "N"}
+            )
+            _steady_v_mask = np.zeros(n_frames, dtype=bool)
+            for _si, _ph in enumerate(phonemes):
+                if _ph in _steady_vowel_set:
+                    _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
+                    _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
+                    if _fb > _fa:
+                        _steady_v_mask[_fa:_fb] = True
             v7 = (
                 v_mask[:-6] & v_mask[1:-5] & v_mask[2:-4] & v_mask[3:-3] & v_mask[4:-2] & v_mask[5:-1] & v_mask[6:]
+                & _steady_v_mask[3:-3]
                 & (_seg_id[:-6] >= 0)
                 & (_seg_id[:-6] == _seg_id[3:-3])
                 & (_seg_id[3:-3] == _seg_id[6:])
@@ -889,7 +904,7 @@ def analyze_wav_to_features(
             _p_mean = np.mean(spec64[_p_idx], axis=1)
             _p_lift = np.where(
                 _p_mean > np.float32(-6.50),
-                np.clip(np.float32(-4.80) - _p_mean, np.float32(0.0), np.float32(0.45)),
+                np.clip(np.float32(-4.55) - _p_mean, np.float32(0.0), np.float32(0.65)),
                 np.float32(0.0),
             )
             spec64[_p_idx] += _p_lift[:, None]
@@ -900,8 +915,8 @@ def analyze_wav_to_features(
             # Gently cap harsh f/th bursts above -5.30 Np + soft HF de-ess
             _f_idx = np.flatnonzero(_f_unv)
             _f_mean = np.mean(spec64[_f_idx], axis=1)
-            _f_cut = np.clip(np.float32(-5.30) - _f_mean, np.float32(-1.40), np.float32(0.0))
-            _f_deess = np.linspace(0.0, -0.60, 64, dtype=np.float32)
+            _f_cut = np.clip(np.float32(-4.90) - _f_mean, np.float32(-1.20), np.float32(0.0))
+            _f_deess = np.linspace(0.0, -0.35, 64, dtype=np.float32)
             spec64[_f_idx] += _f_cut[:, None] + _f_deess[None, :]
             frame_gain_np[_f_idx] += _f_cut
 

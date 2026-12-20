@@ -986,7 +986,7 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
         let is_stop = matches!(
             lb,
             "k" | "ky" | "kw" | "kwh" | "t" | "ty" | "p" | "py" | "b" | "by" | "d" | "dy" | "g" | "gy" | "gw"
-            | "ch" | "ts" | "j" | "z" | "v" | "tr" | "dr" | "dx" | "dz" | "jh" | "cl" | "q" | "ph" | "kh" | "tsh"
+            | "ch" | "ts" | "j" | "tr" | "dr" | "dx" | "dz" | "jh" | "cl" | "q" | "ph" | "kh" | "tsh"
             | "pf" | "tS" | "dZ" | "tSw" | "dZw" | "p_t" | "t_t" | "k_t"
             | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "ts`h" | "dz\\" | ":p_}" | ":t_}" | ":k_}" | "?"
         );
@@ -1568,7 +1568,16 @@ fn analyze_and_pack_unit(
         let orig_sp = spec64_all.clone();
         let orig_bp = bap5_all.clone();
         for fi in 3..(n_frames - 3) {
-            if seg_id[fi] >= 0
+            let is_steady_v = seg_id[fi] >= 0 && {
+                let p = smp.phonemes[seg_id[fi] as usize].as_str();
+                matches!(
+                    p,
+                    "a" | "i" | "u" | "e" | "o"
+                    | "aa" | "ae" | "ah" | "ao" | "ax" | "eh" | "er" | "ih" | "iy" | "uh" | "uw"
+                    | "i\" | "7" | "y" | "@`" | "E" | "A" | "O" | "M" | "V" | "6" | "9" | "2" | "I" | "U"
+                )
+            };
+            if is_steady_v
                 && seg_id[fi - 3] == seg_id[fi]
                 && seg_id[fi + 3] == seg_id[fi]
                 && v_mask[fi - 3] && v_mask[fi - 2] && v_mask[fi - 1]
@@ -1658,13 +1667,13 @@ fn analyze_and_pack_unit(
                     1 => {
                         // Plosives: only lift actual burst frames (u_mean > -6.5 Np), never silent closure noise floor
                         if u_mean > -6.50 {
-                            let lift = (-4.80 - u_mean).clamp(0.0, 0.45);
+                            let lift = (-4.55 - u_mean).clamp(0.0, 0.65);
                             for v in &mut spec64_all[fi] { *v += lift; }
                         }
                     }
                     2 => {
                         // Soft fricatives (f, th, h, C, x): cap harsh bursts below -5.30 Np + HF de-ess
-                        let cut = (-5.30 - u_mean).clamp(-1.40, 0.0);
+                        let cut = (-4.90 - u_mean).clamp(-1.20, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
                             *v += cut - 0.60 * (k as f32 / 63.0);
                         }
@@ -1777,12 +1786,12 @@ fn analyze_and_pack_unit(
             match u_class[fi] {
                 1 => {
                     if u_mean > -6.50 {
-                        let lift = (-4.80 - u_mean).clamp(0.0, 0.45);
+                        let lift = (-4.55 - u_mean).clamp(0.0, 0.65);
                         for v in &mut spec64_all[fi] { *v += lift; }
                     }
                 }
                 2 => {
-                    let cut = (-5.30 - u_mean).clamp(-1.40, 0.0);
+                    let cut = (-4.90 - u_mean).clamp(-1.20, 0.0);
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
                         *v += cut - 0.60 * (k as f32 / 63.0);
                     }

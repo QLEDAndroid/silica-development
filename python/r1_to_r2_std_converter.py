@@ -2257,7 +2257,7 @@ def build_unit_timeline_txt(
 
 
 _R2_STOP_PLOSIVE_PHONES = frozenset({
-    "cl", "p", "t", "k", "b", "d", "g", "ch", "ts", "j", "dz", "z", "v",
+    "cl", "p", "t", "k", "b", "d", "g", "ch", "ts", "j", "dz",
     "py", "ty", "ky", "kw", "kwh", "by", "dy", "gy", "gw",
     "tr", "dr", "dx", "jh", "q", "ph", "kh", "tsh",
     "pf", "tS", "dZ", "tSw", "dZw", "p_t", "t_t", "k_t",
