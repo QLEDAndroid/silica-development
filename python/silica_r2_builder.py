@@ -670,31 +670,45 @@ def analyze_wav_to_features(
         env_v = np.exp(np.clip(log_env, np.float32(-22.0), np.float32(10.0)))
         spec_psd[v_idx] = env_v
 
-        # True Harmonic-Comb Valley-to-Peak Aperiodicity (BAP5) across [0-3k, 3-6k, 6-10k, 10-16k, 16-22k]:
-        # Directly measures inter-harmonic breath noise vs harmonic peak power so Clear (low BAP),
-        # Normal (mid BAP), and Whisper (high BAP) preserve their genuine voice-color contrast!
-        # Exact libllsm2/coder.c uniform 204-bin BAP5 bands & true power ratio P_noise/(P_harm+P_noise)
-        _bap_edges = ((1, 204), (204, 408), (408, 612), (612, 816), (816, 1020))
-        _freqs_all = (np.arange(1025, dtype=np.float32) * np.float32(df))[None, :]
-        _f0_v = np.maximum(f0[v_idx], np.float32(65.0))[:, None]
-        _h_frac = np.mod(_freqs_all / _f0_v, np.float32(1.0))
-        _is_harm = (_h_frac < np.float32(0.20)) | (_h_frac > np.float32(0.80))
-        _is_val = (_h_frac > np.float32(0.40)) & (_h_frac < np.float32(0.60))
-        _p_hi_v = np.maximum(pwr_hi[v_idx], np.float32(1e-20))
-        nhr = np.empty((len(v_idx), 5), dtype=np.float32)
-        for _bi, (_b0, _b1) in enumerate(_bap_edges):
-            _pb = _p_hi_v[:, _b0:_b1]
-            _hm = _is_harm[:, _b0:_b1]
-            _vm = _is_val[:, _b0:_b1]
-            _log_pb = np.log(_pb)
-            _h_cnt = np.maximum(np.sum(_hm, axis=1), np.int32(1)).astype(np.float32)
-            _v_cnt = np.maximum(np.sum(_vm, axis=1), np.int32(1)).astype(np.float32)
-            _h_log = np.sum(np.where(_hm, _log_pb, np.float32(0.0)), axis=1) / _h_cnt
-            _v_log = np.sum(np.where(_vm, _log_pb, np.float32(0.0)), axis=1) / _v_cnt
-            _p_ratio = np.exp(np.clip(_v_log - _h_log, np.float32(-20.0), np.float32(20.0)))
-            nhr[:, _bi] = np.clip(_p_ratio / (np.float32(1.0) + _p_ratio), np.float32(0.0), np.float32(1.0))
+        # Peak-Locked Harmonic-Valley Aperiodicity (BAP5, 4096-pt zero-padded FFT):
+        # Tracks each harmonic's local peak and samples the true inter-harmonic valley (+0.5*f0),
+        # preventing low-F0 (A2/C3) mainlobe leakage & high-harmonic comb drift from inflating BAP5 to 0.50!
+        _spec_bap = np.fft.rfft(frames[v_idx] * win_hi[None, :], n=N_FFT * 2, axis=1)
+        _lp_bap = np.log(np.maximum((_spec_bap.real ** 2 + _spec_bap.imag ** 2) / win_hi_e, np.float32(1e-20))).astype(np.float32)
+        _df_bap = float(SAMPLE_RATE) / float(N_FFT * 2)
+        _n_bap_bins = _lp_bap.shape[1]
+        _bap_edges_hz = ((100.0, 4400.0), (4400.0, 8800.0), (8800.0, 13200.0), (13200.0, 17600.0), (17600.0, 22000.0))
         _vocal_bap_floor = np.array([0.010, 0.08, 0.35, 0.68, 0.82], dtype=np.float32)
         _vocal_bap_ceil = np.array([0.65, 0.88, 0.96, 0.98, 0.99], dtype=np.float32)
+        nhr = np.empty((len(v_idx), 5), dtype=np.float32)
+        _f0_arr = np.maximum(f0[v_idx], np.float32(65.0))
+        for _fi_local in range(len(v_idx)):
+            _f0_b = float(_f0_arr[_fi_local])
+            _lp = _lp_bap[_fi_local]
+            _half_step = max(2, int(round(0.5 * _f0_b / _df_bap)))
+            _search_hw = min(3, max(1, _half_step // 2))
+            for _bi, (_f_lo, _f_hi) in enumerate(_bap_edges_hz):
+                _m_lo = max(1, int(np.ceil(_f_lo / _f0_b)))
+                _m_hi = int(np.floor(_f_hi / _f0_b))
+                _diffs = []
+                for _m in range(_m_lo, _m_hi):
+                    _k0 = int(round(_m * _f0_b / _df_bap))
+                    if _k0 < _search_hw + 1 or _k0 + _half_step + 1 >= _n_bap_bins:
+                        continue
+                    _lo = _k0 - _search_hw
+                    _hi = _k0 + _search_hw + 1
+                    _k_pk = _lo + int(np.argmax(_lp[_lo:_hi]))
+                    _k_vl = _k_pk + _half_step
+                    if _k_vl >= _n_bap_bins - 1:
+                        continue
+                    _v_val = 0.5 * (float(_lp[_k_vl]) + float(_lp[_k_vl - 1]))
+                    _diffs.append(_v_val - float(_lp[_k_pk]))
+                if _diffs:
+                    _med_d = float(np.median(_diffs))
+                    _pr = float(np.exp(np.clip(_med_d, -20.0, 20.0)))
+                    nhr[_fi_local, _bi] = np.float32(_pr / (1.0 + _pr))
+                else:
+                    nhr[_fi_local, _bi] = _vocal_bap_floor[_bi]
         bap5[v_idx] = np.clip(nhr, _vocal_bap_floor[None, :], _vocal_bap_ceil[None, :])
 
         # Glottal Rd: crisp [0.85, 1.15] for Normal/Clear, naturally opens to [1.20, 1.85] for breathy/Whisper voice colors

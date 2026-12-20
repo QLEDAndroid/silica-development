@@ -1333,7 +1333,9 @@ fn analyze_and_pack_unit(
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(N_FFT);
     let ifft = planner.plan_fft_inverse(N_FFT);
+    let fft_bap = planner.plan_fft_forward(N_FFT * 2);
     let mut cep_buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
+    let mut buf_bap = vec![Complex::new(0.0f32, 0.0f32); N_FFT * 2];
     let win: Vec<f32> = (0..N_FFT)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N_FFT as f32).cos())
         .collect();
@@ -1484,29 +1486,63 @@ fn analyze_and_pack_unit(
             for i in 0..1025 {
                 sm[i] = cep_buf[i].re.clamp(-22.0, 10.0).exp();
             }
-            // 5-band Harmonic-Comb Valley-to-Peak Aperiodicity (BAP5) matching Python:
-            // Directly separates Clear (low BAP), Normal (mid BAP), and Whisper (high BAP)!
-            // Exact libllsm2/coder.c uniform 204-bin BAP5 bands & true power ratio P_noise/(P_harm+P_noise)
-            let bap_edges: [(usize, usize); 5] = [(1, 204), (204, 408), (408, 612), (612, 816), (816, 1020)];
+            // 5-band Peak-Locked Harmonic-Valley Aperiodicity (BAP5, 4096-pt zero-padded FFT):
+            // Tracks each harmonic's local peak and samples the true inter-harmonic valley (+0.5*f0),
+            // preventing low-F0 (A2/C3) mainlobe leakage & high-harmonic comb drift from inflating BAP5 to 0.50!
+            for i in 0..N_FFT {
+                let idx = center as isize + i as isize - half as isize;
+                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
+                buf_bap[i] = Complex::new(s * win[i], 0.0);
+            }
+            for i in N_FFT..(N_FFT * 2) {
+                buf_bap[i] = Complex::new(0.0, 0.0);
+            }
+            fft_bap.process(&mut buf_bap);
+            let n_bap_bins = N_FFT + 1;
+            let df_bap = SAMPLE_RATE as f64 / (N_FFT * 2) as f64;
+            let mut lp_bap = vec![0.0f64; n_bap_bins];
+            for k in 0..n_bap_bins {
+                lp_bap[k] = ((buf_bap[k].norm_sqr() / win_e) as f64).max(1e-20).ln();
+            }
+            let bap_edges_hz: [(f64, f64); 5] = [
+                (100.0, 4400.0),
+                (4400.0, 8800.0),
+                (8800.0, 13200.0),
+                (13200.0, 17600.0),
+                (17600.0, 22000.0),
+            ];
             let f0_bap = f.max(65.0);
-            for (b, &(s0, s1)) in bap_edges.iter().enumerate() {
-                let mut h_log = 0.0f64;
-                let mut h_cnt = 0usize;
-                let mut v_log = 0.0f64;
-                let mut v_cnt = 0usize;
-                for k in s0..s1 {
-                    let frac = ((k as f64 * df) / f0_bap).fract();
-                    let lp = (pwr[k] as f64).max(1e-20).ln();
-                    if frac < 0.20 || frac > 0.80 {
-                        h_log += lp;
-                        h_cnt += 1;
-                    } else if frac > 0.40 && frac < 0.60 {
-                        v_log += lp;
-                        v_cnt += 1;
+            let half_step = ((0.5 * f0_bap / df_bap).round() as usize).max(2);
+            let search_hw = (half_step / 2).clamp(1, 3);
+            let mut diffs = Vec::with_capacity(64);
+            for (b, &(f_lo, f_hi)) in bap_edges_hz.iter().enumerate() {
+                diffs.clear();
+                let m_lo = (f_lo / f0_bap).ceil().max(1.0) as usize;
+                let m_hi = (f_hi / f0_bap).floor() as usize;
+                for m in m_lo..m_hi {
+                    let k0 = ((m as f64) * f0_bap / df_bap).round() as usize;
+                    if k0 < search_hw + 1 || k0 + half_step + 1 >= n_bap_bins {
+                        continue;
                     }
+                    let mut k_pk = k0 - search_hw;
+                    let mut best_v = lp_bap[k_pk];
+                    for k in (k0 - search_hw + 1)..=(k0 + search_hw) {
+                        if lp_bap[k] > best_v {
+                            best_v = lp_bap[k];
+                            k_pk = k;
+                        }
+                    }
+                    let k_vl = k_pk + half_step;
+                    if k_vl >= n_bap_bins - 1 {
+                        continue;
+                    }
+                    let v_val = 0.5 * (lp_bap[k_vl] + lp_bap[k_vl - 1]);
+                    diffs.push(v_val - best_v);
                 }
-                let nhr = if h_cnt > 0 && v_cnt > 0 {
-                    let p_ratio = (v_log / v_cnt as f64 - h_log / h_cnt as f64).clamp(-20.0, 20.0).exp();
+                let nhr = if !diffs.is_empty() {
+                    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let med_diff = diffs[diffs.len() / 2];
+                    let p_ratio = med_diff.clamp(-20.0, 20.0).exp();
                     (p_ratio / (1.0 + p_ratio)).clamp(0.0, 1.0) as f32
                 } else {
                     bap_floor[b]
