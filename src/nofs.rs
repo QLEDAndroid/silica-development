@@ -326,7 +326,7 @@ pub fn build_root_config_x91(
             .unwrap_or_else(|| g_dir.clone());
         all_labels.push(g_lbl.clone());
         let is_base_g = !vc_set.contains(g_lbl.as_str()) && !vc_set.contains(g_dir.as_str());
-        // CRITICAL (verified against official yamine_renri.nofs rows 30-33 & 37-40):
+        // CRITICAL (verified against official multi-pitch R2 STD .nofs specification):
         // Each group_mapdir MUST be a separate 3-element row, and each pt_model MUST be a separate 2-element row!
         group_mapdir_rows.push(FeffRow::Str(
             "group_mapdir".to_string(),
@@ -439,29 +439,12 @@ pub fn build_root_config_x91(
         FeffRow::F64("res_db_floor".into(), vec![-24.0]),
         FeffRow::Str(
             "unitsynth".into(),
-            if use_enc_only {
-                vec![String::new(), String::new()]
-            } else {
-                vec!["dir_enc_fwd".into(), "dir_enc_bwd".into()]
-            },
+            vec![String::new(), String::new()],
         ),
         FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5]),
         FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
     ]);
-    if !use_enc_only {
-        for (g_idx, (g_dir, g_lbl)) in group_names.iter().zip(all_labels.iter()).enumerate() {
-            rows.push(FeffRow::Str(
-                "unitsynth_embd".into(),
-                vec![g_lbl.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
-            ));
-            if g_dir != g_lbl {
-                rows.push(FeffRow::Str(
-                    "unitsynth_embd".into(),
-                    vec![g_dir.clone(), format!("embd_{g_idx}_0"), format!("embd_{g_idx}_1")],
-                ));
-            }
-        }
-    }
+    // Donor-free builds omit dummy unitsynth_embd rows (pure LLSM concatenation parity).
 
     encode_feff_config(&rows)
 }
@@ -592,14 +575,18 @@ pub fn build_scratch_ude(
                 let mut sorted = ds.clone();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 med = sorted[sorted.len() / 2];
-                if matches!(pnm, "k" | "t" | "p" | "ky" | "ty" | "py" | "g" | "d" | "b" | "gy" | "dy" | "by") {
+                if pnm == "dx" {
+                    med = med.clamp(0.026, 0.044);
+                } else if matches!(pnm, "k" | "t" | "p" | "ky" | "ty" | "py" | "kw" | "g" | "d" | "b" | "gy" | "dy" | "by" | "gw" | "ph" | "kh" | "p_t" | "t_t" | "k_t") {
                     med = med.clamp(0.046, 0.068);
-                } else if matches!(pnm, "ts" | "ch" | "jh" | "tr" | "dr") {
+                } else if matches!(pnm, "ts" | "ch" | "jh" | "tr" | "dr" | "tsh" | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "ts`h" | "dz\\") {
                     med = med.clamp(0.058, 0.084);
-                } else if matches!(pnm, "s" | "sh" | "f" | "th" | "z" | "zh" | "v" | "dh" | "C" | "x") {
+                } else if matches!(pnm, "s" | "sh" | "f" | "th" | "z" | "zh" | "v" | "dh" | "C" | "x" | "s\\" | "s`" | "s_t") {
                     med = med.clamp(0.052, 0.090);
                 } else if matches!(pnm, "m" | "n" | "my" | "ny" | "J") {
                     med = med.clamp(0.040, 0.058);
+                } else if matches!(pnm, "l" | "r" | "w" | "y" | "hh" | "h" | "hy" | "ng" | "4" | "j") {
+                    med = med.clamp(0.036, 0.072);
                 }
             }
         }
@@ -937,9 +924,9 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         .and_then(|v| v.first())
         .map(|s| !s.is_empty())
         .unwrap_or(false);
-    if us_net == encoder {
+    if encoder && us_net {
         problems.push(
-            "Stored banks require unitsynth networks and encoder-only banks must leave unitsynth empty"
+            "Encoder-only banks must leave unitsynth empty"
                 .into(),
         );
     }
@@ -956,6 +943,12 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         }
     }
 
+    let expected_sr = single_f64
+        .get("ac_thop")
+        .and_then(|v| v.get(1))
+        .copied()
+        .filter(|&sr| sr >= 16000.0 && sr <= 96000.0)
+        .unwrap_or(44100.0);
     let expected_geom: [(&str, f64); 9] = [
         ("voc_order_spec", 64.0),
         ("voc_order_bap", 5.0),
@@ -965,7 +958,7 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         ("voc_maxnhar_e", 5.0),
         ("voc_lipradius", 1.5),
         ("ac_order", 72.0),
-        ("voc_fnyq", if encoder { 22050.0 } else { 24000.0 }),
+        ("voc_fnyq", expected_sr * 0.5),
     ];
     for (gk, exp_v) in expected_geom {
         let got = single_f64.get(gk).and_then(|v| v.first()).copied();
@@ -979,7 +972,7 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
 
     if let Some(pms) = multi_str.get("pitch_map") {
         for row in pms {
-            if row.len() >= 2 && !is_valid_note_name(&row[1]) {
+            if row.len() >= 2 && row[1] != "-1" && !is_valid_note_name(&row[1]) {
                 problems.push(format!(
                     "pitch_map {}={} is not a valid note name",
                     row[0], row[1]

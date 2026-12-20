@@ -150,7 +150,7 @@ pub fn default_jp_voiced_map() -> HashMap<String, bool> {
         m.insert(p.to_string(), true);
     }
     for p in [
-        "ch", "cl", "f", "h", "hy", "k", "kw", "ky", "p", "py", "s", "sh", "t", "ts", "ty", "sil",
+        "br", "ch", "cl", "f", "h", "hy", "k", "kw", "ky", "p", "py", "s", "sh", "t", "ts", "ty", "sil",
         "pau",
     ] {
         m.insert(p.to_string(), false);
@@ -588,12 +588,25 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
             if bnds.len() != phs.len() + 1 || phs.is_empty() {
                 continue;
             }
+            // Universal silence/breath canonicalization across all languages
+            for ph in &mut phs {
+                let mapped_univ = match ph.as_str() {
+                    "pau" | "sp" | "SP" | "R" | "-" | "Sil" => Some("sil"),
+                    "AP" | "br1" | "br2" | "br3" | "br4" | "br5" => Some("br"),
+                    _ => None,
+                };
+                if let Some(m) = mapped_univ {
+                    *ph = m.to_string();
+                    rep.phones_canonicalized += 1;
+                } else if ph.starts_with("br") && ph.len() > 2 && ph[2..].chars().all(|c| c.is_ascii_digit()) {
+                    *ph = "br".to_string();
+                    rep.phones_canonicalized += 1;
+                }
+            }
             if is_jp {
                 let mut oov = false;
                 for ph in &mut phs {
                     let mapped = match ph.as_str() {
-                        "pau" | "sp" | "R" | "-" => Some("sil"),
-                        "br1" | "br2" | "br3" | "br4" | "br5" => Some("br"),
                         "fy" => Some("f"),
                         "vy" => Some("v"),
                         "dz" => Some("z"),
@@ -605,9 +618,6 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                     };
                     if let Some(m) = mapped {
                         *ph = m.to_string();
-                        rep.phones_canonicalized += 1;
-                    } else if ph.starts_with("br") && ph.len() > 2 && ph[2..].chars().all(|c| c.is_ascii_digit()) {
-                        *ph = "br".to_string();
                         rep.phones_canonicalized += 1;
                     } else if ph != "br" && !valid_41.contains(ph.as_str()) {
                         oov = true;
@@ -628,26 +638,28 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                         }
                     }
                 }
-                // Merge adjacent sil
-                let mut m_phs = vec![phs[0].clone()];
-                let mut m_bnds = vec![bnds[0]];
-                for i in 1..phs.len() {
-                    if phs[i] == "sil" && m_phs.last().map(|s| s.as_str()) == Some("sil") {
-                        continue;
-                    }
-                    m_phs.push(phs[i].clone());
-                    m_bnds.push(bnds[i]);
-                }
-                if let Some(&last_b) = bnds.last() {
-                    m_bnds.push(last_b);
-                }
-                phs = m_phs;
-                bnds = m_bnds;
-
-                let ns_idx: Vec<usize> = phs.iter().enumerate().filter(|(_, p)| p.as_str() != "sil").map(|(i, _)| i).collect();
-                if ns_idx.is_empty() {
+            }
+            // Merge adjacent sil across all languages
+            let mut m_phs = vec![phs[0].clone()];
+            let mut m_bnds = vec![bnds[0]];
+            for i in 1..phs.len() {
+                if phs[i] == "sil" && m_phs.last().map(|s| s.as_str()) == Some("sil") {
                     continue;
                 }
+                m_phs.push(phs[i].clone());
+                m_bnds.push(bnds[i]);
+            }
+            if let Some(&last_b) = bnds.last() {
+                m_bnds.push(last_b);
+            }
+            phs = m_phs;
+            bnds = m_bnds;
+
+            let ns_idx: Vec<usize> = phs.iter().enumerate().filter(|(_, p)| p.as_str() != "sil").map(|(i, _)| i).collect();
+            if ns_idx.is_empty() {
+                continue;
+            }
+            if is_jp {
                 let ns_durs: Vec<f64> = ns_idx.iter().map(|&i| bnds[i + 1] - bnds[i]).collect();
                 let cons_durs: Vec<f64> = ns_idx
                     .iter()
@@ -665,7 +677,7 @@ pub fn sanitize_project_for_build(project: &VoiceProject) -> (VoiceProject, Sani
                 }
                 let has_v = ns_idx.iter().any(|&i| is_vowel(&phs[i]));
                 let bad_c = ns_idx.iter().any(|&i| {
-                    if is_vowel(&phs[i]) {
+                    if is_vowel(&phs[i]) || matches!(phs[i].as_str(), "br" | "cl") {
                         return false;
                     }
                     let dt = bnds[i + 1] - bnds[i];

@@ -65,6 +65,8 @@ F_NYQ = float(SAMPLE_RATE) * 0.5  # 22050.0 Hz
 _DEFAULT_UNVOICED_PHONES = frozenset({
     "sil", "pau", "br", "cl", "sp", "p", "t", "k", "s", "sh", "h", "hh", "f",
     "ts", "ch", "th", "tr", "q", "py", "ty", "ky", "hy", "kw", "C", "x",
+    "ph", "kh", "tsh", "ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h", "s`", "s\\",
+    "p_t", "t_t", "k_t", "s_t", "kwh", ":p_}", ":t_}", ":k_}", "pf", "tS", "S", "T",
 })
 _DEFAULT_SILENCE_PHONES = frozenset({"sil", "pau", "sp"})
 _VOICED_OBSTRUENTS = frozenset({"b", "d", "g", "z", "j", "v", "by", "dy", "gy", "gw", "dz", "jh", "zh", "dh", "dr"})
@@ -866,15 +868,18 @@ def analyze_wav_to_features(
         _plosive_mask = np.zeros(n_frames, dtype=bool)
         _soft_fric_mask = np.zeros(n_frames, dtype=bool)
         _sibilant_mask = np.zeros(n_frames, dtype=bool)
+        _breath_mask = np.zeros(n_frames, dtype=bool)
         for _si, _ph in enumerate(phonemes):
             _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
             _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
-            if _ph in ("p", "t", "k", "ch", "tr", "ts"):
+            if _ph in ("p", "t", "k", "ch", "tr", "ts", "py", "ty", "ky", "kw", "q", "ph", "kh", "tsh", "ts\\", "ts\\h", "ts`", "ts`h", "p_t", "t_t", "k_t"):
                 _plosive_mask[_fa:_fb] = True
-            elif _ph in ("f", "th"):
+            elif _ph in ("f", "fy", "th", "C", "x"):
                 _soft_fric_mask[_fa:_fb] = True
-            elif _ph in ("s", "sh"):
+            elif _ph in ("s", "sh", "s\\", "s`", "s_t"):
                 _sibilant_mask[_fa:_fb] = True
+            elif _ph == "br":
+                _breath_mask[_fa:_fb] = True
 
         # Adaptive target-band consonant balancing (bank-agnostic: works identically on Miku, Rin, JP, EN, ZH)
         _p_unv = _plosive_mask & _unv_all
@@ -909,6 +914,17 @@ def analyze_wav_to_features(
             _s_deess = np.linspace(0.0, -0.40, 64, dtype=np.float32)
             spec64[_s_idx] += _s_cut[:, None] + _s_deess[None, :]
             frame_gain_np[_s_idx] += _s_cut
+
+        _br_unv = _breath_mask & _unv_all
+        if np.any(_br_unv):
+            # Keep real `br` recordings soft and natural (-6.00 Np ceiling + warm HF rolloff)
+            # so peak-normalized standalone `br` takes never roar like white noise!
+            _br_idx = np.flatnonzero(_br_unv)
+            _br_mean = np.mean(spec64[_br_idx], axis=1)
+            _br_cut = np.clip(np.float32(-6.00) - _br_mean, np.float32(-3.50), np.float32(0.0))
+            _br_tilt = np.linspace(0.0, -0.75, 64, dtype=np.float32)
+            spec64[_br_idx] += _br_cut[:, None] + _br_tilt[None, :]
+            frame_gain_np[_br_idx] += _br_cut
 
         _u_mean = np.mean(spec64[_unv_all], axis=1)
         _u_knee = np.float32(-4.50)
@@ -1061,9 +1077,10 @@ def pack_txt_from_boundaries(phonemes: Sequence[str], boundaries: Sequence[float
             segs[-1] = (ep, segs[-1][1], ph)
         else:
             segs.append((ep, 1, ph))
-    # Set flag=0 on trailing silence after an unvoiced consonant (prevents degenerate tail loops)
-    if len(segs) >= 2 and segs[-1][2] in _DEFAULT_SILENCE_PHONES and segs[-2][2] in _DEFAULT_UNVOICED_PHONES:
-        segs[-1] = (segs[-1][0], 0, segs[-1][2])
+    # Set flag=0 on any silence immediately after an unvoiced consonant (prevents degenerate tail loops on coda lines)
+    for _si in range(1, len(segs)):
+        if segs[_si][2] in _DEFAULT_SILENCE_PHONES and segs[_si - 1][2] in _DEFAULT_UNVOICED_PHONES:
+            segs[_si] = (segs[_si][0], 0, segs[_si][2])
 
     out = bytearray(struct.pack("<II", 0x0000FCFC, len(segs)))
     for ep, fl, lb in segs:
@@ -1419,6 +1436,8 @@ def build_complete_cl_br_units(
     store_llsm: bool = False,
     vowels: Sequence[str] = _DEFAULT_VOWELS,
     consonants: Sequence[str] = _DEFAULT_CONSONANTS,
+    present_diphones: Optional[set] = None,
+    specials: Optional[Sequence[str]] = None,
 ) -> List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes], Optional[Tuple[bytes, List[bytes]]]]]:
     """
     When a voicebank lacks native `cl` or `br`, generates complete diphone coverage:
@@ -1434,7 +1453,21 @@ def build_complete_cl_br_units(
     n_br = 20   # 100 ms breath
     sil_c = _make_silent_chunk(n_sil, med_f0)
     cl_gap_c = _make_silent_chunk(n_cl, med_f0)
-    br_gap_c = _make_silent_chunk(n_br, med_f0)
+    # If recordings include a real `br` clip (e.g. Luka br1), reuse a clean unvoiced tapered slice of it
+    _real_br = phone_clips.get("br")
+    if _real_br is not None and len(_real_br[0]) >= 6:
+        _bn = min(len(_real_br[0]), 24)
+        _bv, _bf0, _brd, _bsp, _bbp = [a[:_bn].copy() for a in _real_br]
+        _bv[:] = np.float32(0.0)
+        _bbp[:] = np.float32(1.0)
+        # Gentle 15ms edge fade on real breath clip so it splices cleanly with zero clicks
+        _ek = min(3, _bn // 2)
+        if _ek > 0:
+            _bsp[:_ek] = np.maximum(np.float32(-12.0), _bsp[:_ek] + np.linspace(-2.5, -0.4, _ek, dtype=np.float32)[:, None])
+            _bsp[-_ek:] = np.maximum(np.float32(-12.0), _bsp[-_ek:] + np.linspace(-0.4, -2.5, _ek, dtype=np.float32)[:, None])
+        br_gap_c = (_bv, _bf0, _brd, _bsp, _bbp)
+    else:
+        br_gap_c = _make_silent_chunk(n_br, med_f0)
 
     def _taper_vowel_to_cl(clip: Tuple[np.ndarray, ...]) -> Tuple[np.ndarray, ...]:
         """Natural 15ms (3-frame) glottal closure taper at the end of a vowel before `cl`."""
@@ -1455,6 +1488,33 @@ def build_complete_cl_br_units(
             sp[:k] = np.maximum(np.float32(-12.0), sp[:k] + att[:, None])
         return (v, f0, rd, sp, bp)
 
+    def _taper_to_br(clip: Tuple[np.ndarray, ...], unvoiced_only: bool = False) -> Tuple[np.ndarray, ...]:
+        """Clean fade-out into `br` so preceding vowels or stop bursts never bleed loud noise into `br`."""
+        v, f0, rd, sp, bp = [a.copy() for a in clip]
+        if unvoiced_only:
+            v[:] = np.float32(0.0)
+            bp[:] = np.float32(1.0)
+        k = min(4, len(v))
+        if k > 0:
+            att = np.linspace(-0.60, -4.50, k, dtype=np.float32)
+            sp[-k:] = np.maximum(np.float32(-12.0), sp[-k:] + att[:, None])
+            bp[-k:] = np.minimum(np.float32(1.0), bp[-k:] + np.linspace(0.20, 1.0, k, dtype=np.float32)[:, None])
+            v[-1] = np.float32(0.0)
+        return (v, f0, rd, sp, bp)
+
+    def _taper_from_br(clip: Tuple[np.ndarray, ...], unvoiced_only: bool = False) -> Tuple[np.ndarray, ...]:
+        """Clean fade-in out of `br` so following consonants/vowels never pop at the end of `br`."""
+        v, f0, rd, sp, bp = [a.copy() for a in clip]
+        if unvoiced_only:
+            v[:] = np.float32(0.0)
+            bp[:] = np.float32(1.0)
+        k = min(3, len(v))
+        if k > 0:
+            att = np.linspace(-3.50, -0.50, k, dtype=np.float32)
+            sp[:k] = np.maximum(np.float32(-12.0), sp[:k] + att[:, None])
+            bp[:k] = np.minimum(np.float32(1.0), bp[:k] + np.linspace(0.60, 0.15, k, dtype=np.float32)[:, None])
+        return (v, f0, rd, sp, bp)
+
     def _emit(phs: List[str], chunks: list) -> None:
         nonlocal cur_idx
         v, f0, rd, sp, bp = _concat_chunks(chunks)
@@ -1470,37 +1530,63 @@ def build_complete_cl_br_units(
         out.append((str(cur_idx), txt_b, txtp_b, td, ti, ld, li, llsm_pair))
         cur_idx += 1
 
-    _STOP_BURST_CONS = frozenset({"k", "ky", "t", "ty", "p", "py", "b", "by", "d", "dy", "g", "gy", "ch", "ts"})
-    # Note: RynthV JP UDE has 41 phones (no "br"), whereas English arpabet has 48 phones including `q` (glottal stop) and `br` (breath).
-    _specials = ("cl", "q", "br") if ("hh" in consonants) else ("cl",)
+    _STOP_BURST_CONS = frozenset({
+        "k", "ky", "kw", "t", "ty", "p", "py", "b", "by", "d", "dy", "g", "gy", "gw",
+        "ch", "ts", "tr", "dr", "dx", "jh", "ph", "kh", "tsh", "p_t", "t_t", "k_t",
+        "ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h", "dz\\",
+    })
+    _pd = present_diphones if present_diphones is not None else set()
+    _specials = tuple(specials) if specials is not None else (("cl", "q", "br") if ("hh" in consonants) else ("cl", "br"))
     for special in _specials:
-        if special in present_phones:
+        if special != "br" and special in present_phones:
             continue
         gap_c = cl_gap_c if special in ("cl", "q") else br_gap_c
         # 1. sil -> special -> sil
-        _emit(["sil", special, "sil"], [sil_c, gap_c, sil_c])
-        # 2. sil -> v -> special -> sil  AND  sil -> special -> v -> sil (with natural glottal closure/onset ramps!)
+        if ("sil", special) not in _pd or (special, "sil") not in _pd:
+            _emit(["sil", special, "sil"], [sil_c, gap_c, sil_c])
+        # 2. sil -> v -> special -> sil  AND  sil -> special -> v -> sil (with natural glottal/breath ramps!)
         for v_lb in vowels:
             clip = phone_clips.get(v_lb)
             if clip is None:
                 continue
-            v_pre = _taper_vowel_to_cl(clip) if special in ("cl", "q") else clip
-            v_post = _taper_cl_to_vowel(clip) if special in ("cl", "q") else clip
-            _emit(["sil", v_lb, special, "sil"], [sil_c, v_pre, gap_c, sil_c])
-            _emit(["sil", special, v_lb, "sil"], [sil_c, gap_c, v_post, sil_c])
+            if special in ("cl", "q"):
+                v_pre = _taper_vowel_to_cl(clip)
+                v_post = _taper_cl_to_vowel(clip)
+            else:
+                v_pre = _taper_to_br(clip)
+                v_post = _taper_from_br(clip)
+            if (v_lb, special) not in _pd:
+                _emit(["sil", v_lb, special, "sil"], [sil_c, v_pre, gap_c, sil_c])
+            if (special, v_lb) not in _pd:
+                _emit(["sil", special, v_lb, "sil"], [sil_c, gap_c, v_post, sil_c])
         # 3. sil -> special -> cons -> sil  AND  sil -> cons -> special -> sil
-        #    For stops/plosives (k, t, p, ch, ts, b, d, g), take TRAILING frames (`[-cn:]`) so the
-        #    actual release burst is preserved instead of slicing only the silent closure!
+        #    For stops/plosives (k, t, p, ch, ts, b, d, g), take TRAILING frames (`[-cn:]`) for `cl`/`q`,
+        #    but for `br` keep C->br brief, unvoiced for voiceless stops, and smoothly tapered so
+        #    SynthV stretching `t -> br` never plays a loud CV vowel-transition burst inside `br`!
+        _UNVOICED_STOPS = frozenset({
+            "k", "ky", "kw", "t", "ty", "p", "py", "ch", "ts", "tr",
+            "ph", "kh", "tsh", "p_t", "t_t", "k_t", "ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h",
+        })
         silent_stub = _make_silent_chunk(4, med_f0)
         for c_lb in consonants:
             c_clip = phone_clips.get(c_lb)
             if c_clip is not None:
-                cn = min(len(c_clip[0]), 12)
+                cn = min(len(c_clip[0]), 6 if (special == "br" and c_lb in _STOP_BURST_CONS) else 12)
                 c_use = tuple(a[-cn:] for a in c_clip) if c_lb in _STOP_BURST_CONS else tuple(a[:cn] for a in c_clip)
+                if special == "br":
+                    uv = c_lb in _UNVOICED_STOPS
+                    c_post = _taper_from_br(c_use, unvoiced_only=uv)
+                    c_pre = _taper_to_br(c_use, unvoiced_only=uv)
+                else:
+                    c_post = c_use
+                    c_pre = c_use
             else:
-                c_use = silent_stub
-            _emit(["sil", special, c_lb, "sil"], [sil_c, gap_c, c_use, sil_c])
-            _emit(["sil", c_lb, special, "sil"], [sil_c, c_use, gap_c, sil_c])
+                c_post = silent_stub
+                c_pre = silent_stub
+            if (special, c_lb) not in _pd:
+                _emit(["sil", special, c_lb, "sil"], [sil_c, gap_c, c_post, sil_c])
+            if (c_lb, special) not in _pd:
+                _emit(["sil", c_lb, special, "sil"], [sil_c, c_pre, gap_c, sil_c])
 
     # 4. Vocaloid-style choppy tuning coverage (e.g. Strangers.svp):
     #    - `sil -> <vowel> -> h -> sil`: clean soft exhale for phrase-ending 20ms `h` notes
@@ -1709,7 +1795,7 @@ def sanitize_project_annotations(
                 has_vowel = any(phs[i] in _JP_PURE_VOWELS or phs[i] == "N" for i in non_sil_idx)
                 bad_c = False
                 for i in non_sil_idx:
-                    if phs[i] in _JP_PURE_VOWELS or phs[i] == "N":
+                    if phs[i] in _JP_PURE_VOWELS or phs[i] in ("N", "br", "cl"):
                         continue
                     dt = bnds[i + 1] - bnds[i]
                     nxt = phs[i + 1] if i + 1 < len(phs) else "sil"
@@ -1900,6 +1986,7 @@ def build_r2_std_from_project(
         group_units: List[Tuple[str, bytes, bytes, bytes, List[bytes], bytes, List[bytes]]] = []
         group_f0_samples: List[float] = []
         present_phones: set = set()
+        present_diphones: set = set()
         phone_clips: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
         group_expected_f0 = probed_f0_by_group.get(raw_gname)
@@ -1926,7 +2013,7 @@ def build_r2_std_from_project(
             cand_clips: List[Tuple[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
             seen_local: set = set()
             for si, ph in enumerate(smp_phs):
-                if ph not in seen_local and (ph in _act_v_set or ph in _act_c_set):
+                if ph not in seen_local and (ph in _act_v_set or ph in _act_c_set or ph == "br"):
                     f_a = max(0, int(round(smp_bnds[si] / HOP_SIZE)))
                     f_b = min(len(v), int(round(smp_bnds[si + 1] / HOP_SIZE)))
                     if ph in _act_v_set and (f_b - f_a) >= 24:
@@ -1937,7 +2024,7 @@ def build_r2_std_from_project(
                             c0, c1 = max(f_a, mid - 10), min(f_b, mid + 10)
                         cand_clips.append((ph, (v[c0:c1], f0[c0:c1], rd[c0:c1], sp64[c0:c1], bp5[c0:c1])))
                         seen_local.add(ph)
-                    elif ph in _act_c_set and (f_b - f_a) >= 4:
+                    elif (ph in _act_c_set or ph == "br") and (f_b - f_a) >= 4:
                         c1 = min(f_b, f_a + 28)
                         cand_clips.append((ph, (v[f_a:c1], f0[f_a:c1], rd[f_a:c1], sp64[f_a:c1], bp5[f_a:c1])))
                         seen_local.add(ph)
@@ -1960,6 +2047,8 @@ def build_r2_std_from_project(
                     if med_f0_u is not None:
                         group_f0_samples.append(med_f0_u)
                     present_phones.update(smp_phs)
+                    present_diphones.update(zip(smp_phs, smp_phs[1:]))
+                    present_diphones.update(zip(smp_phs, smp_phs[1:]))
                     for ph, clip_tup in cand_clips:
                         if ph not in phone_clips:
                             phone_clips[ph] = clip_tup
@@ -1973,6 +2062,7 @@ def build_r2_std_from_project(
                 if med_f0_u is not None:
                     group_f0_samples.append(med_f0_u)
                 present_phones.update(smp_phs)
+                present_diphones.update(zip(smp_phs, smp_phs[1:]))
                 for ph, clip_tup in cand_clips:
                     if ph not in phone_clips:
                         phone_clips[ph] = clip_tup
@@ -1983,7 +2073,17 @@ def build_r2_std_from_project(
         # Add complete synthetic cl/br diphone units if missing from the recordings
         _act_v_cl = _act_v_tuple
         _act_c_cl = _act_c_tuple
-        extra_units = [] if language.lower() == "mandarin" else build_complete_cl_br_units(present_phones, phone_clips, med_g_f0, start_unit_idx=len(group_units), store_llsm=store_llsm, vowels=_act_v_cl, consonants=_act_c_cl)
+        _lang_inv = set(r2conv.get_phoneme_inventory(language, phoneset))
+        _cl_br_sp = tuple(
+            s for s in ("cl", "q", "br")
+            if s in _lang_inv and (s != "cl" or language.lower() in ("japanese", "english"))
+        )
+        extra_units = build_complete_cl_br_units(
+            present_phones, phone_clips, med_g_f0,
+            start_unit_idx=len(group_units), store_llsm=store_llsm,
+            vowels=_act_v_cl, consonants=_act_c_cl,
+            present_diphones=present_diphones, specials=_cl_br_sp,
+        ) if _cl_br_sp else []
         if extra_units:
             _log(f"[{raw_gname}] Added {len(extra_units)} synthetic cl/br units (full vowel + consonant diphone coverage).")
             group_units.extend(extra_units)
@@ -2240,7 +2340,7 @@ def build_r2_std_from_project(
                     ph_durs.setdefault(ph, []).append(d)
 
     _ude_v = _EN_ARPABET_VOWELS if phoneset.lower() == "arpabet" else (_ZH_XSAMPA_VOWELS if language.lower() == "mandarin" else (_YUE_XSAMPA_VOWELS if language.lower() == "cantonese" else (_KO_XSAMPA_VOWELS if language.lower() == "korean" else (_ES_XSAMPA_VOWELS if language.lower() == "spanish" else (_FR_XSAMPA_VOWELS if language.lower() == "french" else (_DE_XSAMPA_VOWELS if language.lower() == "german" else (_PT_XSAMPA_VOWELS if language.lower() == "portuguese" else _DEFAULT_VOWELS)))))))
-    cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES for d in ds]
+    cons_durs = [d for ph, ds in ph_durs.items() if ph not in _ude_v and ph not in _DEFAULT_SILENCE_PHONES and ph not in ("br", "cl", "q") for d in ds]
     # Use responsive 40th-percentile consonant duration (clamped 40-58 ms) so fast 29-59 ms
     # chopped notes (VOCALOID-style SVPs) articulate crisply without over-stretching consonants.
     if phoneset.lower() == "arpabet":
@@ -2273,14 +2373,18 @@ def build_r2_std_from_project(
             med_d = base_dur
             if pnm in ph_durs and len(ph_durs[pnm]) > 0:
                 med_d = float(np.median(ph_durs[pnm]))
-                if pnm in ("k", "t", "p", "ky", "ty", "py", "g", "d", "b", "gy", "dy", "by"):
+                if pnm == "dx":
+                    med_d = max(0.026, min(med_d, 0.044))
+                elif pnm in ("k", "t", "p", "ky", "ty", "py", "kw", "g", "d", "b", "gy", "dy", "by", "gw", "ph", "kh", "p_t", "t_t", "k_t"):
                     med_d = max(0.046, min(med_d, 0.068))
-                elif pnm in ("ts", "ch", "jh", "tr", "dr"):
+                elif pnm in ("ts", "ch", "jh", "tr", "dr", "tsh", "ts\\", "ts\\h", "ts\\_h", "ts`", "ts`h", "dz\\"):
                     med_d = max(0.058, min(med_d, 0.084))
-                elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh", "C", "x"):
+                elif pnm in ("s", "sh", "f", "th", "z", "zh", "v", "dh", "C", "x", "s\\", "s`", "s_t"):
                     med_d = max(0.052, min(med_d, 0.090))
                 elif pnm in ("m", "n", "my", "ny", "J"):
                     med_d = max(0.040, min(med_d, 0.058))
+                elif pnm in ("l", "r", "w", "y", "hh", "h", "hy", "ng", "4", "j"):
+                    med_d = max(0.036, min(med_d, 0.072))
             emb32[pi * 32] = max(0.024, min(0.140, med_d))
         w2[0] = 1.0
         w3[0] = 1.0

@@ -803,6 +803,62 @@ fn taper_clip_from_cl(clip: &PhoneClip) -> PhoneClip {
     out
 }
 
+fn force_row_unvoiced(row: &mut [u8]) {
+    if row.len() >= 98 {
+        row[0] = 0;
+        row[85..89].copy_from_slice(&0.999f32.to_le_bytes());
+        row[89..93].copy_from_slice(&1.000f32.to_le_bytes());
+        for k in 0..5 {
+            row[93 + k] = 255;
+        }
+    }
+}
+
+fn taper_clip_to_br(clip: &PhoneClip, unvoiced_only: bool) -> PhoneClip {
+    let mut out = clip.clone();
+    if unvoiced_only {
+        for row in &mut out.lcod_rows {
+            force_row_unvoiced(row);
+        }
+    }
+    let n = out.spec64.len();
+    let k = n.min(4);
+    for j in 0..k {
+        let fi = n - k + j;
+        let frac = if k > 1 { j as f32 / (k - 1) as f32 } else { 1.0 };
+        let att = -0.60 + (-4.50 - (-0.60)) * frac;
+        for v in &mut out.spec64[fi] {
+            *v = (*v + att).max(-12.0);
+        }
+        repack_lcod_spec64(&mut out.lcod_rows[fi], &out.spec64[fi]);
+    }
+    if let Some(last) = out.lcod_rows.last_mut() {
+        if !last.is_empty() {
+            last[0] = 0;
+        }
+    }
+    out
+}
+
+fn taper_clip_from_br(clip: &PhoneClip, unvoiced_only: bool) -> PhoneClip {
+    let mut out = clip.clone();
+    if unvoiced_only {
+        for row in &mut out.lcod_rows {
+            force_row_unvoiced(row);
+        }
+    }
+    let k = out.spec64.len().min(3);
+    for j in 0..k {
+        let frac = if k > 1 { j as f32 / (k - 1) as f32 } else { 0.0 };
+        let att = -3.50 + (-0.50 - (-3.50)) * frac;
+        for v in &mut out.spec64[j] {
+            *v = (*v + att).max(-12.0);
+        }
+        repack_lcod_spec64(&mut out.lcod_rows[j], &out.spec64[j]);
+    }
+    out
+}
+
 fn make_spliced_cl_br_unit(
     segments: &[(&str, &PhoneClip)],
     tables: &CoderTables,
@@ -896,17 +952,17 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
         }
         segs.push((ep, 1u8, ph.clone()));
     }
-    if segs.len() >= 2 {
-        let last_sil = is_silence(&segs[segs.len() - 1].2);
+    for si in 1..segs.len() {
+        let cur_sil = is_silence(&segs[si].2);
         let prev_unv = matches!(
-            segs[segs.len() - 2].2.as_str(),
+            segs[si - 1].2.as_str(),
             "p" | "t" | "k" | "s" | "sh" | "h" | "hy" | "hh" | "f" | "fy" | "ch" | "ts" | "tr"
-            | "th" | "py" | "ty" | "ky" | "kw" | "C" | "x" | "cl" | "br"
+            | "th" | "py" | "ty" | "ky" | "kw" | "kwh" | "C" | "x" | "cl" | "br" | "q"
+            | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts\\_h" | "ts`" | "ts`h" | "s`" | "s\\"
+            | "p_t" | "t_t" | "k_t" | "s_t" | ":p_}" | ":t_}" | ":k_}" | "pf" | "tS" | "S" | "T"
         );
-        if last_sil && prev_unv {
-            if let Some(last) = segs.last_mut() {
-                last.1 = 0;
-            }
+        if cur_sil && prev_unv {
+            segs[si].1 = 0;
         }
     }
 
@@ -1314,7 +1370,8 @@ fn analyze_and_pack_unit(
             "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
             | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts`" | "ts`h" => 1,
             "f" | "fy" | "th" | "C" | "x" => 2,
-            "s" | "sh" | "s\\" | "s`" => 3,
+            "s" | "sh" | "s\\" | "s`" | "s_t" => 3,
+            "br" => 4,
             _ => 0,
         };
         let is_vob = matches!(
@@ -1630,6 +1687,13 @@ fn analyze_and_pack_unit(
                             *v += cut - 0.40 * (k as f32 / 63.0);
                         }
                     }
+                    4 => {
+                        // Breath (br): keep soft natural breath contour below -6.00 Np + warm HF rolloff
+                        let cut = (-6.00 - u_mean).clamp(-3.50, 0.0);
+                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                            *v += cut - 0.75 * (k as f32 / 63.0);
+                        }
+                    }
                     _ => {}
                 }
                 // Soft unvoiced knee (-4.50 Np)
@@ -1733,6 +1797,12 @@ fn analyze_and_pack_unit(
                     let cut = (-4.60 - u_mean).clamp(-1.20, 0.0);
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
                         *v += cut - 0.40 * (k as f32 / 63.0);
+                    }
+                }
+                4 => {
+                    let cut = (-6.00 - u_mean).clamp(-3.50, 0.0);
+                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
+                        *v += cut - 0.75 * (k as f32 / 63.0);
                     }
                 }
                 _ => {}
@@ -2131,7 +2201,8 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         }
         let supports_cl = matches!(work_proj.language.to_lowercase().as_str(), "japanese" | "english");
         let need_cl = supports_cl && real_cl_cnt == 0;
-        let need_br = real_br_cnt < 10;
+        let supports_br = !work_proj.language.eq_ignore_ascii_case("korean");
+        let need_br = supports_br && real_br_cnt < 10;
 
         if real_cl_cnt > 0 || real_br_cnt > 0 {
             log(format!(
@@ -2195,7 +2266,40 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             let cl_c = make_silent_or_breath_clip(8, g_med, false);
             let br_c = real_clips
                 .get("br")
-                .cloned()
+                .filter(|c| c.lcod_rows.len() >= 6)
+                .map(|c| {
+                    let bn = c.lcod_rows.len().min(24);
+                    let mut out = PhoneClip {
+                        lcod_rows: c.lcod_rows[..bn].to_vec(),
+                        spec64: c.spec64[..bn].to_vec(),
+                    };
+                    for row in &mut out.lcod_rows {
+                        if row.len() >= 98 {
+                            row[0] = 0;
+                            row[85..89].copy_from_slice(&0.999f32.to_le_bytes());
+                            row[89..93].copy_from_slice(&1.000f32.to_le_bytes());
+                            for k in 0..5 {
+                                row[93 + k] = 255;
+                            }
+                        }
+                    }
+                    let ek = 3usize.min(bn / 2);
+                    for j in 0..ek {
+                        let frac = if ek > 1 { j as f32 / (ek - 1) as f32 } else { 1.0 };
+                        let att_in = -2.5 + (-0.4 - (-2.5)) * frac;
+                        let att_out = -0.4 + (-2.5 - (-0.4)) * frac;
+                        for v in &mut out.spec64[j] {
+                            *v = (*v + att_in).max(-12.0);
+                        }
+                        repack_lcod_spec64(&mut out.lcod_rows[j], &out.spec64[j]);
+                        let fi = bn - ek + j;
+                        for v in &mut out.spec64[fi] {
+                            *v = (*v + att_out).max(-12.0);
+                        }
+                        repack_lcod_spec64(&mut out.lcod_rows[fi], &out.spec64[fi]);
+                    }
+                    out
+                })
                 .unwrap_or_else(|| make_silent_or_breath_clip(20, g_med, true));
 
             let mut added_syn = 0usize;
@@ -2235,13 +2339,15 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 added_syn += 1;
                 for &v in &core_vowels {
                     if let Some(vc) = real_clips.get(v) {
+                        let vc_to = taper_clip_to_br(vc, false);
+                        let vc_from = taper_clip_from_br(vc, false);
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), (v, vc), ("br", &br_c), ("sil", &sil_c)],
+                            &[("sil", &sil_c), (v, &vc_to), ("br", &br_c), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("br", &br_c), (v, vc), ("sil", &sil_c)],
+                            &[("sil", &sil_c), ("br", &br_c), (v, &vc_from), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
@@ -2250,12 +2356,43 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 }
                 for &c in &core_consonants {
                     if let Some(cc) = real_clips.get(c) {
+                        let is_stop = matches!(
+                            c,
+                            "k" | "ky" | "kw" | "t" | "ty" | "p" | "py" | "b" | "by" | "d" | "dy"
+                            | "g" | "gy" | "gw" | "ch" | "ts" | "tr" | "dr" | "dx" | "jh"
+                            | "ph" | "kh" | "tsh" | "p_t" | "t_t" | "k_t"
+                        );
+                        let is_unv_stop = matches!(
+                            c,
+                            "k" | "ky" | "kw" | "t" | "ty" | "p" | "py" | "ch" | "ts" | "tr"
+                            | "ph" | "kh" | "tsh" | "p_t" | "t_t" | "k_t"
+                        );
+                        let cn = cc.lcod_rows.len().min(if is_stop { 6 } else { 12 });
+                        let c_slice = if is_stop {
+                            let s0 = cc.lcod_rows.len().saturating_sub(cn);
+                            PhoneClip {
+                                lcod_rows: cc.lcod_rows[s0..].to_vec(),
+                                spec64: cc.spec64[s0..].to_vec(),
+                            }
+                        } else {
+                            PhoneClip {
+                                lcod_rows: cc.lcod_rows[..cn].to_vec(),
+                                spec64: cc.spec64[..cn].to_vec(),
+                            }
+                        };
+                        let cc_to = taper_clip_to_br(&c_slice, is_unv_stop);
+                        let cc_from = taper_clip_from_br(&c_slice, is_unv_stop);
                         units.push(make_spliced_cl_br_unit(
-                            &[("sil", &sil_c), ("br", &br_c), (c, cc), ("sil", &sil_c)],
+                            &[("sil", &sil_c), ("br", &br_c), (c, &cc_from), ("sil", &sil_c)],
                             &tables,
                             g_med,
                         ));
-                        added_syn += 1;
+                        units.push(make_spliced_cl_br_unit(
+                            &[("sil", &sil_c), (c, &cc_to), ("br", &br_c), ("sil", &sil_c)],
+                            &tables,
+                            g_med,
+                        ));
+                        added_syn += 2;
                     }
                 }
             }
