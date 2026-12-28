@@ -149,6 +149,113 @@ fn decode_feff_strings(blob: &[u8]) -> HashMap<String, Vec<String>> {
     out
 }
 
+fn decode_feff_f64(blob: &[u8]) -> HashMap<String, Vec<f64>> {
+    let mut out = HashMap::new();
+    if blob.len() < 8 {
+        return out;
+    }
+    let magic = u32::from_le_bytes(blob[0..4].try_into().unwrap());
+    if magic != 0x0000_FEFF {
+        return out;
+    }
+    let nrows = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+    let mut off = 8usize;
+    for _ in 0..nrows {
+        if off + 10 > blob.len() {
+            break;
+        }
+        let tag = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+        let klen = u16::from_le_bytes(blob[off + 8..off + 10].try_into().unwrap()) as usize;
+        off += 10;
+        if off + klen + 4 > blob.len() {
+            break;
+        }
+        let key = String::from_utf8_lossy(&lcg_xor_bytes(&blob[off..off + klen])).to_string();
+        off += klen;
+        let vcnt = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if tag == 0 || tag == 3 {
+            for _ in 0..vcnt {
+                if off.saturating_add(2) > blob.len() {
+                    break;
+                }
+                let slen = u16::from_le_bytes(blob[off..off + 2].try_into().unwrap()) as usize;
+                off += 2;
+                if off.saturating_add(slen) > blob.len() {
+                    break;
+                }
+                off += slen;
+            }
+        } else if tag == 1 {
+            let mut vals = Vec::with_capacity(vcnt.min(1024));
+            for _ in 0..vcnt {
+                if off.saturating_add(8) > blob.len() {
+                    break;
+                }
+                vals.push(f64::from_le_bytes(blob[off..off + 8].try_into().unwrap()));
+                off += 8;
+            }
+            out.entry(key).or_insert_with(Vec::new).extend(vals);
+        } else if tag == 2 {
+            off = off.saturating_add(vcnt.saturating_mul(4));
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_nofs_hop_and_sr(x91_data: &[u8]) -> (usize, usize) {
+    let f64s = decode_feff_f64(x91_data);
+    if let Some(thop) = f64s.get("ac_thop") {
+        if thop.len() >= 2 && thop[0].is_finite() && thop[1].is_finite() {
+            let hop = (thop[0].round() as usize).clamp(64, 2048);
+            let sr = (thop[1].round() as usize).clamp(16000, 96000);
+            return (hop, sr);
+        }
+    }
+    (HOP_SAMPLES, SAMPLE_RATE)
+}
+
+fn discover_nofs_groups(cfg: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |g: &str| {
+        let t = g.trim();
+        if !t.is_empty() && t != "singing" && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    };
+    if let Some(ptg) = cfg.get("pt_group") {
+        for g in ptg {
+            push_unique(g);
+        }
+    }
+    if let Some(gpri) = cfg.get("group_priority") {
+        for g in gpri {
+            push_unique(g);
+        }
+    }
+    if let Some(gmap) = cfg.get("group_mapdir") {
+        // group_mapdir rows are flattened [label, dir, label, dir, ...]
+        for chunk in gmap.chunks(2) {
+            if chunk.len() == 2 {
+                push_unique(&chunk[1]);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(dg) = cfg.get("default_group") {
+            for g in dg {
+                push_unique(g);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("C4".to_string());
+    }
+    out
+}
+
 fn decode_txt_segments(blob: &[u8]) -> Vec<(f64, String)> {
     let mut segs = Vec::new();
     if blob.len() < 8 {
@@ -258,32 +365,63 @@ fn decode_bap5_tail(row: &[u8]) -> [f32; 5] {
     if !bmin.is_finite() || !bmax.is_finite() || bmax < bmin {
         return [0.05, 0.25, 0.60, 0.85, 0.96];
     }
+    let is_log_np = bmax <= 0.0 && bmin < -0.5;
     let mut out = [0.0f32; 5];
     for k in 0..5 {
         let u = row[off + 8 + k] as f32 / 255.0;
-        out[k] = (bmin + u * (bmax - bmin)).clamp(0.0, 1.0);
+        let v = bmin + u * (bmax - bmin);
+        out[k] = if is_log_np {
+            v.clamp(-14.0, 0.0).exp().clamp(0.0, 1.0)
+        } else {
+            v.clamp(0.0, 1.0)
+        };
     }
     out
 }
 
-fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTables, out_wav: &Path) -> Result<(), String> {
+#[inline]
+fn interp_bap5(bap5: &[f32; 5], norm_freq: f32) -> f32 {
+    // Smooth piecewise-linear interpolation across the 5 uniform band centers [0.1, 0.3, 0.5, 0.7, 0.9]
+    let pos = (norm_freq.clamp(0.0, 1.0) * 5.0 - 0.5).clamp(0.0, 4.0);
+    let idx = (pos.floor() as usize).min(3);
+    let frac = pos - idx as f32;
+    (bap5[idx] + (bap5[idx + 1] - bap5[idx]) * frac).clamp(0.0, 1.0)
+}
+
+fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTables, hop_samples: usize, sample_rate: usize, out_wav: &Path) -> Result<(), String> {
     let n_frames = item_offsets.len();
-    let total_samples = n_frames * HOP_SAMPLES;
+    let total_samples = n_frames * hop_samples;
+    let f_nyq = sample_rate as f32 * 0.5;
     let mut pcm = vec![0.0f32; total_samples];
 
-    // Full-bandwidth 16 kHz / 100-harmonic additive + bap5-shaped OLA IFFT noise vocoder
-    const MAX_H: usize = 100;
-    const NOISE_FFT: usize = 512;
-    let mut phase = [0.0f32; MAX_H];
+    // High-fidelity libllsm2 minimum-phase cepstral harmonic synthesis (up to 20 kHz / 180 harmonics)
+    // + 1024-pt OLA IFFT noise vocoder with smooth f0/phase/bap5 interpolation & voiced/unvoiced crossfade
+    const MAX_H: usize = 180;
+    const CEP_FFT: usize = 2048;
+    const NOISE_FFT: usize = 1024;
+
+    let mut phi0 = 0.0f64;
+    let mut prev_f0 = 220.0f32;
+    let mut prev_voiced = false;
+    let mut prev_nh = 0usize;
     let mut prev_amps = [0.0f32; MAX_H];
+    let mut prev_minphase = [0.0f32; MAX_H];
     let mut rng: u32 = 0x1234_5678;
 
     let mut planner = FftPlanner::<f32>::new();
-    let ifft = planner.plan_fft_inverse(NOISE_FFT);
+    let cep_ifft = planner.plan_fft_inverse(CEP_FFT);
+    let cep_fft = planner.plan_fft_forward(CEP_FFT);
+    let noise_ifft = planner.plan_fft_inverse(NOISE_FFT);
+
+    let mut cep_buf = vec![Complex::new(0.0f32, 0.0f32); CEP_FFT];
     let ola_win: Vec<f32> = (0..NOISE_FFT)
         .map(|i| 0.5 - 0.5 * (TAU * i as f32 / NOISE_FFT as f32).cos())
         .collect();
     let mut nbuf = vec![Complex::new(0.0f32, 0.0f32); NOISE_FFT];
+
+    // Precompute smooth 5-band noise scale (1024-pt OLA Hann normalized to hop_samples)
+    let ola_gain = (hop_samples as f32 / (0.375 * NOISE_FFT as f32)).sqrt();
+    let noise_scale = (0.22 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
     for (fi, &ioff) in item_offsets.iter().enumerate() {
         let p = ioff as usize;
@@ -307,8 +445,10 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
         };
         let bap5 = decode_bap5_tail(row);
 
-        // Reconstruct 1025-bin log-amplitude spectrum from spec64
+        // Reconstruct 1025-bin log-amplitude spectrum & exact causal minimum-phase vocal tract response
+        let mut log_mag1025 = [-14.0f32; 1025];
         let mut mag1025 = [0.0f32; 1025];
+        let mut max_mag = 0.0f32;
         for bin in 0..1025 {
             let mut lv = 0.0f32;
             for k in 0..64 {
@@ -317,76 +457,151 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
                     lv += sp64[k] * w;
                 }
             }
-            mag1025[bin] = lv.clamp(-14.0, 4.0).exp();
+            let log_v = lv.clamp(-14.0, 4.0);
+            log_mag1025[bin] = log_v;
+            let m = log_v.exp();
+            mag1025[bin] = m;
+            if m > max_mag {
+                max_mag = m;
+            }
+            cep_buf[bin] = Complex::new(log_v, 0.0);
+            if bin > 0 && bin < 1024 {
+                cep_buf[CEP_FFT - bin] = Complex::new(log_v, 0.0);
+            }
         }
 
-        let s0 = fi * HOP_SAMPLES;
-        let s1 = (s0 + HOP_SAMPLES).min(total_samples);
+        let s0 = fi * hop_samples;
+        let s1 = (s0 + hop_samples).min(total_samples);
+        let hop_len = (s1 - s0).max(1) as f32;
 
-        // 1. Harmonic component (up to 16 kHz, weighted by sqrt(1 - bap) with smooth hop ramp)
+        // Silence gate: keep true sil frames dead-quiet (below -72 dB)
+        let is_silent = max_mag < 2.5e-4;
+        let cur_voiced = voiced && !is_silent;
+
         let mut cur_amps = [0.0f32; MAX_H];
-        let nh = if voiced {
-            ((16000.0 / f0) as usize).clamp(1, MAX_H)
+        let mut cur_minphase = [0.0f32; MAX_H];
+        let nh = if cur_voiced {
+            (((f_nyq * 0.92).min(20000.0) / f0) as usize).clamp(1, MAX_H)
         } else {
             0
         };
-        if voiced {
-            let scale = (f0 * 4.0 / SAMPLE_RATE as f32).sqrt();
+
+        if cur_voiced {
+            // Causal real cepstrum -> exact Hilbert minimum phase in cep_buf[bin].im
+            cep_ifft.process(&mut cep_buf);
+            let inv_n = 1.0f32 / CEP_FFT as f32;
+            cep_buf[0] = Complex::new(cep_buf[0].re * inv_n, 0.0);
+            for q in 1..1024 {
+                cep_buf[q] = Complex::new(cep_buf[q].re * (2.0 * inv_n), 0.0);
+            }
+            cep_buf[1024] = Complex::new(cep_buf[1024].re * inv_n, 0.0);
+            for q in 1025..CEP_FFT {
+                cep_buf[q] = Complex::new(0.0, 0.0);
+            }
+            cep_fft.process(&mut cep_buf);
+
+            let scale = (f0 * 4.0 / sample_rate as f32).sqrt();
             for h in 0..nh {
                 let hz = (h + 1) as f32 * f0;
-                let bin = ((hz / F_NYQ) * 1024.0).round().clamp(0.0, 1024.0) as usize;
-                let band = ((bin * 5) / 1025).min(4);
-                let h_weight = (1.0 - bap5[band]).clamp(0.0, 1.0).sqrt();
-                cur_amps[h] = mag1025[bin] * scale * h_weight;
+                let fbin = ((hz / f_nyq) * 1024.0).clamp(0.0, 1023.999);
+                let b0 = fbin as usize;
+                let b1 = (b0 + 1).min(1024);
+                let frac = fbin - b0 as f32;
+                // Sub-bin log-magnitude & minimum-phase linear interpolation (zero zipper noise)
+                let lv = log_mag1025[b0] + (log_mag1025[b1] - log_mag1025[b0]) * frac;
+                let mp = cep_buf[b0].im + (cep_buf[b1].im - cep_buf[b0].im) * frac;
+                let bap = interp_bap5(&bap5, hz / f_nyq);
+                // Preserve crisp harmonic clarity on vowels (linear bap5 power split)
+                let h_weight = (1.0 - bap * bap).clamp(0.0, 1.0).sqrt();
+                cur_amps[h] = lv.exp() * scale * h_weight;
+                cur_minphase[h] = mp;
             }
         }
-        let hop_len = (s1 - s0).max(1) as f32;
-        for (idx, s) in (s0..s1).enumerate() {
-            let alpha = idx as f32 / hop_len;
-            let mut v = 0.0f32;
-            for h in 0..nh {
-                let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
-                phase[h] += TAU * ((h + 1) as f32 * f0) / SAMPLE_RATE as f32;
-                if phase[h] > TAU {
-                    phase[h] -= TAU;
+
+        // Smooth voiced<->unvoiced transitions & linear f0 glide across the 5 ms hop
+        let f0_start = if prev_voiced { prev_f0 } else { f0 };
+        let f0_end = if cur_voiced { f0 } else { f0_start };
+        if !prev_voiced && cur_voiced {
+            prev_minphase = cur_minphase;
+        }
+        let active_nh = nh.max(prev_nh);
+        if active_nh > 0 {
+            let sr_f64 = sample_rate as f64;
+            for (idx, s) in (s0..s1).enumerate() {
+                let alpha = idx as f32 / hop_len;
+                let f0_t = f0_start + (f0_end - f0_start) * alpha;
+                phi0 += std::f64::consts::TAU * (f0_t as f64) / sr_f64;
+                if phi0 > std::f64::consts::TAU {
+                    phi0 -= std::f64::consts::TAU;
                 }
-                v += amp * phase[h].sin();
+                let p0 = phi0 as f32;
+                let mut v = 0.0f32;
+                for h in 0..active_nh {
+                    let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
+                    if amp > 1e-7 {
+                        let mp = if cur_voiced {
+                            prev_minphase[h] + (cur_minphase[h] - prev_minphase[h]) * alpha
+                        } else {
+                            prev_minphase[h]
+                        };
+                        let ph = ((h + 1) as f32) * p0 + mp;
+                        v += amp * ph.cos();
+                    }
+                }
+                pcm[s] += v;
             }
-            pcm[s] += v;
         }
         prev_amps = cur_amps;
-
-        // 2. Spectrally-shaped aperiodic / consonant noise via 512-pt OLA IFFT
-        let n_half = NOISE_FFT / 2;
-        nbuf[0] = Complex::new(0.0, 0.0);
-        nbuf[n_half] = Complex::new(0.0, 0.0);
-        let noise_scale = 0.35 / (NOISE_FFT as f32).sqrt();
-        for b in 1..n_half {
-            let bin1025 = (b * 1024 / n_half).min(1024);
-            let band = ((bin1025 * 5) / 1025).min(4);
-            let a_weight = if voiced { bap5[band].sqrt() } else { 1.0 };
-            let mag = mag1025[bin1025] * a_weight * noise_scale;
-            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-            let ang = ((rng >> 16) as f32 / 65536.0) * TAU;
-            let c = Complex::new(mag * ang.cos(), mag * ang.sin());
-            nbuf[b] = c;
-            nbuf[NOISE_FFT - b] = c.conj();
+        if cur_voiced {
+            prev_minphase = cur_minphase;
+            prev_f0 = f0;
         }
-        ifft.process(&mut nbuf);
-        let center = s0 + HOP_SAMPLES / 2;
-        for i in 0..NOISE_FFT {
-            let pos = center as isize + i as isize - n_half as isize;
-            if pos >= 0 && (pos as usize) < total_samples {
-                pcm[pos as usize] += nbuf[i].re * ola_win[i];
+        prev_voiced = cur_voiced;
+        prev_nh = nh;
+
+        // 2. Spectrally-shaped aperiodic / consonant noise via 1024-pt OLA IFFT (43 Hz resolution)
+        if !is_silent {
+            let n_half = NOISE_FFT / 2;
+            nbuf[0] = Complex::new(0.0, 0.0);
+            nbuf[n_half] = Complex::new(0.0, 0.0);
+            for b in 1..n_half {
+                let norm_f = b as f32 / n_half as f32;
+                let fbin = (norm_f * 1024.0).clamp(0.0, 1023.999);
+                let b0 = fbin as usize;
+                let b1 = (b0 + 1).min(1024);
+                let frac = fbin - b0 as f32;
+                let m_spec = mag1025[b0] + (mag1025[b1] - mag1025[b0]) * frac;
+                let a_weight = if cur_voiced {
+                    let bap = interp_bap5(&bap5, norm_f);
+                    // Linear-power aperiodicity suppresses spurious hiss on clean vowels (-12 dB)
+                    // while keeping genuine breathiness and unvoiced consonants intact
+                    bap.powf(1.25)
+                } else {
+                    1.0
+                };
+                let mag = m_spec * a_weight * noise_scale;
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let ang = ((rng >> 16) as f32 / 65536.0) * TAU;
+                let c = Complex::new(mag * ang.cos(), mag * ang.sin());
+                nbuf[b] = c;
+                nbuf[NOISE_FFT - b] = c.conj();
+            }
+            noise_ifft.process(&mut nbuf);
+            let center = s0 + hop_samples / 2;
+            for i in 0..NOISE_FFT {
+                let pos = center as isize + i as isize - n_half as isize;
+                if pos >= 0 && (pos as usize) < total_samples {
+                    pcm[pos as usize] += nbuf[i].re * ola_win[i];
+                }
             }
         }
     }
 
     let peak = pcm.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-    let gain = if peak > 1e-4 { (0.75 / peak).min(4.0) } else { 1.0 };
+    let gain = if peak > 1e-4 { (0.82 / peak).min(4.0) } else { 1.0 };
     let spec = hound::WavSpec {
         channels: 1,
-        sample_rate: SAMPLE_RATE as u32,
+        sample_rate: sample_rate as u32,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
@@ -429,13 +644,8 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             .unwrap_or_else(|| {
                 nofs_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported_Voice".into())
             });
-        let groups: Vec<String> = cfg
-            .get("pt_group")
-            .cloned()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                cfg.get("default_group").cloned().unwrap_or_else(|| vec!["C4".into()])
-            });
+        let (hop_samples, sample_rate) = extract_nofs_hop_and_sr(&x91.data);
+        let groups: Vec<String> = discover_nofs_groups(&cfg);
 
         if let Err(e) = std::fs::create_dir_all(&out_dir) {
             let _ = tx.send(ImportEvent::Finished(Err(format!("Failed to create output folder: {e}"))));
@@ -453,7 +663,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             serde_json::to_string_pretty(&meta).unwrap_or_default(),
         );
 
-        let tables = CoderTables::new(F_NYQ as f64);
+        let tables = CoderTables::new(sample_rate as f64 * 0.5);
         let mut total_extracted = 0usize;
 
         for (gi, grp) in groups.iter().enumerate() {
@@ -490,7 +700,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                 let stem = sanitize_reclist_stem(&segs, ui_i);
                 let wav_p = g_dir.join(format!("{stem}.wav"));
                 let lab_p = g_dir.join(format!("{stem}.lab"));
-                if resynthesize_lcod_to_wav(&raw, &e_lcod.table_item_offsets, &tables, &wav_p).is_ok() {
+                if resynthesize_lcod_to_wav(&raw, &e_lcod.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok() {
                     let mut lab_lines = Vec::with_capacity(segs.len());
                     let mut t0 = 0.0f64;
                     for (t1, ph) in &segs {
@@ -700,22 +910,18 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
         .cloned()
         .unwrap_or_else(|| "japanese".into());
 
-    let group_names: Vec<String> = cfg
-        .get("pt_group")
-        .cloned()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            cfg.get("default_group")
-                .cloned()
-                .unwrap_or_else(|| vec!["C4".into()])
-        });
+    let (hop_samples, sample_rate) = entries
+        .get(&vec![0x91u8])
+        .map(|e| extract_nofs_hop_and_sr(&e.data))
+        .unwrap_or((HOP_SAMPLES, SAMPLE_RATE));
+    let group_names: Vec<String> = discover_nofs_groups(&cfg);
 
     if group_names.is_empty() {
         return Err("No voice groups found in .nofs archive.".into());
     }
 
     let mut groups_out = Vec::new();
-    let hop_sec = HOP_SAMPLES as f64 / SAMPLE_RATE as f64;
+    let hop_sec = hop_samples as f64 / sample_rate as f64;
 
     for gname in group_names {
         let mut phones: HashMap<String, Vec<StudioNofsFrame>> = HashMap::new();
