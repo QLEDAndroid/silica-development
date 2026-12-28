@@ -1897,17 +1897,17 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
                 ui.horizontal(|ui| {
-                    ui.label("Auto-Pitch:");
+                    ui.label("Auto-Pitch Tuning:");
                     let ap_label = match self.auto_pitch_mode {
-                        crate::r2_models::AutoPitchMode::Gen1 => "Gen-1 Exemplar (f0model)",
-                        crate::r2_models::AutoPitchMode::Gen3 => "Gen-3 WaveNet (f0model-g3)",
+                        crate::r2_models::AutoPitchMode::Gen1 => "Classic (Recommended)",
+                        crate::r2_models::AutoPitchMode::Gen3 => "Experimental (Gen-3)",
                         crate::r2_models::AutoPitchMode::Off => "Off",
                     };
                     egui::ComboBox::from_id_salt("auto_pitch_mode")
                         .selected_text(ap_label)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen1, "Gen-1 Exemplar (f0model)");
-                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen3, "Gen-3 WaveNet (f0model-g3)");
+                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen1, "Classic (Recommended)");
+                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen3, "Experimental (Gen-3)");
                             ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Off, "Off");
                         });
                 });

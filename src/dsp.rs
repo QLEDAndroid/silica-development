@@ -2666,7 +2666,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     writer.add_plaintext(b".language", work_proj.language.as_bytes().to_vec(), false);
     writer.add_plaintext(b".phoneset", work_proj.phoneset.as_bytes().to_vec(), false);
     writer.add_plaintext(b".groups", group_names.join(",").into_bytes(), false);
-    writer.add_plaintext(b"\x7f\x7f\x7f\x7f", vec![0xFFu8; 256], false);
+    writer.add_plaintext(b"\x7f\x7f\x7f\x7f", crate::nofs::build_silica_watermark(&cfg.voice_name, &work_proj.language, "1.5.0"), false);
 
     let inv = ude_phones_for_language(&work_proj.language);
     let mut cons_durs: Vec<f64> = ph_durs
@@ -2739,7 +2739,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
                 .iter()
                 .flat_map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.f0_track.clone()))
                 .collect();
-            let (f0_blob, ap_sum) = train_and_build_f0model_g3(&f0_tracks, &proj.manifest.language, &proj.manifest.phoneset);
+            let (f0_blob, ap_sum) = train_and_build_f0model_g3(&f0_tracks, &work_proj.language, &work_proj.phoneset);
             writer.add_plaintext(b"f0model-g3", f0_blob, false);
             log(format!(
                 "[Auto-Pitch] Trained Standard Gen-3 f0model-g3 (_fjvav0): {} syllables analyzed, MIDI {:.0}..{:.0}, vib ~{:.1} cents ({:.1} KB).",

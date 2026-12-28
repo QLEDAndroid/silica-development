@@ -1030,3 +1030,74 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         problems,
     })
 }
+
+/// Build a 256-byte hidden Silica Creator origin watermark stored inside `\x7f\x7f\x7f\x7f`.
+/// Masked with a deterministic keystream so it looks like a standard 256-byte signature blob
+/// while remaining 100% verifiable with `detect_silica_watermark`.
+pub fn build_silica_watermark(voice_name: &str, language: &str, silica_version: &str) -> Vec<u8> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut plain = vec![0u8; 256];
+    let msg = format!(
+        "SILICA1|Made with Silica Creator|ver={}|name={}|lang={}|ts={}",
+        silica_version,
+        voice_name.replace('|', "_"),
+        language.replace('|', "_"),
+        ts
+    );
+    let bytes = msg.as_bytes();
+    let copy_len = bytes.len().min(250);
+    plain[0..2].copy_from_slice(&(copy_len as u16).to_le_bytes());
+    plain[2..2 + copy_len].copy_from_slice(&bytes[..copy_len]);
+
+    // Deterministic FNV-1a 32-bit integrity checksum over plain[0..252]
+    let mut hash: u32 = 0x811C_9DC5;
+    for &b in &plain[0..252] {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    plain[252..256].copy_from_slice(&hash.to_le_bytes());
+
+    // Mask with deterministic LCG keystream so it looks like a standard 256-byte signature
+    let mut s: u32 = 0x511C_A150;
+    let mut masked = vec![0u8; 256];
+    for i in 0..256 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        masked[i] = plain[i] ^ ((s >> 16) as u8);
+    }
+    masked
+}
+
+/// Detect and decode a hidden Silica Creator watermark from a 256-byte `\x7f\x7f\x7f\x7f` blob.
+pub fn detect_silica_watermark(blob: &[u8]) -> Option<String> {
+    if blob.len() != 256 {
+        return None;
+    }
+    let mut s: u32 = 0x511C_A150;
+    let mut plain = vec![0u8; 256];
+    for i in 0..256 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        plain[i] = blob[i] ^ ((s >> 16) as u8);
+    }
+    let mut hash: u32 = 0x811C_9DC5;
+    for &b in &plain[0..252] {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let stored = u32::from_le_bytes(plain[252..256].try_into().ok()?);
+    if hash != stored {
+        return None;
+    }
+    let len = u16::from_le_bytes([plain[0], plain[1]]) as usize;
+    if len < 7 || len > 250 {
+        return None;
+    }
+    let text = std::str::from_utf8(&plain[2..2 + len]).ok()?;
+    if text.starts_with("SILICA1|") {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
