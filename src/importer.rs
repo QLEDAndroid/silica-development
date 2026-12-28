@@ -16,6 +16,7 @@ pub enum ImportEvent {
 struct ParsedNofsEntry {
     entry_type: u16,
     data: Vec<u8>,
+    col_desc: Vec<u8>,
     table_item_offsets: Vec<u64>,
 }
 
@@ -66,12 +67,18 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
                     ParsedNofsEntry {
                         entry_type: etype,
                         data: raw[dstart..dstart + dsz].to_vec(),
+                        col_desc: Vec::new(),
                         table_item_offsets: Vec::new(),
                     },
                 );
             }
         } else if etype == NOFS_TYPE_TABLE_HEADER && dstart + 8 <= raw.len() {
             let mut tpage = u64::from_le_bytes(raw[dstart..dstart + 8].try_into().unwrap());
+            let col_desc = if dsz > 8 && dstart.checked_add(dsz).map_or(false, |end| end <= raw.len()) {
+                raw[dstart + 8..dstart + dsz].to_vec()
+            } else {
+                Vec::new()
+            };
             let mut items = Vec::new();
             let mut tguard = 0usize;
             while tpage != 0 && (tpage as usize) + NOFS_PAGE_SIZE <= raw.len() && tguard < 4096 {
@@ -90,6 +97,7 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
                 ParsedNofsEntry {
                     entry_type: etype,
                     data: Vec::new(),
+                    col_desc,
                     table_item_offsets: items,
                 },
             );
@@ -383,6 +391,25 @@ fn lookup_unit_txt_and_lcod<'a>(
 
         if let (Some(e_txt), Some(e_lcod)) = (entries.get(&k_txt), entries.get(&k_lcod)) {
             return Some((e_txt, e_lcod));
+        }
+    }
+    None
+}
+
+fn lookup_unit_llsm<'a>(
+    grp: &str,
+    uname: &str,
+    entries: &'a HashMap<Vec<u8>, ParsedNofsEntry>,
+) -> Option<&'a ParsedNofsEntry> {
+    for (sep, dot) in [(0x82u8, 0x81u8), (b'/', b'.')] {
+        let mut k_llsm = grp.as_bytes().to_vec();
+        k_llsm.extend_from_slice(&[sep, 0xA2, sep]);
+        k_llsm.extend_from_slice(uname.as_bytes());
+        k_llsm.extend_from_slice(&[dot, b'l', b'l', b's', b'm']);
+        if let Some(e) = entries.get(&k_llsm) {
+            if !e.table_item_offsets.is_empty() {
+                return Some(e);
+            }
         }
     }
     None
@@ -776,6 +803,468 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
     Ok(())
 }
 
+
+struct LlsmColRanges {
+    vtl_min: f32,
+    vtl_max: f32,
+    f0_min: f32,
+    f0_max: f32,
+    rd_min: f32,
+    rd_max: f32,
+    ph_min: f32,
+    ph_max: f32,
+    n_psd: usize,
+}
+
+fn parse_llsm_col_ranges(col_desc: &[u8]) -> LlsmColRanges {
+    let mut r = LlsmColRanges {
+        vtl_min: 0.0,
+        vtl_max: 1000.0,
+        f0_min: 0.0,
+        f0_max: 1200.0,
+        rd_min: 0.0,
+        rd_max: 5.0,
+        ph_min: -std::f32::consts::PI,
+        ph_max: std::f32::consts::PI,
+        n_psd: 256,
+    };
+    if col_desc.len() < 4 {
+        return r;
+    }
+    let ncols = u32::from_le_bytes(col_desc[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    for c in 0..ncols.min(16) {
+        if off + 2 > col_desc.len() {
+            break;
+        }
+        let flag = col_desc[off];
+        let dtype = col_desc[off + 1];
+        off += 2;
+        if ((flag == 0x20 || flag == 0x22) && dtype == 0x11) || (flag == 0x30 && dtype == 0x12) {
+            if off + 8 > col_desc.len() {
+                break;
+            }
+            let lo = f32::from_le_bytes(col_desc[off..off + 4].try_into().unwrap());
+            let hi = f32::from_le_bytes(col_desc[off + 4..off + 8].try_into().unwrap());
+            off += 8;
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                match c {
+                    0 => { r.vtl_min = lo; r.vtl_max = hi; }
+                    3 => { r.f0_min = lo; r.f0_max = hi; }
+                    4 => { r.rd_min = lo; r.rd_max = hi; }
+                    5 => { r.ph_min = lo; r.ph_max = hi; }
+                    _ => {}
+                }
+            }
+        } else if flag == 0x33 {
+            if off + 4 > col_desc.len() {
+                break;
+            }
+            let flen = u32::from_le_bytes(col_desc[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if c == 6 && (16..=2048).contains(&flen) {
+                r.n_psd = flen;
+            }
+        }
+    }
+    r
+}
+
+fn decode_predictor8_vec(
+    buf: &[u8],
+    start: usize,
+    len: usize,
+    low: f32,
+    high: f32,
+) -> Option<(Vec<f32>, usize)> {
+    if len == 0 {
+        return Some((Vec::new(), start));
+    }
+    if len > 4096 || start + 2 > buf.len() {
+        return None;
+    }
+    let mut pos = start;
+    let mut codes = vec![0u16; len];
+    codes[0] = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+    pos += 2;
+    let n_groups = (len + 7) / 8;
+    let mut tags = 0u8;
+    for group in 0..n_groups {
+        if group % 2 == 0 {
+            if pos >= buf.len() {
+                return None;
+            }
+            tags = buf[pos];
+            pos += 1;
+        }
+        let width = if group % 2 == 0 { tags >> 4 } else { tags & 0x0F } as usize;
+        if width > 8 || pos + width > buf.len() {
+            return None;
+        }
+        let packed = &buf[pos..pos + width];
+        pos += width;
+        for lane in 0..8usize {
+            let i = group * 8 + lane;
+            if i >= len {
+                break;
+            }
+            let mut code = 0i32;
+            for bit in 0..width {
+                let bit_idx = lane * width + bit;
+                code = (code << 1) | (((packed[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) as i32);
+            }
+            codes[i] = if width == 8 {
+                code as u16
+            } else {
+                let a = (codes[i.saturating_sub(1)] as f32) * f32::from_bits(0x3FD3_3333);
+                let b = (codes[i.saturating_sub(2)] as f32) * f32::from_bits(0x3F26_6666);
+                let residual = (code >> 1) ^ -(code & 1);
+                ((a - b).round() as i32).wrapping_add(residual) as u16
+            };
+        }
+    }
+    let delta = high - low;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = ((codes[i] as f32) * f32::from_bits(0x3B80_8081)) * delta + low;
+        out.push(if v.is_finite() { v } else { low });
+    }
+    Some((out, pos))
+}
+
+/// Direct High-Definition LLSM resynthesizer: decodes full 10-column `.llsm` vocal tract
+/// magnitude (`vtMagnitude[3*nhar]`), true harmonic phase (`vsPhase[nhar]`), LF glottal +
+/// lip radiation physics, and 256-bin noise PSD directly from `.nofs` archives.
+fn resynthesize_llsm_to_wav(
+    raw: &[u8],
+    col_desc: &[u8],
+    item_offsets: &[u64],
+    tables: &CoderTables,
+    hop_samples: usize,
+    sample_rate: usize,
+    out_wav: &Path,
+) -> Result<(), String> {
+    let n_frames = item_offsets.len();
+    if n_frames == 0 {
+        return Err("Empty LLSM table".into());
+    }
+    let ranges = parse_llsm_col_ranges(col_desc);
+    let total_samples = n_frames * hop_samples;
+    let f_nyq = sample_rate as f32 * 0.5;
+    let mut pcm = vec![0.0f32; total_samples];
+
+    const MAX_H: usize = 180;
+    const CEP_FFT: usize = 2048;
+    const NOISE_FFT: usize = 1024;
+    const DB_TO_NP: f32 = std::f32::consts::LN_10 / 20.0;
+
+    let mut phi0 = 0.0f64;
+    let mut prev_f0 = 220.0f32;
+    let mut prev_voiced = false;
+    let mut prev_nh = 0usize;
+    let mut prev_amps = [0.0f32; MAX_H];
+    let mut prev_phase = [0.0f32; MAX_H];
+    let mut rng: u32 = 0x1234_5678;
+    let mut decoded_frames = 0usize;
+
+    let mut planner = FftPlanner::<f32>::new();
+    let cep_ifft = planner.plan_fft_inverse(CEP_FFT);
+    let cep_fft = planner.plan_fft_forward(CEP_FFT);
+    let noise_ifft = planner.plan_fft_inverse(NOISE_FFT);
+
+    let mut cep_buf = vec![Complex::new(0.0f32, 0.0f32); CEP_FFT];
+    let ola_win: Vec<f32> = (0..NOISE_FFT)
+        .map(|i| 0.5 - 0.5 * (TAU * i as f32 / NOISE_FFT as f32).cos())
+        .collect();
+    let mut nbuf = vec![Complex::new(0.0f32, 0.0f32); NOISE_FFT];
+
+    let ola_gain = (hop_samples as f32 / (0.375 * NOISE_FFT as f32)).sqrt();
+    let voiced_noise_scale = (0.46 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let unvoiced_noise_scale = (0.76 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+
+    for (fi, &ioff) in item_offsets.iter().enumerate() {
+        let p = ioff as usize;
+        if p + 10 > raw.len() {
+            continue;
+        }
+        let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+        if blk < 16 || p + blk > raw.len() {
+            continue;
+        }
+        let row = &raw[p + 6..p + blk - 4];
+        if row.len() < 12 {
+            continue;
+        }
+
+        let mut pos = 0usize;
+        // Col 0: optional vtl_step (u8 present + u16)
+        if pos >= row.len() { continue; }
+        let has_vtl = row[pos] != 0;
+        pos += 1;
+        let mut vtl_step = 0.0f32;
+        if has_vtl {
+            if pos + 2 > row.len() { continue; }
+            let u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
+            vtl_step = ranges.vtl_min + u * (ranges.vtl_max - ranges.vtl_min);
+            pos += 2;
+        }
+
+        // Col 1: optional vtMagnitude[3*nhar] in dB (u8 present + i32 len + f32 vmin + f32 vmax + ar2)
+        if pos >= row.len() { continue; }
+        let has_vt = row[pos] != 0;
+        pos += 1;
+        let vt_db: Vec<f32> = if has_vt {
+            if pos + 12 > row.len() { continue; }
+            let vt_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+            let vmin = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
+            let vmax = f32::from_le_bytes(row[pos + 8..pos + 12].try_into().unwrap());
+            pos += 12;
+            if vt_len <= 0 || vt_len > 2048 || !vmin.is_finite() || !vmax.is_finite() {
+                continue;
+            }
+            let Some((v, np)) = decode_predictor8_vec(row, pos, vt_len as usize, vmin, vmax) else {
+                continue;
+            };
+            pos = np;
+            v
+        } else {
+            Vec::new()
+        };
+
+        // Col 2: optional unused scalar (u8 present + u16)
+        if pos >= row.len() { continue; }
+        let has_c2 = row[pos] != 0;
+        pos += 1;
+        if has_c2 {
+            if pos + 2 > row.len() { continue; }
+            pos += 2;
+        }
+
+        // Col 3 (f0) & Col 4 (rd)
+        if pos + 4 > row.len() { continue; }
+        let f0_u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
+        let f0 = ranges.f0_min + f0_u * (ranges.f0_max - ranges.f0_min);
+        let rd_u = u16::from_le_bytes([row[pos + 2], row[pos + 3]]) as f32 / 65535.0;
+        let rd = (ranges.rd_min + rd_u * (ranges.rd_max - ranges.rd_min)).clamp(0.05, 2.95);
+        pos += 4;
+
+        // Col 5: optional vsPhase[nhar] (u8 present + i32 len + u8[nhar])
+        if pos >= row.len() { continue; }
+        let has_ph = row[pos] != 0;
+        pos += 1;
+        let mut vs_phase: Vec<f32> = Vec::new();
+        if has_ph {
+            if pos + 4 > row.len() { continue; }
+            let ph_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if ph_len < 0 || ph_len > 1024 || pos + (ph_len as usize) > row.len() {
+                continue;
+            }
+            let ph_n = ph_len as usize;
+            vs_phase.reserve(ph_n);
+            let span = ranges.ph_max - ranges.ph_min;
+            for i in 0..ph_n {
+                vs_phase.push(ranges.ph_min + (row[pos + i] as f32 / 255.0) * span);
+            }
+            pos += ph_n;
+        }
+
+        // Col 6: always-present noise_psd[n_psd] in dB (f32 pmin + f32 pmax + ar2)
+        let noise_psd_db: Vec<f32> = if pos + 8 <= row.len() {
+            let pmin = f32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+            let pmax = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
+            pos += 8;
+            if pmin.is_finite() && pmax.is_finite() {
+                decode_predictor8_vec(row, pos, ranges.n_psd, pmin, pmax)
+                    .map(|(v, _)| v)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        decoded_frames += 1;
+        let s0 = fi * hop_samples;
+        let s1 = (s0 + hop_samples).min(total_samples);
+        let hop_len = (s1 - s0).max(1) as f32;
+
+        let cur_voiced = f0 > 45.0 && f0 < 1500.0 && !vt_db.is_empty();
+        let mut cur_amps = [0.0f32; MAX_H];
+        let mut cur_phase = [0.0f32; MAX_H];
+        let mut nh = 0usize;
+
+        if cur_voiced {
+            let step = if vtl_step > 5.0 && vtl_step < 1000.0 {
+                vtl_step
+            } else {
+                f0 / 3.0
+            };
+            let max_vt_hz = (vt_db.len() as f32) * step;
+            nh = (((f_nyq * 0.96).min(max_vt_hz + step * 0.5) / f0).floor() as usize).clamp(1, MAX_H);
+
+            // Compute exact causal minimum phase of the high-definition vocal tract magnitude
+            let vt_last = (vt_db.len() - 1) as f32;
+            for bin in 0..1025 {
+                let hz = (bin as f32 / 1024.0) * f_nyq;
+                let fidx = ((hz / step) - 1.0).clamp(0.0, vt_last);
+                let i0 = fidx as usize;
+                let i1 = (i0 + 1).min(vt_db.len() - 1);
+                let frac = fidx - i0 as f32;
+                let db = vt_db[i0] + (vt_db[i1] - vt_db[i0]) * frac;
+                let log_np = (db * DB_TO_NP).clamp(-14.0, 5.0);
+                cep_buf[bin] = Complex::new(log_np, 0.0);
+                if bin > 0 && bin < 1024 {
+                    cep_buf[CEP_FFT - bin] = Complex::new(log_np, 0.0);
+                }
+            }
+            cep_ifft.process(&mut cep_buf);
+            let inv_n = 1.0f32 / CEP_FFT as f32;
+            cep_buf[0] = Complex::new(cep_buf[0].re * inv_n, 0.0);
+            for q in 1..1024 {
+                cep_buf[q] = Complex::new(cep_buf[q].re * (2.0 * inv_n), 0.0);
+            }
+            cep_buf[1024] = Complex::new(cep_buf[1024].re * inv_n, 0.0);
+            for q in 1025..CEP_FFT {
+                cep_buf[q] = Complex::new(0.0, 0.0);
+            }
+            cep_fft.process(&mut cep_buf);
+
+            for h in 0..nh {
+                let k = (h + 1) as f32;
+                let hz = k * f0;
+                let fidx = ((hz / step) - 1.0).clamp(0.0, vt_last);
+                let i0 = fidx as usize;
+                let i1 = (i0 + 1).min(vt_db.len() - 1);
+                let frac = fidx - i0 as f32;
+                let db = vt_db[i0] + (vt_db[i1] - vt_db[i0]) * frac;
+                let vt_lin = 10.0f32.powf((db.clamp(-96.0, 36.0)) * 0.05);
+                let g_lf = tables.eval_lf_mag(rd, k);
+                let lip = tables.eval_lip_mag(hz);
+                cur_amps[h] = vt_lin * g_lf * lip;
+
+                let fbin = ((hz / f_nyq) * 1024.0).clamp(0.0, 1023.999);
+                let b0 = fbin as usize;
+                let b1 = (b0 + 1).min(1024);
+                let bfrac = fbin - b0 as f32;
+                let vt_mp = cep_buf[b0].im + (cep_buf[b1].im - cep_buf[b0].im) * bfrac;
+                let src_ph = if h < vs_phase.len() {
+                    vs_phase[h]
+                } else {
+                    tables.eval_lf_phase(rd, k)
+                };
+                cur_phase[h] = vt_mp + src_ph;
+            }
+        }
+
+        let f0_start = if prev_voiced { prev_f0 } else { f0 };
+        let f0_end = if cur_voiced { f0 } else { f0_start };
+        if !prev_voiced && cur_voiced {
+            prev_phase = cur_phase;
+        } else if cur_voiced && nh > prev_nh {
+            for h in prev_nh..nh {
+                prev_phase[h] = cur_phase[h];
+            }
+        }
+        let active_nh = nh.max(prev_nh);
+        if active_nh > 0 {
+            let sr_f64 = sample_rate as f64;
+            for (idx, s) in (s0..s1).enumerate() {
+                let alpha = idx as f32 / hop_len;
+                let f0_t = f0_start + (f0_end - f0_start) * alpha;
+                phi0 += std::f64::consts::TAU * (f0_t as f64) / sr_f64;
+                if phi0 > std::f64::consts::TAU {
+                    phi0 -= std::f64::consts::TAU;
+                }
+                let p0 = phi0 as f32;
+                let mut v = 0.0f32;
+                for h in 0..active_nh {
+                    let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
+                    if amp > 1e-7 {
+                        let ph_h = if cur_voiced {
+                            prev_phase[h] + (cur_phase[h] - prev_phase[h]) * alpha
+                        } else {
+                            prev_phase[h]
+                        };
+                        v += amp * (((h + 1) as f32) * p0 + ph_h).cos();
+                    }
+                }
+                pcm[s] += v;
+            }
+        }
+        prev_amps = cur_amps;
+        if cur_voiced {
+            prev_phase = cur_phase;
+            prev_f0 = f0;
+        }
+        prev_voiced = cur_voiced;
+        prev_nh = nh;
+
+        // Aperiodic / noise component directly from 256-bin noise_psd_db
+        if !noise_psd_db.is_empty() {
+            let max_ndb = noise_psd_db.iter().copied().fold(-120.0f32, f32::max);
+            if cur_voiced || max_ndb > -86.0 {
+                let n_half = NOISE_FFT / 2;
+                let psd_last = (noise_psd_db.len() - 1) as f32;
+                let n_sc = if cur_voiced { voiced_noise_scale } else { unvoiced_noise_scale };
+                nbuf[0] = Complex::new(0.0, 0.0);
+                nbuf[n_half] = Complex::new(0.0, 0.0);
+                for b in 1..n_half {
+                    let norm_f = b as f32 / n_half as f32;
+                    let fidx = (norm_f * psd_last).clamp(0.0, psd_last);
+                    let i0 = fidx as usize;
+                    let i1 = (i0 + 1).min(noise_psd_db.len() - 1);
+                    let frac = fidx - i0 as f32;
+                    let ndb = (noise_psd_db[i0] + (noise_psd_db[i1] - noise_psd_db[i0]) * frac).clamp(-120.0, 24.0);
+                    let mut m_noise = 10.0f32.powf(ndb * 0.05);
+                    if cur_voiced {
+                        let hz = norm_f * f_nyq;
+                        let hp = ((hz - 500.0) / 1500.0).clamp(0.0, 1.0);
+                        m_noise *= hp;
+                    }
+                    let mag = m_noise * n_sc;
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let ang = ((rng >> 16) as f32 / 65536.0) * TAU;
+                    let c = Complex::new(mag * ang.cos(), mag * ang.sin());
+                    nbuf[b] = c;
+                    nbuf[NOISE_FFT - b] = c.conj();
+                }
+                noise_ifft.process(&mut nbuf);
+                let center = s0 + hop_samples / 2;
+                for i in 0..NOISE_FFT {
+                    let pos_i = center as isize + i as isize - n_half as isize;
+                    if pos_i >= 0 && (pos_i as usize) < total_samples {
+                        pcm[pos_i as usize] += nbuf[i].re * ola_win[i];
+                    }
+                }
+            }
+        }
+    }
+
+    if decoded_frames == 0 {
+        return Err("No decodable LLSM frames".into());
+    }
+    let peak = pcm.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if peak < 1e-6 {
+        return Err("Silent LLSM output".into());
+    }
+    let gain = (0.82 / peak).min(4.0);
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sample_rate as u32,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(out_wav, spec).map_err(|e| format!("WAV write error: {e}"))?;
+    for v in pcm {
+        let q = (v * gain * 32767.0).clamp(-32767.0, 32767.0) as i16;
+        w.write_sample(q).map_err(|e| e.to_string())?;
+    }
+    w.finalize().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<ImportEvent>) {
     std::thread::spawn(move || {
         let _ = tx.send(ImportEvent::Log(format!("Reading {} ...", nofs_path.display())));
@@ -873,6 +1362,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
 
         let tables = CoderTables::new(sample_rate as f64 * 0.5);
         let mut total_extracted = 0usize;
+        let mut llsm_extracted = 0usize;
 
         for (gi, grp) in groups.iter().enumerate() {
             let g_dir = out_dir.join(grp);
@@ -893,7 +1383,12 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                 let stem = sanitize_reclist_stem(&segs, ui_i);
                 let wav_p = g_dir.join(format!("{stem}.wav"));
                 let lab_p = g_dir.join(format!("{stem}.lab"));
-                if resynthesize_lcod_to_wav(&raw, &e_lcod.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok() {
+                let used_llsm = lookup_unit_llsm(grp, uname, &entries).map_or(false, |e_llsm| {
+                    resynthesize_llsm_to_wav(&raw, &e_llsm.col_desc, &e_llsm.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok()
+                });
+                let ok_wav = used_llsm
+                    || resynthesize_lcod_to_wav(&raw, &e_lcod.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok();
+                if ok_wav {
                     let mut lab_lines = Vec::with_capacity(segs.len());
                     let mut t0 = 0.0f64;
                     for (t1, ph) in &segs {
@@ -904,6 +1399,9 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                     }
                     let _ = std::fs::write(&lab_p, lab_lines.join("\n") + "\n");
                     total_extracted += 1;
+                    if used_llsm {
+                        llsm_extracted += 1;
+                    }
                 }
                 if ui_i % 25 == 0 {
                     let frac = (gi as f32 + (ui_i as f32 / unit_names.len().max(1) as f32)) / groups.len().max(1) as f32;
@@ -912,7 +1410,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             }
         }
         let _ = tx.send(ImportEvent::Log(format!(
-            "Imported {total_extracted} editable take(s) across {} group(s) -> {}",
+            "Imported {total_extracted} editable take(s) ({llsm_extracted} High-Definition) across {} group(s) -> {}",
             groups.len(),
             out_dir.display()
         )));

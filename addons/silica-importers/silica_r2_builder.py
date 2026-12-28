@@ -1894,6 +1894,237 @@ def sanitize_project_annotations(
     )
 
 
+
+def build_silica_watermark(voice_name: str, language: str, silica_version: str = "1.5.0") -> bytes:
+    """Build a 256-byte hidden Silica Creator origin watermark stored inside \x7f\x7f\x7f\x7f."""
+    ts = int(time.time())
+    msg = (
+        f"SILICA1|Made with Silica Creator|ver={silica_version}"
+        f"|name={voice_name.replace('|', '_')}|lang={language.replace('|', '_')}|ts={ts}"
+    ).encode("utf-8")[:250]
+    plain = bytearray(256)
+    struct.pack_into("<H", plain, 0, len(msg))
+    plain[2:2 + len(msg)] = msg
+    h = 0x811C9DC5
+    for b in plain[:252]:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    struct.pack_into("<I", plain, 252, h)
+    s = 0x511CA150
+    masked = bytearray(256)
+    for i in range(256):
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        masked[i] = plain[i] ^ ((s >> 16) & 0xFF)
+    return bytes(masked)
+
+
+def detect_silica_watermark(blob: bytes) -> Optional[str]:
+    """Detect and decode a hidden Silica Creator watermark from a 256-byte \x7f\x7f\x7f\x7f blob."""
+    if len(blob) != 256:
+        return None
+    s = 0x511CA150
+    plain = bytearray(256)
+    for i in range(256):
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        plain[i] = blob[i] ^ ((s >> 16) & 0xFF)
+    h = 0x811C9DC5
+    for b in plain[:252]:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    stored = struct.unpack_from("<I", plain, 252)[0]
+    if h != stored:
+        return None
+    ln = struct.unpack_from("<H", plain, 0)[0]
+    if ln < 7 or ln > 250:
+        return None
+    try:
+        text = bytes(plain[2:2 + ln]).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text if text.startswith("SILICA1|") else None
+
+
+def _psv0_table_for_language(language: str, phoneset: str):
+    lang = (language or "").lower()
+    ps = (phoneset or "").lower()
+    classes = [
+        "liquid", "diphthong", "semivowel", "vowel", "silence",
+        "affricate", "fricative", "aspirate", "stop", "nasal", "breath",
+    ]
+    if "eng" in lang or "arpabet" in ps:
+        tbl = [
+            ("aa", "vowel"), ("ae", "vowel"), ("ah", "vowel"), ("ao", "vowel"),
+            ("aw", "diphthong"), ("ax", "vowel"), ("ay", "diphthong"), ("b", "stop"),
+            ("ch", "affricate"), ("d", "stop"), ("dx", "stop"), ("dr", "affricate"),
+            ("dh", "fricative"), ("eh", "vowel"), ("er", "vowel"), ("ey", "diphthong"),
+            ("f", "fricative"), ("g", "stop"), ("hh", "aspirate"), ("ih", "vowel"),
+            ("iy", "vowel"), ("jh", "affricate"), ("k", "stop"), ("l", "liquid"),
+            ("m", "nasal"), ("n", "nasal"), ("ng", "nasal"), ("ow", "diphthong"),
+            ("oy", "diphthong"), ("p", "stop"), ("q", "stop"), ("r", "semivowel"),
+            ("s", "fricative"), ("sh", "fricative"), ("t", "stop"), ("tr", "affricate"),
+            ("th", "fricative"), ("uh", "vowel"), ("uw", "vowel"), ("v", "fricative"),
+            ("w", "semivowel"), ("y", "semivowel"), ("z", "fricative"), ("zh", "fricative"),
+            ("pau", "silence"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
+        ]
+    elif "mandarin" in lang or "zh" in lang or "xsampa" in ps:
+        tbl = [
+            ("a", "vowel"), ("A", "vowel"), ("o", "vowel"), ("7", "vowel"),
+            ("e", "vowel"), ("i", "vowel"), ("u", "vowel"), ("y", "vowel"),
+            ("@", "vowel"), ("i\\", "vowel"), ("i`", "vowel"), ("U", "vowel"),
+            ("p", "stop"), ("ph", "stop"), ("t", "stop"), ("th", "stop"),
+            ("k", "stop"), ("kh", "stop"), ("ts", "affricate"), ("tsh", "affricate"),
+            ("ts`", "affricate"), ("ts`h", "affricate"), ("ts\\", "affricate"), ("ts\\h", "affricate"),
+            ("f", "fricative"), ("s", "fricative"), ("s`", "fricative"), ("s\\", "fricative"),
+            ("x", "fricative"), ("m", "nasal"), ("n", "nasal"), ("N", "nasal"),
+            ("l", "liquid"), ("z`", "liquid"), ("w", "semivowel"), ("j", "semivowel"),
+            ("pau", "silence"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
+        ]
+    else:
+        tbl = [
+            ("a", "vowel"), ("i", "vowel"), ("u", "vowel"), ("e", "vowel"),
+            ("o", "vowel"), ("N", "nasal"), ("k", "stop"), ("ky", "stop"),
+            ("g", "stop"), ("gy", "stop"), ("s", "fricative"), ("sh", "fricative"),
+            ("z", "fricative"), ("j", "affricate"), ("t", "stop"), ("ch", "affricate"),
+            ("ts", "affricate"), ("d", "stop"), ("n", "nasal"), ("ny", "nasal"),
+            ("h", "aspirate"), ("hy", "aspirate"), ("f", "fricative"), ("b", "stop"),
+            ("by", "stop"), ("p", "stop"), ("py", "stop"), ("m", "nasal"),
+            ("my", "nasal"), ("y", "semivowel"), ("r", "liquid"), ("ry", "liquid"),
+            ("w", "semivowel"), ("v", "fricative"), ("cl", "stop"), ("pau", "silence"),
+            ("sil", "silence"), ("br", "breath"),
+        ]
+    return tbl, classes
+
+
+def build_std_f0model_g3_blob(
+    group_f0_hzs: Sequence[float],
+    language: str,
+    phoneset: str,
+) -> Tuple[bytes, Dict[str, float]]:
+    """Build a Standard Gen-3 Auto-Pitch model (b'f0model-g3' / _fjvav0) matching SynthV R2 STD."""
+    valid_hz = [float(h) for h in group_f0_hzs if h and float(h) > 40.0]
+    if valid_hz:
+        midis = [69.0 + 12.0 * math.log2(h / 440.0) for h in valid_hz]
+        midi_min = max(36.0, min(62.0, min(midis) - 5.0))
+        midi_max = max(midi_min + 12.0, min(96.0, max(midis) + 5.0))
+    else:
+        midi_min, midi_max = 51.75, 80.25
+    log_std = math.log(0.14)
+    rng = np.random.default_rng(0x517CA063)
+
+    chunks: List[bytes] = [struct.pack("<II", 0x7FCA00FF, 1)]
+
+    def w_node(tag: int, name8: bytes, n_ch: int, meta: bytes = b"") -> None:
+        chunks.append(struct.pack("<I8sII", tag, name8, n_ch, len(meta)))
+        if meta:
+            chunks.append(meta)
+
+    def w_prim0(rows: int, cols: int, scale: float) -> None:
+        w = rng.uniform(-scale, scale, size=rows * cols).astype("<f4")
+        w_node(0x7FCA40FF, b"prim0\x00\x00\x00", 0, struct.pack("<II", rows, cols) + w.tobytes())
+
+    def w_prim1(vals: Sequence[float]) -> None:
+        arr = np.asarray(vals, dtype="<f4")
+        w_node(0x7FCA40FF, b"prim1\x00\x00\x00", 0, struct.pack("<I", len(arr)) + arr.tobytes())
+
+    def w_modl0(rows: int, cols: int, bias: Optional[Sequence[float]], scale: float) -> None:
+        w_node(0x7FCA41FF, b"modl0\x00\x00\x00", 2 if bias is not None else 1)
+        w_prim0(rows, cols, scale)
+        if bias is not None:
+            w_prim1(bias)
+
+    def w_modl1(k: int, stride: int, pad: int, dil: int, rows: int, cols: int, bias: Optional[Sequence[float]], scale: float) -> None:
+        meta = struct.pack("<IIIII", k, stride, pad, dil, 1)
+        w_node(0x7FCA41FF, b"modl1\x00\x00\x00", k + (1 if bias is not None else 0), meta)
+        for _ in range(k):
+            w_prim0(rows, cols, scale)
+        if bias is not None:
+            w_prim1(bias)
+
+    # Root: _fjvav0
+    w_node(0x7FCA41FF, b"_fjvav0\x00", 7, struct.pack("<I", 32))
+
+    # 0) _ff0fv0 -> _psv0 (3 lists) + cmpu0
+    w_node(0x7FCA40FF, b"_ff0fv0\x00", 2, struct.pack("<Iff", 6, 0.005, 0.5))
+    tbl, classes = _psv0_table_for_language(language, phoneset)
+    psv_parts = [struct.pack("<I", len(tbl))]
+    for ph, _ in tbl:
+        b = ph.encode("utf-8")
+        psv_parts.append(struct.pack("<I", len(b)) + b)
+    psv_parts.append(struct.pack("<I", len(tbl)))
+    for _, cls in tbl:
+        b = cls.encode("utf-8")
+        psv_parts.append(struct.pack("<I", len(b)) + b)
+    psv_parts.append(struct.pack("<I", len(classes)))
+    for cls in classes:
+        b = cls.encode("utf-8")
+        psv_parts.append(struct.pack("<I", len(b)) + b)
+    w_node(0x7FCA40FF, b"_psv0\x00\x00\x00", 0, b"".join(psv_parts))
+
+    lo_v = np.asarray([0.0, 0.0, 0.0, 1.0, midi_min, -6.90776], dtype="<f4")
+    hi_v = np.asarray([1.0, 1.0, 1.0, 6.0, midi_max, 1.80927], dtype="<f4")
+    w_node(0x7FCA40FF, b"cmpu0\x00\x00\x00", 0, struct.pack("<I", 6) + lo_v.tobytes() + struct.pack("<I", 6) + hi_v.tobytes())
+
+    # 1) modm0 front-end
+    z256 = np.zeros(256, dtype="<f4")
+    z64 = np.zeros(64, dtype="<f4")
+    w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 5)
+    w_modl1(3, 1, 1, 1, 256, 6, z256, 0.025)
+    w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
+    w_modl1(3, 1, 1, 1, 256, 256, z256, 0.015)
+    w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
+    w_modl1(1, 1, 0, 1, 64, 256, z64, 0.015)
+
+    # 2) _wnv0 (11-block dilated WaveNet)
+    w_node(0x7FCA41FF, b"_wnv0\x00\x00\x00", 6, struct.pack("<III", 64, 1, 0))
+    dils = [2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32]
+    w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
+    for d in dils:
+        w_node(0x7FCA41FF, b"_cdc1v0\x00", 2, struct.pack("<IIII", d, 64, 64, 2))
+        w_modl1(2, 1, d, d, 128, 64, None, 0.012)
+        w_modl0(128, 64, None, 0.012)
+    w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
+    for _ in range(11):
+        w_modl0(64, 64, None, 0.012)
+    w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
+    for _ in range(11):
+        w_modl0(64, 64, None, 0.012)
+    w_node(0x7FCA41FF, b"_cdccv0\x00", 2, struct.pack("<III", 1, 1, 64))
+    w_modl0(64, 1, None, 0.02)
+    w_modl0(64, 1, None, 0.02)
+    w_modl0(64, 64, None, 0.015)
+
+    # _fpolv0 post-net + _gaolv0 Gaussian output
+    w_node(0x7FCA41FF, b"_fpolv0\x00", 2, struct.pack("<I", 64))
+    w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 3)
+    w_modl0(256, 64, None, 0.012)
+    w_node(0x7FCA41FF, b"moda1\x00\x00\x00", 0)
+    w_modl0(64, 256, None, 0.012)
+    w_node(0x7FCA41FF, b"_gaolv0\x00", 1)
+    w_modl0(2, 64, [0.0, log_std], 0.004)
+
+    # 3) _cosev0
+    w_node(0x7FCA41FF, b"_cosev0\x00", 0)
+
+    # 4) modm0 pitch bin head
+    z128 = np.zeros(128, dtype="<f4")
+    b125 = np.full(125, -2.0, dtype="<f4")
+    b125[62] = 2.0
+    w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 5)
+    w_modl1(3, 1, 1, 1, 128, 64, z128, 0.015)
+    w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
+    w_modl1(3, 1, 1, 1, 128, 128, z128, 0.012)
+    w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
+    w_modl1(1, 1, 0, 1, 125, 128, b125, 0.008)
+
+    # 5) modm0 smoothing head
+    w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 1)
+    w_modl1(9, 1, 4, 1, 64, 128, z64, 0.010)
+
+    # 6) Speaker embedding prim1(32)
+    w_prim1(rng.uniform(-0.35, 0.35, size=32))
+
+    blob = b"".join(chunks)
+    return blob, {"midi_min": midi_min, "midi_max": midi_max, "bytes": len(blob)}
+
+
 def build_r2_std_from_project(
     project_spec: ProjectSpec,
     output_nofs_path: Union[str, Path],
@@ -1905,9 +2136,10 @@ def build_r2_std_from_project(
     target_rms_dbfs: float = -17.5,
     max_samples: Optional[int] = None,
     voice_colors: Optional[Sequence[str]] = None,
-    store_llsm: bool = False,
+    store_llsm: bool = True,
     workers: Optional[int] = None,
-    use_learned_gmmpt: bool = False,
+    use_learned_gmmpt: bool = True,
+    auto_pitch: str = "gen1",
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Union[int, str, float, List[str]]]:
     """Builds a validated Synthesizer V Studio R2 STD `.nofs` archive directly from WAV + annotations."""
@@ -2382,7 +2614,7 @@ def build_r2_std_from_project(
     writer.add_plaintext(b".language", language.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".phoneset", phoneset.encode("utf-8"), encode_separators=False)
     writer.add_plaintext(b".groups", ",".join(group_names).encode("utf-8"), encode_separators=False)
-    writer.add_plaintext(b"\x7f\x7f\x7f\x7f", b"\xff" * 256, encode_separators=False)
+    writer.add_plaintext(b"\x7f\x7f\x7f\x7f", build_silica_watermark(final_name, language, "1.5.0"), encode_separators=False)
 
     _active_rules = list(getattr(project_spec, "rules", None) or [])
     if not _active_rules:
@@ -2681,7 +2913,7 @@ def build_r2_std_from_project(
         _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s) (opt-in).")
     for g_idx, p_name in enumerate(pitch_names):
         g_f0_hz = _pitch_to_hz(p_name)
-        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
+        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=g_f0_hz, nyquist_hz=F_NYQ)
         writer.add_plaintext(f"pt_model_{g_idx}", pt_blob)
 
     # ALWAYS keep neutral zero-output residual generator (`psdres.weights`):
@@ -2690,10 +2922,16 @@ def build_r2_std_from_project(
     res_blob = r2conv.build_res_generator_stream()
     writer.add_plaintext(b"psdres.weights", res_blob, encode_separators=False)
 
-    # Standard Auto-Pitch Tuning model (`b"f0model"` / `_f0ebv1`)
-    f0_blob, f0_info = build_std_f0model_blob([_pitch_to_hz(p) for p in pitch_names])
-    writer.add_plaintext(b"f0model", f0_blob, encode_separators=False)
-    _log(f"[Auto-Pitch] Embedded Standard f0model (_f0ebv1): {f0_info['num_exemplars']} exemplars, MIDI {f0_info['midi_min']:.0f}..{f0_info['midi_max']:.0f} ({f0_info['bytes']/1024.0:.1f} KB).")
+    # Standard Auto-Pitch Tuning model (off / gen1 / gen3)
+    ap_mode = (auto_pitch or "gen1").strip().lower()
+    if ap_mode == "gen3":
+        f0_blob, f0_info = build_std_f0model_g3_blob([_pitch_to_hz(p) for p in pitch_names], language, phoneset)
+        writer.add_plaintext(b"f0model-g3", f0_blob, encode_separators=False)
+        _log(f"[Auto-Pitch] Embedded Standard Gen-3 f0model-g3 (_fjvav0): MIDI {f0_info['midi_min']:.0f}..{f0_info['midi_max']:.0f} ({f0_info['bytes']/1024.0:.1f} KB).")
+    elif ap_mode != "off":
+        f0_blob, f0_info = build_std_f0model_blob([_pitch_to_hz(p) for p in pitch_names])
+        writer.add_plaintext(b"f0model", f0_blob, encode_separators=False)
+        _log(f"[Auto-Pitch] Embedded Standard f0model (_f0ebv1): {f0_info['num_exemplars']} exemplars, MIDI {f0_info['midi_min']:.0f}..{f0_info['midi_max']:.0f} ({f0_info['bytes']/1024.0:.1f} KB).")
 
     # Directional / UnitSynth Encoder Streams & Group Embeddings:
     # Only emit when a donor supplies real trained unitsynth weights; donor-free High-Detail Mode
@@ -2775,11 +3013,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bld.add_argument("--target-dbfs", type=float, default=-17.5, help="Target harmonic RMS loudness in dB (default: -17.5)")
     p_bld.add_argument("--max-samples", type=int, default=None, help="Optional cap on WAV files per group (for quick PoC tests)")
     p_bld.add_argument("--voice-colors", default=None, help="Comma-separated voice color group names or prefixes (e.g. 'SG_C4,W_D4' or 'SG,W,C'); non-N_ prefixed groups are auto-detected")
-    p_bld.add_argument("--store-llsm", action="store_true", help="Build full LLSM voicebank (use_enc_only=0, storing <group>/\\xa2/<unit>.llsm + dir_enc_fwd/bwd)")
+    p_bld.add_argument("--store-llsm", action="store_true", default=True, help="High-Definition voice quality (Full LLSM; enabled by default)")
+    p_bld.add_argument("--no-llsm", dest="store_llsm", action="store_false", help="Disable Full LLSM and build compact mode instead")
     p_bld.add_argument("--export-sfpk", action="store_true", help="Also pack output .nofs into a Flat Manager .sfpk installer")
     p_bld.add_argument("--assets-dir", default=None, help="Optional folder with profile.png/background.png/license.txt for --export-sfpk")
     p_bld.add_argument("--workers", type=int, default=None, help="Worker threads for parallel WAV analysis (default: auto up to 8)")
-    p_bld.add_argument("--learned-gmmpt", action="store_true", help="Experimental: train 8-cluster GMM pitch-transform models instead of physics-calibrated pt_model0")
+    p_bld.add_argument("--learned-gmmpt", action="store_true", default=True, help="Train multi-pitch tone adaptation models (enabled by default)")
+    p_bld.add_argument("--no-learned-gmmpt", dest="learned_gmmpt", action="store_false", help="Use single-pitch fallback tone model instead")
+    p_bld.add_argument("--auto-pitch", choices=["off", "gen1", "gen3"], default="gen1", help="Auto-Pitch model to embed: off, gen1 (default), or gen3")
 
     args = parser.parse_args(argv)
 
@@ -2811,6 +3052,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             store_llsm=bool(args.store_llsm),
             workers=args.workers,
             use_learned_gmmpt=bool(args.learned_gmmpt),
+            auto_pitch=args.auto_pitch,
             progress_cb=lambda m: print(m, flush=True),
         )
         if args.export_sfpk and res.get("status") == "VALID":

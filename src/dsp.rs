@@ -7,7 +7,7 @@ use crate::project::{
     default_rules_for_language, is_phone_voiced, is_silence, is_vowel, sanitize_project_for_build,
     ude_phones_for_language, AnnotatedSample, VoiceProject,
 };
-use crate::r2_models::{train_and_build_f0model, train_and_build_f0model_g3, AutoPitchMode, UnitF0Track, UnitTrainData};
+use crate::r2_models::{train_and_build_f0model, train_and_build_f0model_g3, train_pitch_transform_models, AutoPitchMode, UnitF0Track, UnitTrainData};
 use crate::sfpk::pack_sfpk;
 use rayon::prelude::*;
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -220,9 +220,40 @@ pub fn load_audio_for_editor(path: &Path) -> Result<LoadedAudio, String> {
 }
 
 pub struct CoderTables {
-    pub proj_spec64: Vec<f32>,  // 1025 x 64 row-major
-    pub recon_spec64: Vec<f32>, // 64 x 1025 row-major
-    pub thumb_mat: Vec<f32>,    // 64 x 32 row-major
+    pub proj_spec64: Vec<f32>,    // 1025 x 64 row-major
+    pub recon_spec64: Vec<f32>,   // 64 x 1025 row-major
+    pub thumb_mat: Vec<f32>,      // 64 x 32 row-major
+    pub fnyq: f64,
+    pub lip_mag: Vec<f32>,        // 1024 entries for bins 1..1024
+    pub lf_table: Vec<f32>,       // 64 x 1024 row-major (rd in [0.05, 2.95], h in [0.02, 250.0])
+    pub lf_phase_table: Vec<f32>, // 64 x 1024 row-major
+}
+
+const LF_H_GRID_LEN: usize = 1024;
+
+fn ciglet_lfmodel_from_rd(rd: f64) -> (f64, f64, f64, f64, f64) {
+    let rd_val = if rd.is_finite() { rd.max(0.02) } else { 0.8 };
+    let (ra, rk, rg) = if rd_val <= 2.7 {
+        if rd_val < 0.21 {
+            (1e-4, 0.224 + 0.118 * 0.21, 1.5023073)
+        } else {
+            let ra = if rd_val > 2.4320833 {
+                (3.29 / rd_val - 0.9) * 0.25
+            } else {
+                0.048 * rd_val - 0.01
+            };
+            let rk = 0.118 * rd_val + 0.224;
+            let rg = ((rk * 0.25 + 0.0275) * rd_val) / (0.11 * rd_val - ra * (rk * 2.0 + 0.5));
+            (ra, rk, rg)
+        }
+    } else {
+        let rd_c = rd_val.min(3.3);
+        let ra = 0.31830987 * (1.0 - ((3.3 - rd_c) * (PI / 2.0)).cos());
+        let rk = 0.45;
+        let rg = 0.29032257 / (((2.7968001 - ra * 1.4) / 0.65319991) * (PI / 2.0)).sin();
+        (ra, rk, rg)
+    };
+    ((1.0 / (2.0 * rg)) * (rk + 1.0), 1.0 / (2.0 * rg), ra, 1.0, 1.0)
 }
 
 impl CoderTables {
@@ -331,11 +362,147 @@ impl CoderTables {
                 thumb[r * 32 + c] = (scale * (PI * k * (r as f64 + 0.5) / 64.0).cos()) as f32;
             }
         }
+        let rr = 128.0 / (9.0 * PI * PI);
+        let lr = (8.0 * 1.5) / (300.0 * PI * 340.0);
+        let mut lip_mag = vec![1.0f32; 1024];
+        for j in 1..NS {
+            let omega = 2.0 * PI * (j as f64 + 1.0) * (fnyq / NS as f64);
+            lip_mag[j - 1] = ((omega * lr * rr) / (rr * rr + (omega * lr) * (omega * lr)).sqrt()) as f32;
+        }
+
+        let mut lf_table = vec![0.0f32; 64 * LF_H_GRID_LEN];
+        let mut lf_phase_table = vec![0.0f32; 64 * LF_H_GRID_LEN];
+        let mut h_grid = vec![0.0f64; LF_H_GRID_LEN];
+        for k in 0..LF_H_GRID_LEN {
+            h_grid[k] = 0.02 + (250.0 - 0.02) * (k as f64 / (LF_H_GRID_LEN - 1) as f64);
+        }
+        let eval_lf_c = |w: f64, te: f64, wg: f64, dt: f64, alpha: f64, eps: f64, e0: f64, exp_ate: f64, em_d: f64, ret_scale: f64, sin_wgte: f64, cos_wgte: f64| -> (f64, f64) {
+            let (s_te, c_te) = (w * te).sin_cos();
+            let tr = alpha * sin_wgte - wg * cos_wgte;
+            let ti = -w * sin_wgte;
+            let mr = c_te * tr + s_te * ti;
+            let mi = c_te * ti - s_te * tr;
+            let nr = e0 * (wg + exp_ate * mr);
+            let ni = e0 * (exp_ate * mi);
+            let dr = alpha * alpha - w * w + wg * wg;
+            let di = -2.0 * alpha * w;
+            let d2 = (dr * dr + di * di).max(1e-30);
+            let p1r = (nr * dr + ni * di) / d2;
+            let p1i = (ni * dr - nr * di) / d2;
+
+            let (s_dt, c_dt) = (w * dt).sin_cos();
+            let e_nr = 1.0 - em_d * c_dt;
+            let e_ni = em_d * s_dt;
+            let ed2 = (eps * eps + w * w).max(1e-30);
+            let ter = (e_nr * eps + e_ni * w) / ed2;
+            let tei = (e_ni * eps - e_nr * w) / ed2;
+            let inv_w = 1.0 / w.max(1e-12);
+            let tlr = (s_dt * inv_w) * em_d;
+            let tli = (-(1.0 - c_dt) * inv_w) * em_d;
+            let dr2 = ter - tlr;
+            let di2 = tei - tli;
+            let p2r = ret_scale * (c_te * dr2 + s_te * di2);
+            let p2i = ret_scale * (c_te * di2 - s_te * dr2);
+            (p1r + p2r, p1i + p2i)
+        };
+
+        for r_i in 0..64 {
+            let r_val = 0.05 + (2.95 - 0.05) * (r_i as f64 / 63.0);
+            let (te, mtp, ta, tc, ee) = ciglet_lfmodel_from_rd(r_val);
+            let wg = PI / mtp;
+            let dt = tc - te;
+            let mut lo_e = 1e-5 / dt.max(1e-6);
+            let mut hi_e = 2.0 / ta.max(1e-6) + 10.0;
+            for _ in 0..50 {
+                let mid = 0.5 * (lo_e + hi_e);
+                if mid * ta - (1.0 - (-((mid * dt).min(700.0))).exp()) < 0.0 {
+                    lo_e = mid;
+                } else {
+                    hi_e = mid;
+                }
+            }
+            let eps = 0.5 * (lo_e + hi_e);
+            let em_d = (-((eps * dt).min(700.0))).exp();
+            let ret_scale = -ee / (eps * ta).max(1e-12);
+            let a_ret = ret_scale * ((1.0 - em_d) / eps.max(1e-12) - dt * em_d);
+
+            let (sin_wgte, cos_wgte) = (wg * te).sin_cos();
+            let mut lo_a = -50.0f64;
+            let mut hi_a = 50.0f64;
+            let ea_lo = (lo_a * te).clamp(-300.0, 300.0).exp();
+            let v_lo = (-ee / (ea_lo * sin_wgte)) * (wg + ea_lo * (lo_a * sin_wgte - wg * cos_wgte)) / (lo_a * lo_a + wg * wg) + a_ret;
+            for _ in 0..50 {
+                let mid = 0.5 * (lo_a + hi_a);
+                let ea_m = (mid * te).clamp(-300.0, 300.0).exp();
+                let v_m = (-ee / (ea_m * sin_wgte)) * (wg + ea_m * (mid * sin_wgte - wg * cos_wgte)) / (mid * mid + wg * wg) + a_ret;
+                if (v_m > 0.0) == (v_lo > 0.0) {
+                    lo_a = mid;
+                } else {
+                    hi_a = mid;
+                }
+            }
+            let alpha = 0.5 * (lo_a + hi_a);
+            let exp_ate = (alpha * te).clamp(-300.0, 300.0).exp();
+            let e0 = -ee / (sin_wgte * exp_ate);
+
+            let (f0r, f0i) = eval_lf_c(2.0 * PI, te, wg, dt, alpha, eps, e0, exp_ate, em_d, ret_scale, sin_wgte, cos_wgte);
+            let mag_f0 = (f0r * f0r + f0i * f0i).sqrt().max(1e-12);
+            let row_off = r_i * LF_H_GRID_LEN;
+            let mut prev_ang = 0.0f64;
+            for k in 0..LF_H_GRID_LEN {
+                let h = h_grid[k];
+                let (sr, si) = eval_lf_c(2.0 * PI * h, te, wg, dt, alpha, eps, e0, exp_ate, em_d, ret_scale, sin_wgte, cos_wgte);
+                let mag = (sr * sr + si * si).sqrt();
+                lf_table[row_off + k] = ((mag / mag_f0) / h) as f32;
+                let mut ang = si.atan2(sr);
+                if k > 0 {
+                    while ang - prev_ang > PI { ang -= 2.0 * PI; }
+                    while ang - prev_ang < -PI { ang += 2.0 * PI; }
+                }
+                prev_ang = ang;
+                lf_phase_table[row_off + k] = ang as f32;
+            }
+        }
+
         Self {
             proj_spec64: proj,
             recon_spec64: recon,
             thumb_mat: thumb,
+            fnyq,
+            lip_mag,
+            lf_table,
+            lf_phase_table,
         }
+    }
+
+    #[inline]
+    pub fn eval_lf_mag(&self, rd: f32, h: f32) -> f32 {
+        let r_idx = (((rd.clamp(0.05, 2.95) - 0.05) / (2.95 - 0.05)) * 63.0).round().clamp(0.0, 63.0) as usize;
+        let hp = (((h - 0.02) / (250.0 - 0.02)) * (LF_H_GRID_LEN - 1) as f32).clamp(0.0, (LF_H_GRID_LEN - 2) as f32);
+        let h0 = hp as usize;
+        let hf = hp - h0 as f32;
+        let off = r_idx * LF_H_GRID_LEN;
+        self.lf_table[off + h0] * (1.0 - hf) + self.lf_table[off + h0 + 1] * hf
+    }
+
+    #[inline]
+    pub fn eval_lf_phase(&self, rd: f32, h: f32) -> f32 {
+        let r_idx = (((rd.clamp(0.05, 2.95) - 0.05) / (2.95 - 0.05)) * 63.0).round().clamp(0.0, 63.0) as usize;
+        let hp = (((h - 0.02) / (250.0 - 0.02)) * (LF_H_GRID_LEN - 1) as f32).clamp(0.0, (LF_H_GRID_LEN - 2) as f32);
+        let h0 = hp as usize;
+        let hf = hp - h0 as f32;
+        let off = r_idx * LF_H_GRID_LEN;
+        let raw = self.lf_phase_table[off + h0] * (1.0 - hf) + self.lf_phase_table[off + h0 + 1] * hf;
+        let two_pi = std::f32::consts::TAU;
+        ((raw + std::f32::consts::PI).rem_euclid(two_pi)) - std::f32::consts::PI
+    }
+
+    #[inline]
+    pub fn eval_lip_mag(&self, hz: f32) -> f32 {
+        let bin = ((hz as f64 / self.fnyq) * 1024.0).clamp(1.0, 1024.0) - 1.0;
+        let b0 = (bin as usize).min(1022);
+        let bf = (bin - b0 as f64) as f32;
+        self.lip_mag[b0] * (1.0 - bf) + self.lip_mag[b0 + 1] * bf
     }
 }
 
@@ -548,13 +715,324 @@ struct PackedUnit {
     thumb_items: Vec<Vec<u8>>,
     lcod_desc: Vec<u8>,
     lcod_items: Vec<Vec<u8>>,
+    llsm_desc: Vec<u8>,
+    llsm_items: Vec<Vec<u8>>,
     median_f0: f32,
     n_frames: usize,
     diphones: Vec<(String, String)>,
     extracted_clips: Vec<(String, PhoneClip)>,
-    #[allow(dead_code)]
     train_data: Option<UnitTrainData>,
     f0_track: Option<UnitF0Track>,
+}
+
+fn encode_ar2_u8_raw(values: &[f32]) -> (f32, f32, Vec<u8>) {
+    let dim = values.len();
+    if dim == 0 {
+        return (0.0, 0.0, Vec::new());
+    }
+    let mut vmin = f32::INFINITY;
+    let mut vmax = f32::NEG_INFINITY;
+    for &x in values {
+        let vc = if x.is_finite() { x.clamp(-120.0, 60.0) } else { -120.0 };
+        vmin = vmin.min(vc);
+        vmax = vmax.max(vc);
+    }
+    let num_blocks = (dim + 7) >> 3;
+    if (vmax - vmin) < 1e-7 {
+        let mut out = Vec::with_capacity(2 + (num_blocks + 1) / 2);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.resize(2 + (num_blocks + 1) / 2, 0u8);
+        return (vmin, vmin + 1.0, out);
+    }
+    let inv_span = 255.0f32 / (vmax - vmin);
+    let aligned = (num_blocks * 8).max(8);
+    let mut q = vec![0u8; aligned];
+    for i in 0..dim {
+        let vc = if values[i].is_finite() { values[i].clamp(-120.0, 60.0) } else { -120.0 };
+        q[i] = ((vc - vmin) * inv_span).round().clamp(0.0, 255.0) as u8;
+    }
+    if aligned > dim {
+        let last = q[dim - 1];
+        for i in dim..aligned {
+            q[i] = last;
+        }
+    }
+    let mut out = Vec::with_capacity(2 + ((num_blocks + 1) / 2) + aligned);
+    out.extend_from_slice(&(q[0] as u16).to_le_bytes());
+    let mut blk = 0usize;
+    while blk < num_blocks {
+        let has_second = blk + 1 < num_blocks;
+        let tag = if has_second { 0x88u8 } else { 0x80u8 };
+        out.push(tag);
+        out.extend_from_slice(&q[blk * 8..(blk + 1) * 8]);
+        if has_second {
+            out.extend_from_slice(&q[(blk + 1) * 8..(blk + 2) * 8]);
+        }
+        blk += 2;
+    }
+    (vmin, vmax, out)
+}
+
+fn build_llsm_col_desc(hop_sec: f32) -> Vec<u8> {
+    let mut col_desc = Vec::with_capacity(64);
+    col_desc.extend_from_slice(&10u16.to_le_bytes());
+    col_desc.extend_from_slice(&[0x20, 0x11]);
+    col_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&1000.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x30, 0x22]);
+    col_desc.extend_from_slice(&[0x20, 0x11]);
+    col_desc.extend_from_slice(&(-0.2f32).to_le_bytes());
+    col_desc.extend_from_slice(&0.2f32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x22, 0x11]);
+    col_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&1200.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x22, 0x11]);
+    col_desc.extend_from_slice(&0.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&5.0f32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x30, 0x12]);
+    col_desc.extend_from_slice(&(-std::f32::consts::PI).to_le_bytes());
+    col_desc.extend_from_slice(&std::f32::consts::PI.to_le_bytes());
+    col_desc.extend_from_slice(&[0x33, 0x22]);
+    col_desc.extend_from_slice(&256u32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x33, 0x02]);
+    col_desc.extend_from_slice(&4u32.to_le_bytes());
+    col_desc.extend_from_slice(&[0x00, 0x00]);
+    col_desc.extend_from_slice(&[0x00, 0x00]);
+    col_desc.extend_from_slice(&4u32.to_le_bytes());
+    col_desc.extend_from_slice(&hop_sec.to_le_bytes());
+    col_desc
+}
+
+fn build_llsm_table_from_features(
+    voiced: &[bool],
+    f0: &[f32],
+    rd: &[f32],
+    spec64: &[Vec<f32>],
+    bap5: &[[f32; 5]],
+    spec_psd_1025: Option<&[[f32; 1025]]>,
+    tables: &CoderTables,
+    hop_sec: f32,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let col_desc = build_llsm_col_desc(hop_sec);
+    let n_frames = voiced.len();
+    let fnyq = tables.fnyq as f32;
+    let mut items = Vec::with_capacity(n_frames);
+    let mut blob8_empty = Vec::with_capacity(60);
+    for _ in 0..4 {
+        blob8_empty.push(5u8);
+        blob8_empty.extend_from_slice(&0.0f32.to_le_bytes());
+        blob8_empty.extend_from_slice(&[0u8; 10]);
+    }
+    let mut psd_frame = [0.0f32; 1025];
+    let mut vt_db_1025 = [0.0f32; 1025];
+    let mut noise_db_1025 = [-120.0f32; 1025];
+    let mut noise_psd_256 = [-120.0f32; 256];
+
+    for t in 0..n_frames {
+        let is_v = voiced[t] && f0[t] > 50.0;
+        let f0_t = if is_v { f0[t].clamp(50.0, 1200.0) } else { 0.0 };
+        let rd_t = rd[t].clamp(0.05, 2.95);
+
+        if let Some(psds) = spec_psd_1025 {
+            for b in 0..1025 {
+                psd_frame[b] = psds[t][b].max(1e-12);
+            }
+        } else {
+            for b in 0..1025 {
+                let mut lv = 0.0f32;
+                for k in 0..64 {
+                    let w = tables.recon_spec64[k * 1025 + b];
+                    if w != 0.0 {
+                        lv += spec64[t][k] * w;
+                    }
+                }
+                psd_frame[b] = (2.0 * lv.clamp(-15.0, 6.0)).exp().max(1e-12);
+            }
+        }
+        for b in 0..1025 {
+            let hz = fnyq * (b as f32 / 1024.0);
+            if hz > fnyq - 1500.0 {
+                let w = ((fnyq - hz) / 1500.0).clamp(0.0, 1.0);
+                psd_frame[b] = (psd_frame[b] * w * w).max(1e-10);
+            }
+        }
+
+        let mut item = Vec::with_capacity(512);
+        let mut max_noise_db = -120.0f32;
+
+        if is_v {
+            let nhar = (((fnyq - 50.0) / f0_t).floor() as usize).clamp(3, 120);
+            let vtl_step = (f0_t / 3.0).clamp(0.01, 1000.0);
+            let u16_c0 = ((vtl_step / 1000.0) * 65535.0).round().clamp(1.0, 65535.0) as u16;
+            item.push(1u8);
+            item.extend_from_slice(&u16_c0.to_le_bytes());
+
+            let bp = &bap5[t];
+            let bap_pad = [
+                0.0f32,
+                bp[0].clamp(0.001, 0.995),
+                bp[1].clamp(0.001, 0.995),
+                bp[2].clamp(0.001, 0.995),
+                bp[3].clamp(0.001, 0.995),
+                bp[4].clamp(0.001, 0.995),
+            ];
+            for b in 0..1025 {
+                let hz = fnyq * (b as f32 / 1024.0);
+                let ap_pos = (hz / fnyq * 5.0).clamp(0.0, 4.9999);
+                let ai = ap_pos as usize;
+                let af = ap_pos - ai as f32;
+                let mut ap = bap_pad[ai] * (1.0 - af) + bap_pad[ai + 1] * af;
+                if hz < 500.0 {
+                    ap = 1e-3;
+                } else if hz < 2000.0 {
+                    let rw = (hz - 500.0) / 1500.0;
+                    ap = 1e-3 + (ap - 1e-3) * rw;
+                }
+                ap = ap.clamp(1e-3, 0.995);
+                let s_noise = psd_frame[b] * ap;
+                let s_harm = psd_frame[b] * (1.0 - ap);
+                let ndb = (10.0 * s_noise.max(1e-12).log10()).clamp(-120.0, 20.0);
+                noise_db_1025[b] = ndb;
+                if ndb > max_noise_db { max_noise_db = ndb; }
+                if b >= 1 {
+                    let h_val = hz / f0_t;
+                    let g_lf = tables.eval_lf_mag(rd_t, h_val);
+                    let denom = (g_lf * tables.lip_mag[b - 1]).max(2.5e-4);
+                    let vt_lin = (s_harm.max(1e-30) * (f0_t / 11025.0)).sqrt() / denom;
+                    vt_db_1025[b] = (20.0 * vt_lin.max(1e-12).log10()).clamp(-90.0, 32.0);
+                }
+            }
+            vt_db_1025[0] = vt_db_1025[1];
+
+            let vt_len = 3 * nhar;
+            let mut vt_mag = Vec::with_capacity(vt_len);
+            for m in 1..=vt_len {
+                let hz = (m as f32) * (f0_t / 3.0);
+                let fb = (hz / fnyq * 1024.0).clamp(0.0, 1023.999);
+                let b0 = fb as usize;
+                let bf = fb - b0 as f32;
+                vt_mag.push(vt_db_1025[b0] * (1.0 - bf) + vt_db_1025[b0 + 1] * bf);
+            }
+            let (vmin, vmax, vt_comp) = encode_ar2_u8_raw(&vt_mag);
+            item.push(1u8);
+            item.extend_from_slice(&(vt_len as i32).to_le_bytes());
+            item.extend_from_slice(&vmin.to_le_bytes());
+            item.extend_from_slice(&vmax.to_le_bytes());
+            item.extend_from_slice(&vt_comp);
+
+            item.push(0u8);
+            let u16_f0 = ((f0_t / 1200.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_f0.to_le_bytes());
+            let u16_rd = ((rd_t / 5.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_rd.to_le_bytes());
+
+            item.push(1u8);
+            item.extend_from_slice(&(nhar as i32).to_le_bytes());
+            let inv_2pi_255 = 255.0 / std::f32::consts::TAU;
+            for h in 1..=nhar {
+                let p = tables.eval_lf_phase(rd_t, h as f32);
+                let pu8 = ((p + std::f32::consts::PI) * inv_2pi_255).round().clamp(0.0, 255.0) as u8;
+                item.push(pu8);
+            }
+        } else {
+            for b in 0..1025 {
+                let ndb = (10.0 * psd_frame[b].max(1e-12).log10()).clamp(-120.0, 20.0);
+                noise_db_1025[b] = ndb;
+                if ndb > max_noise_db { max_noise_db = ndb; }
+            }
+            item.push(0u8);
+            item.push(0u8);
+            item.push(0u8);
+            item.extend_from_slice(&0u16.to_le_bytes());
+            let u16_rd = ((rd_t / 5.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_rd.to_le_bytes());
+            item.push(0u8);
+        }
+
+        for k in 0..256 {
+            let pos = (k as f32 / 255.0) * 1024.0;
+            let b0 = (pos as usize).min(1023);
+            let bf = pos - b0 as f32;
+            noise_psd_256[k] = noise_db_1025[b0] * (1.0 - bf) + noise_db_1025[b0 + 1] * bf;
+        }
+        let (pmin, pmax, psd_comp) = encode_ar2_u8_raw(&noise_psd_256);
+        item.extend_from_slice(&pmin.to_le_bytes());
+        item.extend_from_slice(&pmax.to_le_bytes());
+        item.extend_from_slice(&psd_comp);
+
+        let is_sil = !is_v && max_noise_db < -92.0;
+        let mut dc4 = [0.0f32; 4];
+        if !is_sil {
+            for k in 0..256 {
+                let hz = fnyq * (k as f32 / 255.0);
+                let p_lin = 10.0f32.powf(noise_psd_256[k] * 0.1);
+                let ch = if hz < 3000.0 { 0 } else if hz < 6000.0 { 1 } else if hz < 10000.0 { 2 } else { 3 };
+                dc4[ch] += p_lin;
+            }
+            for ch in 0..4 {
+                dc4[ch] = (dc4[ch] / 256.0).clamp(0.0, 0.05);
+            }
+        }
+        let dc_min = dc4.iter().copied().fold(f32::INFINITY, f32::min);
+        let mut dc_max = dc4.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if dc_max - dc_min < 1e-6 {
+            dc_max = dc_min + 1.0;
+        }
+        item.extend_from_slice(&dc_min.to_le_bytes());
+        item.extend_from_slice(&dc_max.to_le_bytes());
+        for ch in 0..4 {
+            let u = (((dc4[ch] - dc_min) / (dc_max - dc_min)) * 255.0).round().clamp(0.0, 255.0) as u8;
+            item.push(u);
+        }
+
+        item.push(1u8);
+        item.extend_from_slice(&(blob8_empty.len() as i32).to_le_bytes());
+        item.extend_from_slice(&blob8_empty);
+        item.push(0u8);
+
+        items.push(item);
+    }
+    (col_desc, items)
+}
+
+fn build_llsm_table_from_lcod(lcod_items: &[Vec<u8>], tables: &CoderTables, hop_sec: f32) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let n = lcod_items.len();
+    let mut voiced = Vec::with_capacity(n);
+    let mut f0 = Vec::with_capacity(n);
+    let mut rd = Vec::with_capacity(n);
+    let mut spec64 = Vec::with_capacity(n);
+    let mut bap5 = Vec::with_capacity(n);
+    for row in lcod_items {
+        if row.len() < 98 {
+            voiced.push(false);
+            f0.push(0.0);
+            rd.push(1.0);
+            spec64.push(vec![-12.0; 64]);
+            bap5.push([0.99; 5]);
+            continue;
+        }
+        voiced.push(row[0] > 0);
+        f0.push(f32::from_le_bytes(row[1..5].try_into().unwrap()));
+        rd.push(u16::from_le_bytes([row[5], row[6]]) as f32 * (5.0 / 65535.0));
+        let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
+        let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
+        let mut sp = vec![0.0f32; 64];
+        for blk in 0..4 {
+            let off = 17 + blk * 17 + 1;
+            for j in 0..16 {
+                sp[blk * 16 + j] = cmin + (row[off + j] as f32 / 255.0) * (cmax - cmin);
+            }
+        }
+        spec64.push(sp);
+        let bmin = f32::from_le_bytes(row[85..89].try_into().unwrap());
+        let bmax = f32::from_le_bytes(row[89..93].try_into().unwrap());
+        let mut bp = [0.0f32; 5];
+        for k in 0..5 {
+            bp[k] = (bmin + (row[93 + k] as f32 / 255.0) * (bmax - bmin)).clamp(0.0, 1.0);
+        }
+        bap5.push(bp);
+    }
+    build_llsm_table_from_features(&voiced, &f0, &rd, &spec64, &bap5, None, tables, hop_sec)
 }
 
 fn make_synthetic_cl_br_unit(
@@ -682,6 +1160,8 @@ fn make_synthetic_cl_br_unit(
         thumb_items,
         lcod_desc,
         lcod_items,
+        llsm_desc: Vec::new(),
+        llsm_items: Vec::new(),
         median_f0: f_val,
         n_frames,
         diphones,
@@ -933,6 +1413,8 @@ fn make_spliced_cl_br_unit(
         thumb_items,
         lcod_desc,
         lcod_items,
+        llsm_desc: Vec::new(),
+        llsm_items: Vec::new(),
         median_f0: f_val,
         n_frames,
         diphones,
@@ -1110,6 +1592,7 @@ fn analyze_and_pack_unit(
     pitch_mode: PitchEstimatorMode,
     neural_align: bool,
     reg_comp_db: f64,
+    store_llsm: bool,
 ) -> Result<PackedUnit, String> {
     let raw_x = load_wav_mono_44k(&smp.wav_path)?;
     // Trim excessive leading/trailing silence (>0.20s) while shifting boundaries cleanly
@@ -1346,6 +1829,8 @@ fn analyze_and_pack_unit(
 
     let sil_floor_np: f32 = 0.5 * (1e-10f32).ln(); // -11.5129 Np (-100 dB, matching Python)
     let mut spec64_all = vec![vec![sil_floor_np; 64]; n_frames];
+    let mut raw_log_spec1025: Vec<[f32; 1025]> = if store_llsm { vec![[-14.0f32; 1025]; n_frames] } else { Vec::new() };
+    let mut raw_spec64_pre: Vec<Vec<f32>> = if store_llsm { vec![vec![sil_floor_np; 64]; n_frames] } else { Vec::new() };
     let mut bap5_all = vec![[1.0f32; 5]; n_frames];
     let mut rd_all = vec![0.80f32; n_frames];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
@@ -1560,10 +2045,13 @@ fn analyze_and_pack_unit(
             rd_all[fi] = (0.32 + 0.024 * tilt_db.clamp(0.0, 24.0) + breathy_rd).clamp(0.30, 2.50);
         }
 
-        // Project 0.5 * ln(sm) onto 64 Mel bins
+        // Project 0.5 * ln(sm) onto 64 Mel bins (and retain true 1025-bin log spectrum for Full LLSM)
         let mut sp = vec![0.0f32; 64];
         for i in 0..1025 {
             let lv = (0.5 * sm[i].max(1e-30).ln()).max(-20.0);
+            if store_llsm {
+                raw_log_spec1025[fi][i] = lv;
+            }
             let row = &tables.proj_spec64[i * 64..(i + 1) * 64];
             for k in 0..64 {
                 let w = row[k];
@@ -1571,6 +2059,9 @@ fn analyze_and_pack_unit(
                     sp[k] += lv * w;
                 }
             }
+        }
+        if store_llsm {
+            raw_spec64_pre[fi] = sp.clone();
         }
         spec64_all[fi] = sp;
     }
@@ -2047,6 +2538,46 @@ fn analyze_and_pack_unit(
         }
     }
 
+    let (llsm_desc, llsm_items) = if store_llsm {
+        let mut cal_psd_1025 = vec![[1e-12f32; 1025]; n_frames];
+        for fi in 0..n_frames {
+            for b in 0..1025 {
+                let mut coarse_cal = 0.0f32;
+                let mut coarse_raw = 0.0f32;
+                for k in 0..64 {
+                    let w = tables.recon_spec64[k * 1025 + b];
+                    if w != 0.0 {
+                        coarse_cal += spec64_all[fi][k] * w;
+                        coarse_raw += raw_spec64_pre[fi][k] * w;
+                    }
+                }
+                let detail = (raw_log_spec1025[fi][b] - coarse_raw).clamp(-1.8, 1.8);
+                let lv = (coarse_cal + detail).clamp(-15.0, 6.0);
+                cal_psd_1025[fi][b] = (2.0 * lv).exp().max(1e-12);
+            }
+        }
+        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), tables, HOP_SEC as f32)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let td_spec64: Vec<[f32; 64]> = spec64_all
+        .iter()
+        .map(|s| {
+            let mut a = [0.0f32; 64];
+            a.copy_from_slice(&s[..64]);
+            a
+        })
+        .collect();
+    let train_data = Some(UnitTrainData {
+        phonemes: smp.phonemes.clone(),
+        boundaries: final_bnds.clone(),
+        voiced: v_mask.clone(),
+        rd: rd_all,
+        spec64: td_spec64,
+        bap5: bap5_all,
+    });
+
     let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &final_bnds, &x);
     Ok(PackedUnit {
         txt,
@@ -2055,11 +2586,13 @@ fn analyze_and_pack_unit(
         thumb_items,
         lcod_desc,
         lcod_items,
+        llsm_desc,
+        llsm_items,
         median_f0: med_f0,
         n_frames,
         diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
         extracted_clips,
-        train_data: None,
+        train_data,
         f0_track: Some(UnitF0Track {
             f0_hz: f0,
             voiced: v_mask,
@@ -2218,7 +2751,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         let run_pack = || -> Vec<PackedUnit> {
             smps.par_iter()
                 .filter_map(|s| {
-                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align, reg_comp_db).ok()
+                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align, reg_comp_db, cfg.store_llsm).ok()
                 })
                 .collect()
         };
@@ -2643,10 +3176,12 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
 
     // Serialize NOFS v10
     let mut writer = NofsWriter::new();
+    let use_enc_only = !cfg.store_llsm;
     if cfg.store_llsm {
-        log("[Note] Using standard compact encoding for .nofs output.".into());
+        log("Encoding High-Definition LLSM vocal layer (full harmonic + 256-bin noise detail).".into());
+    } else {
+        log("Encoding compact LCOD-only voicebank.".into());
     }
-    let use_enc_only = true;
     let x91 = build_root_config_x91(
         &work_proj.language,
         &work_proj.phoneset,
@@ -2707,12 +3242,26 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         key.extend_from_slice(m_idx.to_string().as_bytes());
         writer.add_plaintext(&key, build_scratch_ude(&inv, &ph_durs, base_dur, m_idx), false);
     }
+    let group_td: Vec<Vec<&UnitTrainData>> = built_groups
+        .iter()
+        .map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.train_data.as_ref()).collect())
+        .collect();
+    let group_is_vc: Vec<bool> = built_groups.iter().map(|(_, _, _, _, is_vc, _)| *is_vc).collect();
+    let learned_pts = train_pitch_transform_models(&group_td, &group_f0s, &group_is_vc, &tables, HOP_SEC, 4000);
+    let mut learned_pt_count = 0usize;
     for g_idx in 0..group_f0s.len() {
-        writer.add_plaintext(
-            format!("pt_model_{g_idx}").as_bytes(),
-            build_pt_model0_stream(None, F_NYQ),
-            true,
-        );
+        let pt_blob = if let Some(ref b) = learned_pts[g_idx] {
+            learned_pt_count += 1;
+            b.clone()
+        } else {
+            build_pt_model0_stream(Some(group_f0s[g_idx]), F_NYQ)
+        };
+        writer.add_plaintext(format!("pt_model_{g_idx}").as_bytes(), pt_blob, true);
+    }
+    if learned_pt_count > 0 {
+        log(format!("Trained {learned_pt_count} multi-pitch tone adaptation model(s) (pt_model)."));
+    } else {
+        log("Built pitch-calibrated tone adaptation model(s) (pt_model).".into());
     }
     writer.add_plaintext(b"psdres.weights", build_res_generator_stream(), false);
     match cfg.auto_pitch_mode {
@@ -2784,6 +3333,18 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
 
             let k_th = format!("{g_name}/thumb/{u_i}.thumb");
             writer.add_table(k_th.as_bytes(), u.thumb_desc, u.thumb_items, true);
+
+            if !use_enc_only {
+                let (llsm_d, llsm_i) = if !u.llsm_items.is_empty() {
+                    (u.llsm_desc, u.llsm_items)
+                } else {
+                    build_llsm_table_from_lcod(&u.lcod_items, &tables, HOP_SEC as f32)
+                };
+                let mut k_ll = g_name.as_bytes().to_vec();
+                k_ll.extend_from_slice(b"/\xa2/");
+                k_ll.extend_from_slice(format!("{u_i}.llsm").as_bytes());
+                writer.add_table(&k_ll, llsm_d, llsm_i, true);
+            }
 
             let mut k_lc = g_name.as_bytes().to_vec();
             k_lc.extend_from_slice(b"/\xa3/");

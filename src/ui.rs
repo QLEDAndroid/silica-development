@@ -141,7 +141,7 @@ impl SilicaStudioApp {
             pitch_mode: PitchEstimatorMode::HarmonicRefined,
             analysis_threads: 0,
             show_pitch_curve: true,
-            store_llsm: false,
+            store_llsm: true,
             neural_align: true,
             auto_pitch_mode: crate::r2_models::AutoPitchMode::Gen1,
             import_rx: None,
@@ -171,7 +171,7 @@ impl SilicaStudioApp {
             addon_utau_scan_status: String::new(),
             addon_utau_scan_rx: None,
             addon_export_sfpk: true,
-            addon_store_llsm: false,
+            addon_store_llsm: true,
             addon_create_project: false,
             addon_running: false,
             addon_rx: None,
@@ -1896,6 +1896,7 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
+                ui.checkbox(&mut self.store_llsm, "High-Definition Voice Quality (Full LLSM)");
                 ui.horizontal(|ui| {
                     ui.label("Auto-Pitch Tuning:");
                     let ap_label = match self.auto_pitch_mode {
