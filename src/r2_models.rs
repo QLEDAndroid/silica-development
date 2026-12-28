@@ -1686,8 +1686,8 @@ fn synth_singer_adapted_exemplar(
         delta_midi.signum()
     };
     let jump_scale = (delta_midi.abs() / 12.0).min(1.0);
-    let overshoot = (0.014 + 0.028 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
-    let prep = 0.008 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
+    let overshoot = (0.005 + 0.011 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
+    let prep = 0.004 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
     let vib_phase = (rng.next_f64() * 2.0 * PI) as f32;
     let vib_f = vib_hz * (0.94 + 0.12 * rng.next_f64() as f32);
 
@@ -1737,7 +1737,7 @@ fn synth_singer_adapted_exemplar(
         } else {
             1.0
         };
-        curve.push([dev.clamp(-0.095, 0.095), v]);
+        curve.push([dev.clamp(-0.045, 0.045), v]);
     }
 
     // Light smoothing pass for natural C1 continuity
@@ -1954,9 +1954,9 @@ pub fn train_and_build_f0model(tracks: &[UnitF0Track]) -> (Vec<u8>, AutoPitchSum
             .map(|_| rng.next_normal_f32() * scale)
             .collect()
     };
-    let s_in = (2.0f32 / (3.0 * 6.0)).sqrt() * 0.5;
-    let s_h = (2.0f32 / (h as f32)).sqrt() * 0.5;
-    let s_out = (1.0f32 / (h as f32)).sqrt() * 0.5;
+    let s_in = (2.0f32 / (3.0 * 6.0)).sqrt() * 0.35;
+    let s_h = (2.0f32 / (h as f32)).sqrt() * 0.35;
+    let s_out = (1.0f32 / (h as f32)).sqrt() * 0.12;
 
     let mut w0_k0 = init_w(h, 6, s_in, &mut rng);
     let mut w0_k1 = init_w(h, 6, s_in, &mut rng);
@@ -1997,11 +1997,11 @@ pub fn train_and_build_f0model(tracks: &[UnitF0Track]) -> (Vec<u8>, AutoPitchSum
         let vr = ex.curve.iter().map(|p| p[1]).sum::<f32>() / (n as f32);
         train_x.push(x6);
         train_y.push([
-            (m0 * 4.0).clamp(-0.6, 0.6),
-            (m1 * 4.0).clamp(-0.6, 0.6),
-            (m2 * 4.0).clamp(-0.6, 0.6),
-            (rms * 6.0).clamp(-0.6, 0.6),
-            (vr - 0.5).clamp(-0.5, 0.5),
+            (m0 * 0.85).clamp(-0.06, 0.06),
+            (m1 * 0.85).clamp(-0.06, 0.06),
+            (m2 * 0.85).clamp(-0.06, 0.06),
+            (rms * 0.90).clamp(0.0, 0.06),
+            ((vr - 0.5) * 0.10).clamp(-0.05, 0.05),
         ]);
     }
 
@@ -2227,26 +2227,30 @@ impl Default for AutoPitchMode {
     }
 }
 
-fn psv0_table_for_language(language: &str, phoneset: &str) -> Vec<(&'static str, &'static str)> {
+fn psv0_table_for_language(language: &str, phoneset: &str) -> (Vec<(&'static str, &'static str)>, Vec<&'static str>) {
     let lang = language.to_ascii_lowercase();
     let ps = phoneset.to_ascii_lowercase();
+    let classes = vec![
+        "liquid", "diphthong", "semivowel", "vowel", "silence",
+        "affricate", "fricative", "aspirate", "stop", "nasal", "breath",
+    ];
     if lang.contains("eng") || ps.contains("arpabet") {
-        vec![
+        (vec![
             ("aa", "vowel"), ("ae", "vowel"), ("ah", "vowel"), ("ao", "vowel"),
             ("aw", "diphthong"), ("ax", "vowel"), ("ay", "diphthong"), ("b", "stop"),
-            ("ch", "affricate"), ("d", "stop"), ("dx", "flap"), ("dr", "affricate"),
+            ("ch", "affricate"), ("d", "stop"), ("dx", "stop"), ("dr", "affricate"),
             ("dh", "fricative"), ("eh", "vowel"), ("er", "vowel"), ("ey", "diphthong"),
-            ("f", "fricative"), ("g", "stop"), ("hh", "fricative"), ("ih", "vowel"),
+            ("f", "fricative"), ("g", "stop"), ("hh", "aspirate"), ("ih", "vowel"),
             ("iy", "vowel"), ("jh", "affricate"), ("k", "stop"), ("l", "liquid"),
             ("m", "nasal"), ("n", "nasal"), ("ng", "nasal"), ("ow", "diphthong"),
-            ("oy", "diphthong"), ("p", "stop"), ("q", "stop"), ("r", "liquid"),
+            ("oy", "diphthong"), ("p", "stop"), ("q", "stop"), ("r", "semivowel"),
             ("s", "fricative"), ("sh", "fricative"), ("t", "stop"), ("tr", "affricate"),
             ("th", "fricative"), ("uh", "vowel"), ("uw", "vowel"), ("v", "fricative"),
             ("w", "semivowel"), ("y", "semivowel"), ("z", "fricative"), ("zh", "fricative"),
-            ("pau", "pause"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
-        ]
+            ("pau", "silence"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
+        ], classes)
     } else if lang.contains("mandarin") || lang.contains("zh") || ps.contains("xsampa") {
-        vec![
+        (vec![
             ("a", "vowel"), ("A", "vowel"), ("o", "vowel"), ("7", "vowel"),
             ("e", "vowel"), ("i", "vowel"), ("u", "vowel"), ("y", "vowel"),
             ("@", "vowel"), ("i\\", "vowel"), ("i`", "vowel"), ("U", "vowel"),
@@ -2256,27 +2260,27 @@ fn psv0_table_for_language(language: &str, phoneset: &str) -> Vec<(&'static str,
             ("f", "fricative"), ("s", "fricative"), ("s`", "fricative"), ("s\\", "fricative"),
             ("x", "fricative"), ("m", "nasal"), ("n", "nasal"), ("N", "nasal"),
             ("l", "liquid"), ("z`", "liquid"), ("w", "semivowel"), ("j", "semivowel"),
-            ("pau", "pause"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
-        ]
+            ("pau", "silence"), ("sil", "silence"), ("cl", "stop"), ("br", "breath"),
+        ], classes)
     } else {
         // Japanese romaji default
-        vec![
+        (vec![
             ("a", "vowel"), ("i", "vowel"), ("u", "vowel"), ("e", "vowel"),
             ("o", "vowel"), ("N", "nasal"), ("k", "stop"), ("ky", "stop"),
             ("g", "stop"), ("gy", "stop"), ("s", "fricative"), ("sh", "fricative"),
             ("z", "fricative"), ("j", "affricate"), ("t", "stop"), ("ch", "affricate"),
             ("ts", "affricate"), ("d", "stop"), ("n", "nasal"), ("ny", "nasal"),
-            ("h", "fricative"), ("hy", "fricative"), ("f", "fricative"), ("b", "stop"),
+            ("h", "aspirate"), ("hy", "aspirate"), ("f", "fricative"), ("b", "stop"),
             ("by", "stop"), ("p", "stop"), ("py", "stop"), ("m", "nasal"),
             ("my", "nasal"), ("y", "semivowel"), ("r", "liquid"), ("ry", "liquid"),
-            ("w", "semivowel"), ("v", "fricative"), ("cl", "stop"), ("pau", "pause"),
+            ("w", "semivowel"), ("v", "fricative"), ("cl", "stop"), ("pau", "silence"),
             ("sil", "silence"), ("br", "breath"),
-        ]
+        ], classes)
     }
 }
 
 fn write_psv0(out: &mut Vec<u8>, language: &str, phoneset: &str) {
-    let tbl = psv0_table_for_language(language, phoneset);
+    let (tbl, classes) = psv0_table_for_language(language, phoneset);
     let mut meta = Vec::with_capacity(1024);
     meta.extend_from_slice(&(tbl.len() as u32).to_le_bytes());
     for (ph, _) in &tbl {
@@ -2286,6 +2290,12 @@ fn write_psv0(out: &mut Vec<u8>, language: &str, phoneset: &str) {
     }
     meta.extend_from_slice(&(tbl.len() as u32).to_le_bytes());
     for (_, cls) in &tbl {
+        let b = cls.as_bytes();
+        meta.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b);
+    }
+    meta.extend_from_slice(&(classes.len() as u32).to_le_bytes());
+    for cls in &classes {
         let b = cls.as_bytes();
         meta.extend_from_slice(&(b.len() as u32).to_le_bytes());
         meta.extend_from_slice(b);
