@@ -7,7 +7,7 @@ use crate::project::{
     default_rules_for_language, is_phone_voiced, is_silence, is_vowel, sanitize_project_for_build,
     ude_phones_for_language, AnnotatedSample, VoiceProject,
 };
-use crate::r2_models::UnitTrainData;
+use crate::r2_models::{train_and_build_f0model, UnitF0Track, UnitTrainData};
 use crate::sfpk::pack_sfpk;
 use rayon::prelude::*;
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -554,6 +554,7 @@ struct PackedUnit {
     extracted_clips: Vec<(String, PhoneClip)>,
     #[allow(dead_code)]
     train_data: Option<UnitTrainData>,
+    f0_track: Option<UnitF0Track>,
 }
 
 fn make_synthetic_cl_br_unit(
@@ -686,6 +687,7 @@ fn make_synthetic_cl_br_unit(
         diphones,
         extracted_clips: Vec::new(),
         train_data: None,
+        f0_track: None,
     }
 }
 
@@ -936,6 +938,7 @@ fn make_spliced_cl_br_unit(
         diphones,
         extracted_clips: Vec::new(),
         train_data: None,
+        f0_track: None,
     }
 }
 
@@ -2057,6 +2060,13 @@ fn analyze_and_pack_unit(
         diphones: smp.phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect(),
         extracted_clips,
         train_data: None,
+        f0_track: Some(UnitF0Track {
+            f0_hz: f0,
+            voiced: v_mask,
+            phonemes: smp.phonemes.clone(),
+            boundaries: final_bnds,
+            median_f0: med_f0,
+        }),
     })
 }
 
@@ -2077,6 +2087,7 @@ pub struct BuildConfig {
     pub analysis_threads: usize, // 0 = Auto
     pub store_llsm: bool,
     pub neural_align: bool,
+    pub train_auto_pitch: bool,
 }
 
 pub enum BuildEvent {
@@ -2704,6 +2715,23 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         );
     }
     writer.add_plaintext(b"psdres.weights", build_res_generator_stream(), false);
+    if cfg.train_auto_pitch {
+        let f0_tracks: Vec<UnitF0Track> = built_groups
+            .iter()
+            .flat_map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.f0_track.clone()))
+            .collect();
+        let (f0_blob, ap_sum) = train_and_build_f0model(&f0_tracks);
+        writer.add_plaintext(b"f0model", f0_blob, false);
+        log(format!(
+            "[Auto-Pitch] Trained Standard f0model (_f0ebv1): {} exemplars ({} real from takes), MIDI {:.0}..{:.0}, vib ~{:.1} cents ({:.1} KB).",
+            ap_sum.num_exemplars,
+            ap_sum.real_exemplars,
+            ap_sum.midi_min,
+            ap_sum.midi_max,
+            ap_sum.mean_vib_cents,
+            ap_sum.blob_bytes as f64 / 1024.0,
+        ));
+    }
     if !use_enc_only {
         let dir_blob = build_unitsynth_encoder_stream(inv.len());
         writer.add_plaintext(b"dir_enc_fwd", dir_blob.clone(), true);

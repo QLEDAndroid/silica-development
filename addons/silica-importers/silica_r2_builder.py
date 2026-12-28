@@ -2690,6 +2690,11 @@ def build_r2_std_from_project(
     res_blob = r2conv.build_res_generator_stream()
     writer.add_plaintext(b"psdres.weights", res_blob, encode_separators=False)
 
+    # Standard Auto-Pitch Tuning model (`b"f0model"` / `_f0ebv1`)
+    f0_blob, f0_info = build_std_f0model_blob([_pitch_to_hz(p) for p in pitch_names])
+    writer.add_plaintext(b"f0model", f0_blob, encode_separators=False)
+    _log(f"[Auto-Pitch] Embedded Standard f0model (_f0ebv1): {f0_info['num_exemplars']} exemplars, MIDI {f0_info['midi_min']:.0f}..{f0_info['midi_max']:.0f} ({f0_info['bytes']/1024.0:.1f} KB).")
+
     # Directional / UnitSynth Encoder Streams & Group Embeddings:
     # Only emit when a donor supplies real trained unitsynth weights; donor-free High-Detail Mode
     # uses unitsynth=['', ''] (direct LLSM concatenation without dummy 21 MB neural weights).

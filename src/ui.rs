@@ -48,6 +48,7 @@ pub struct SilicaStudioApp {
     show_pitch_curve: bool,
     store_llsm: bool,
     neural_align: bool,
+    train_auto_pitch: bool,
     import_rx: Option<Receiver<ImportEvent>>,
     is_importing: bool,
 
@@ -142,6 +143,7 @@ impl SilicaStudioApp {
             show_pitch_curve: true,
             store_llsm: false,
             neural_align: true,
+            train_auto_pitch: true,
             import_rx: None,
             is_importing: false,
             build_rx: None,
@@ -453,6 +455,7 @@ impl SilicaStudioApp {
             analysis_threads: self.analysis_threads,
             store_llsm: self.store_llsm,
             neural_align: self.neural_align,
+            train_auto_pitch: self.train_auto_pitch,
         };
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
@@ -1893,6 +1896,7 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
+                ui.checkbox(&mut self.train_auto_pitch, "Train Standard Auto-Pitch (f0model)");
                 let mut toggle_vm_group: Option<String> = None;
                 let mut alias_edit: Option<(String, String)> = None;
                 let mut rename_commit: Option<(String, String)> = None;

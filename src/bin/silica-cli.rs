@@ -489,6 +489,7 @@ struct BuildParams {
     analysis_threads: usize,
     store_llsm: bool,
     neural_align: bool,
+    train_auto_pitch: bool,
 }
 
 fn parse_pitch_mode(s: &str) -> Result<dsp::PitchEstimatorMode, String> {
@@ -522,6 +523,7 @@ fn op_build(params: BuildParams, stream_logs: bool) -> Result<Value, String> {
         analysis_threads: params.analysis_threads,
         store_llsm: params.store_llsm,
         neural_align: params.neural_align,
+        train_auto_pitch: params.train_auto_pitch,
     };
 
     let (tx, rx) = mpsc::channel();
@@ -939,6 +941,7 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         analysis_threads: threads,
         store_llsm: has_flag(args, "--hq"),
         neural_align: !has_flag(args, "--no-neural-align"),
+        train_auto_pitch: !has_flag(args, "--no-autopitch"),
     };
     op_build(params, stream_logs)
 }
@@ -1294,7 +1297,8 @@ fn mcp_tools_schema() -> Value {
                     "auto_sanitize": { "type": "boolean" },
                     "export_sfpk": { "type": "boolean" },
                     "synth_missing_cl_br": { "type": "boolean" },
-                    "store_llsm": { "type": "boolean" }
+                    "store_llsm": { "type": "boolean" },
+                    "train_auto_pitch": { "type": "boolean" }
                 },
                 "required": ["project_dir", "output_nofs"]
             }
@@ -1493,6 +1497,7 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 analysis_threads: args.get("threads").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 store_llsm: args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),
                 neural_align: args.get("neural_align").and_then(|v| v.as_bool()).unwrap_or(true),
+                train_auto_pitch: args.get("train_auto_pitch").and_then(|v| v.as_bool()).unwrap_or(true),
             };
             op_build(params, false)
         }

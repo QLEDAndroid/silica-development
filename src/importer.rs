@@ -634,7 +634,8 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
 
             let scale = (f0 * 4.0 / sample_rate as f32).sqrt();
             for h in 0..nh {
-                let hz = (h + 1) as f32 * f0;
+                let k = (h + 1) as f32;
+                let hz = k * f0;
                 let fbin = ((hz / f_nyq) * 1024.0).clamp(0.0, 1023.999);
                 let b0 = fbin as usize;
                 let b1 = (b0 + 1).min(1024);
@@ -645,8 +646,17 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
                 let bap = interp_bap5(&bap5, hz / f_nyq);
                 // Preserve crisp harmonic clarity on vowels (linear bap5 power split)
                 let h_weight = (1.0 - bap * bap).clamp(0.0, 1.0).sqrt();
+                // Frequency-dependent all-pass phase dispersion (STRAIGHT/WORLD/libllsm2):
+                // Below ~650 Hz keep exact minimum-phase + natural glottal phase (-pi/2) for warm F0/F1;
+                // above 650 Hz smoothly ramp in stationary Weyl-equidistributed dispersion by 2.8 kHz
+                // so low-F0 voices (e.g. 200 Hz / 90+ harmonics) never stack into a buzzy Dirac pulse train.
+                let u_disp = ((hz - 650.0) / 2150.0).clamp(0.0, 1.0);
+                let w_disp = u_disp * u_disp * (3.0 - 2.0 * u_disp);
+                let weyl = (k * k * 0.618_034_f32 + k * 0.381_966_f32).fract();
+                let disp_phase = (weyl * 2.0 - 1.0) * std::f32::consts::PI;
+                let glottal_phase = -std::f32::consts::FRAC_PI_2;
                 cur_amps[h] = lv.exp() * scale * h_weight;
-                cur_minphase[h] = mp;
+                cur_minphase[h] = mp + glottal_phase + w_disp * disp_phase;
             }
         }
 
@@ -655,6 +665,11 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
         let f0_end = if cur_voiced { f0 } else { f0_start };
         if !prev_voiced && cur_voiced {
             prev_minphase = cur_minphase;
+        } else if cur_voiced && nh > prev_nh {
+            // Initialize newly appearing upper harmonics cleanly to avoid 5 ms fade-in phase chirps
+            for h in prev_nh..nh {
+                prev_minphase[h] = cur_minphase[h];
+            }
         }
         let active_nh = nh.max(prev_nh);
         if active_nh > 0 {
