@@ -1,5 +1,5 @@
 use rustfft::{num_complex::Complex, FftPlanner};
-use crate::dsp::{CoderTables, F_NYQ, HOP_SAMPLES, SAMPLE_RATE};
+use crate::dsp::{CoderTables, HOP_SAMPLES, SAMPLE_RATE};
 use crate::nofs::{lcg_xor_bytes, NOFS_MAGIC, NOFS_PAGE_SIZE, NOFS_TYPE_PLAINTEXT, NOFS_TYPE_TABLE_HEADER};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -243,10 +243,14 @@ fn discover_nofs_groups(cfg: &HashMap<String, Vec<String>>) -> Vec<String> {
             }
         }
     }
+    drop(push_unique);
     if out.is_empty() {
         if let Some(dg) = cfg.get("default_group") {
             for g in dg {
-                push_unique(g);
+                let t = g.trim();
+                if !t.is_empty() && t != "singing" && !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                }
             }
         }
     }
