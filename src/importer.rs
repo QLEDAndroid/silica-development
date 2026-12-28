@@ -217,40 +217,102 @@ fn extract_nofs_hop_and_sr(x91_data: &[u8]) -> (usize, usize) {
     (HOP_SAMPLES, SAMPLE_RATE)
 }
 
-fn discover_nofs_groups(cfg: &HashMap<String, Vec<String>>) -> Vec<String> {
+fn is_pure_pitch_group_name(name: &str) -> bool {
+    let b = name.trim().as_bytes();
+    if b.len() < 2 || b.len() > 3 {
+        return false;
+    }
+    let note_ok = matches!(b[0], b'A'..=b'G' | b'a'..=b'g');
+    if !note_ok {
+        return false;
+    }
+    if b.len() == 2 {
+        b[1].is_ascii_digit()
+    } else {
+        matches!(b[1], b'#' | b's' | b'S' | b'b' | b'B') && b[2].is_ascii_digit()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn discover_nofs_groups(
+    cfg: &HashMap<String, Vec<String>>,
+    entries: &HashMap<Vec<u8>, ParsedNofsEntry>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |g: &str| {
+    let push_unique = |out: &mut Vec<String>, g: &str| {
         let t = g.trim();
-        if !t.is_empty() && t != "singing" && !out.iter().any(|x| x == t) {
+        if !t.is_empty()
+            && t != "singing"
+            && !t.starts_with('.')
+            && !t.contains('/')
+            && !t.contains('\\')
+            && !out.iter().any(|x| x == t)
+        {
             out.push(t.to_string());
         }
     };
-    if let Some(ptg) = cfg.get("pt_group") {
-        for g in ptg {
-            push_unique(g);
-        }
-    }
-    if let Some(gpri) = cfg.get("group_priority") {
-        for g in gpri {
-            push_unique(g);
+
+    for key in ["pt_group", "group_priority", "groups", "vc_group", "vocal_modes"] {
+        if let Some(vals) = cfg.get(key) {
+            for g in vals {
+                for part in g.split(',') {
+                    push_unique(&mut out, part);
+                }
+            }
         }
     }
     if let Some(gmap) = cfg.get("group_mapdir") {
         // group_mapdir rows are flattened [label, dir, label, dir, ...]
         for chunk in gmap.chunks(2) {
             if chunk.len() == 2 {
-                push_unique(&chunk[1]);
+                push_unique(&mut out, &chunk[1]);
             }
         }
     }
-    drop(push_unique);
+    if let Some(dot_groups) = entries.get(b".groups".as_slice()) {
+        let txt = String::from_utf8_lossy(&dot_groups.data);
+        for part in txt.split(',') {
+            push_unique(&mut out, part);
+        }
+    }
+
+    // Full archive key scan: catch EVERY pitch & voice-color group present in the .nofs
+    // regardless of whether it was listed in pt_group / group_priority / group_mapdir!
+    let mut archive_groups: Vec<String> = Vec::new();
+    for k in entries.keys() {
+        let prefix_opt = if k.len() > 2 && (k.ends_with(&[0x82, 0x93]) || k.ends_with(&[b'/', 0x93])) {
+            Some(&k[..k.len() - 2])
+        } else if let Some(pos) = find_subslice(k, &[0x82, 0xA3, 0x82]) {
+            if pos > 0 { Some(&k[..pos]) } else { None }
+        } else if let Some(pos) = find_subslice(k, &[b'/', 0xA3, b'/']) {
+            if pos > 0 { Some(&k[..pos]) } else { None }
+        } else {
+            None
+        };
+        if let Some(pref) = prefix_opt {
+            if let Ok(gname) = std::str::from_utf8(pref) {
+                let t = gname.trim();
+                if !t.is_empty() && !t.starts_with('.') && !archive_groups.iter().any(|x| x == t) {
+                    archive_groups.push(t.to_string());
+                }
+            }
+        }
+    }
+    archive_groups.sort();
+    for g in archive_groups {
+        push_unique(&mut out, &g);
+    }
+
     if out.is_empty() {
         if let Some(dg) = cfg.get("default_group") {
             for g in dg {
-                let t = g.trim();
-                if !t.is_empty() && t != "singing" && !out.iter().any(|x| x == t) {
-                    out.push(t.to_string());
-                }
+                push_unique(&mut out, g);
             }
         }
     }
@@ -258,6 +320,72 @@ fn discover_nofs_groups(cfg: &HashMap<String, Vec<String>>) -> Vec<String> {
         out.push("C4".to_string());
     }
     out
+}
+
+fn collect_group_unit_names(
+    grp: &str,
+    entries: &HashMap<Vec<u8>, ParsedNofsEntry>,
+) -> Vec<String> {
+    // 1. Try official [0x82, 0x93] and Silica [b'/', 0x93] catalog entries
+    for sep in [0x82u8, b'/'] {
+        let mut cat_k = grp.as_bytes().to_vec();
+        cat_k.push(sep);
+        cat_k.push(0x93);
+        if let Some(e) = entries.get(&cat_k) {
+            if let Some(list) = decode_feff_strings(&e.data).remove("entries") {
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+    }
+    // 2. Fallback: scan <grp>/<0xA3>/<unit>.lcod keys directly
+    let mut found: Vec<String> = Vec::new();
+    let pref_off: Vec<u8> = [grp.as_bytes(), &[0x82, 0xA3, 0x82]].concat();
+    let pref_sil: Vec<u8> = [grp.as_bytes(), &[b'/', 0xA3, b'/']].concat();
+    let suf_off: &[u8] = &[0x81, b'l', b'c', b'o', b'd'];
+    let suf_sil: &[u8] = b".lcod";
+    for k in entries.keys() {
+        let rest = if let Some(r) = k.strip_prefix(pref_off.as_slice()) {
+            r.strip_suffix(suf_off)
+        } else if let Some(r) = k.strip_prefix(pref_sil.as_slice()) {
+            r.strip_suffix(suf_sil)
+        } else {
+            None
+        };
+        if let Some(ub) = rest {
+            if let Ok(u) = std::str::from_utf8(ub) {
+                if !u.is_empty() && !found.iter().any(|x| x == u) {
+                    found.push(u.to_string());
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn lookup_unit_txt_and_lcod<'a>(
+    grp: &str,
+    uname: &str,
+    entries: &'a HashMap<Vec<u8>, ParsedNofsEntry>,
+) -> Option<(&'a ParsedNofsEntry, &'a ParsedNofsEntry)> {
+    for (sep, dot) in [(0x82u8, 0x81u8), (b'/', b'.')] {
+        let mut k_txt = grp.as_bytes().to_vec();
+        k_txt.extend_from_slice(&[sep, 0xA1, sep]);
+        k_txt.extend_from_slice(uname.as_bytes());
+        k_txt.extend_from_slice(&[dot, b't', b'x', b't']);
+
+        let mut k_lcod = grp.as_bytes().to_vec();
+        k_lcod.extend_from_slice(&[sep, 0xA3, sep]);
+        k_lcod.extend_from_slice(uname.as_bytes());
+        k_lcod.extend_from_slice(&[dot, b'l', b'c', b'o', b'd']);
+
+        if let (Some(e_txt), Some(e_lcod)) = (entries.get(&k_txt), entries.get(&k_lcod)) {
+            return Some((e_txt, e_lcod));
+        }
+    }
+    None
 }
 
 fn decode_txt_segments(blob: &[u8]) -> Vec<(f64, String)> {
@@ -649,21 +777,67 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                 nofs_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported_Voice".into())
             });
         let (hop_samples, sample_rate) = extract_nofs_hop_and_sr(&x91.data);
-        let groups: Vec<String> = discover_nofs_groups(&cfg);
+        let groups: Vec<String> = discover_nofs_groups(&cfg, &entries);
 
         if let Err(e) = std::fs::create_dir_all(&out_dir) {
             let _ = tx.send(ImportEvent::Finished(Err(format!("Failed to create output folder: {e}"))));
             return;
         }
+        // Build alias map from group_mapdir [label, dir, ...] so voice color labels are preserved
+        let mut dir_to_label: HashMap<String, String> = HashMap::new();
+        if let Some(gmap) = cfg.get("group_mapdir") {
+            for chunk in gmap.chunks(2) {
+                if chunk.len() == 2 {
+                    let lbl = chunk[0].trim();
+                    let dir = chunk[1].trim();
+                    if !lbl.is_empty() && !dir.is_empty() {
+                        dir_to_label.entry(dir.to_string()).or_insert_with(|| lbl.to_string());
+                    }
+                }
+            }
+        }
+        let sub_libs: Vec<serde_json::Value> = groups
+            .iter()
+            .map(|g| {
+                let lbl = dir_to_label.get(g).cloned();
+                let is_vc = !is_pure_pitch_group_name(g)
+                    || lbl.as_deref().map(|l| !is_pure_pitch_group_name(l)).unwrap_or(false);
+                let mut obj = serde_json::json!({
+                    "name": g,
+                    "is_vocal_mode": is_vc,
+                });
+                if let Some(al) = lbl {
+                    if al != *g {
+                        obj["alias"] = serde_json::Value::String(al);
+                    }
+                }
+                obj
+            })
+            .collect();
+
         let meta = serde_json::json!({
             "name": name,
             "version": "100",
             "language": lang,
             "phoneset": phoneset,
             "default_group": groups.first().cloned().unwrap_or_else(|| "C4".into()),
+            "sub_libraries": sub_libs,
         });
         let _ = std::fs::write(
             out_dir.join("project.json"),
+            serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        );
+        let safe_sldb: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let sldb_name = if safe_sldb.trim_matches('_').is_empty() {
+            "Imported_Voice".to_string()
+        } else {
+            safe_sldb
+        };
+        let _ = std::fs::write(
+            out_dir.join(format!("{sldb_name}.sldb")),
             serde_json::to_string_pretty(&meta).unwrap_or_default(),
         );
 
@@ -673,28 +847,13 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
         for (gi, grp) in groups.iter().enumerate() {
             let g_dir = out_dir.join(grp);
             let _ = std::fs::create_dir_all(&g_dir);
-            let mut cat_k = grp.as_bytes().to_vec();
-            cat_k.extend_from_slice(&[0x82, 0x93]);
-            let unit_names: Vec<String> = entries
-                .get(&cat_k)
-                .map(|e| decode_feff_strings(&e.data).remove("entries").unwrap_or_default())
-                .unwrap_or_default();
+            let unit_names: Vec<String> = collect_group_unit_names(grp, &entries);
             let _ = tx.send(ImportEvent::Log(format!(
                 "Importing group '{grp}' ({} units) ...",
                 unit_names.len()
             )));
             for (ui_i, uname) in unit_names.iter().enumerate() {
-                let mut k_txt = grp.as_bytes().to_vec();
-                k_txt.extend_from_slice(&[0x82, 0xA1, 0x82]);
-                k_txt.extend_from_slice(uname.as_bytes());
-                k_txt.extend_from_slice(&[0x81, b't', b'x', b't']);
-
-                let mut k_lcod = grp.as_bytes().to_vec();
-                k_lcod.extend_from_slice(&[0x82, 0xA3, 0x82]);
-                k_lcod.extend_from_slice(uname.as_bytes());
-                k_lcod.extend_from_slice(&[0x81, b'l', b'c', b'o', b'd']);
-
-                let (Some(e_txt), Some(e_lcod)) = (entries.get(&k_txt), entries.get(&k_lcod)) else {
+                let Some((e_txt, e_lcod)) = lookup_unit_txt_and_lcod(grp, uname, &entries) else {
                     continue;
                 };
                 let segs = decode_txt_segments(&e_txt.data);
@@ -918,7 +1077,7 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
         .get(&vec![0x91u8])
         .map(|e| extract_nofs_hop_and_sr(&e.data))
         .unwrap_or((HOP_SAMPLES, SAMPLE_RATE));
-    let group_names: Vec<String> = discover_nofs_groups(&cfg);
+    let group_names: Vec<String> = discover_nofs_groups(&cfg, &entries);
 
     if group_names.is_empty() {
         return Err("No voice groups found in .nofs archive.".into());
