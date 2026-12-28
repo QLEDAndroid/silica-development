@@ -48,7 +48,7 @@ pub struct SilicaStudioApp {
     show_pitch_curve: bool,
     store_llsm: bool,
     neural_align: bool,
-    train_auto_pitch: bool,
+    auto_pitch_mode: crate::r2_models::AutoPitchMode,
     import_rx: Option<Receiver<ImportEvent>>,
     is_importing: bool,
 
@@ -143,7 +143,7 @@ impl SilicaStudioApp {
             show_pitch_curve: true,
             store_llsm: false,
             neural_align: true,
-            train_auto_pitch: true,
+            auto_pitch_mode: crate::r2_models::AutoPitchMode::Gen1,
             import_rx: None,
             is_importing: false,
             build_rx: None,
@@ -455,7 +455,7 @@ impl SilicaStudioApp {
             analysis_threads: self.analysis_threads,
             store_llsm: self.store_llsm,
             neural_align: self.neural_align,
-            train_auto_pitch: self.train_auto_pitch,
+            auto_pitch_mode: self.auto_pitch_mode,
         };
         let (tx, rx) = mpsc::channel();
         self.build_rx = Some(rx);
@@ -1896,7 +1896,21 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
                 ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
-                ui.checkbox(&mut self.train_auto_pitch, "Train Standard Auto-Pitch (f0model)");
+                ui.horizontal(|ui| {
+                    ui.label("Auto-Pitch:");
+                    let ap_label = match self.auto_pitch_mode {
+                        crate::r2_models::AutoPitchMode::Gen1 => "Gen-1 Exemplar (f0model)",
+                        crate::r2_models::AutoPitchMode::Gen3 => "Gen-3 WaveNet (f0model-g3)",
+                        crate::r2_models::AutoPitchMode::Off => "Off",
+                    };
+                    egui::ComboBox::from_id_salt("auto_pitch_mode")
+                        .selected_text(ap_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen1, "Gen-1 Exemplar (f0model)");
+                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Gen3, "Gen-3 WaveNet (f0model-g3)");
+                            ui.selectable_value(&mut self.auto_pitch_mode, crate::r2_models::AutoPitchMode::Off, "Off");
+                        });
+                });
                 let mut toggle_vm_group: Option<String> = None;
                 let mut alias_edit: Option<(String, String)> = None;
                 let mut rename_commit: Option<(String, String)> = None;

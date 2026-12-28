@@ -512,12 +512,22 @@ fn decode_bap5_tail(row: &[u8]) -> [f32; 5] {
 }
 
 #[inline]
-fn interp_bap5(bap5: &[f32; 5], norm_freq: f32) -> f32 {
-    // Smooth piecewise-linear interpolation across the 5 uniform band centers [0.1, 0.3, 0.5, 0.7, 0.9]
-    let pos = (norm_freq.clamp(0.0, 1.0) * 5.0 - 0.5).clamp(0.0, 4.0);
-    let idx = (pos.floor() as usize).min(3);
-    let frac = pos - idx as f32;
-    (bap5[idx] + (bap5[idx + 1] - bap5[idx]) * frac).clamp(0.0, 1.0)
+fn interp_bap5(bap5: &[f32; 5], hz: f32) -> f32 {
+    // libllsm2 / SynthV channel-aligned 5-band aperiodicity centers (matching voc_chanfreq=[3k, 6k, 10k])
+    const CENTERS_HZ: [f32; 5] = [500.0, 3000.0, 6000.0, 10000.0, 16000.0];
+    if hz <= CENTERS_HZ[0] {
+        return bap5[0].clamp(0.0, 1.0);
+    }
+    if hz >= CENTERS_HZ[4] {
+        return bap5[4].clamp(0.0, 1.0);
+    }
+    for i in 0..4 {
+        if hz <= CENTERS_HZ[i + 1] {
+            let t = (hz - CENTERS_HZ[i]) / (CENTERS_HZ[i + 1] - CENTERS_HZ[i]);
+            return (bap5[i] + (bap5[i + 1] - bap5[i]) * t).clamp(0.0, 1.0);
+        }
+    }
+    bap5[4].clamp(0.0, 1.0)
 }
 
 fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTables, hop_samples: usize, sample_rate: usize, out_wav: &Path) -> Result<(), String> {
@@ -551,9 +561,9 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
         .collect();
     let mut nbuf = vec![Complex::new(0.0f32, 0.0f32); NOISE_FFT];
 
-    // Precompute smooth 5-band noise scale (1024-pt OLA Hann normalized to hop_samples)
+    // Exact Parseval-matched OLA Hann noise scale so PSD_harm + PSD_noise = 2*M^2/sr
     let ola_gain = (hop_samples as f32 / (0.375 * NOISE_FFT as f32)).sqrt();
-    let noise_scale = (0.22 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let noise_scale = (1.0 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
     for (fi, &ioff) in item_offsets.iter().enumerate() {
         let p = ioff as usize;
@@ -570,6 +580,7 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
         }
         let voiced = row[0] > 0;
         let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap()).clamp(60.0, 1400.0);
+        let rd = u16::from_le_bytes([row[5], row[6]]) as f32 * (5.0 / 65535.0);
         let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
         let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
         let Some(sp64) = decode_predictor8_64(row, cmin, cmax) else {
@@ -643,8 +654,10 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
                 // Sub-bin log-magnitude & minimum-phase linear interpolation (zero zipper noise)
                 let lv = log_mag1025[b0] + (log_mag1025[b1] - log_mag1025[b0]) * frac;
                 let mp = cep_buf[b0].im + (cep_buf[b1].im - cep_buf[b0].im) * frac;
-                let bap = interp_bap5(&bap5, hz / f_nyq);
-                // Preserve crisp harmonic clarity on vowels (linear bap5 power split)
+                let bap_raw = interp_bap5(&bap5, hz);
+                let rd_breath = ((rd - 1.45) * 0.22).clamp(0.0, 0.40) * (hz / 6000.0).clamp(0.0, 1.0);
+                let bap = bap_raw.max(rd_breath).clamp(0.0, 1.0);
+                // Exact orthogonal harmonic/aperiodic power split
                 let h_weight = (1.0 - bap * bap).clamp(0.0, 1.0).sqrt();
                 // Frequency-dependent all-pass phase dispersion (STRAIGHT/WORLD/libllsm2):
                 // Below ~650 Hz keep exact minimum-phase + natural glottal phase (-pi/2) for warm F0/F1;
@@ -719,10 +732,10 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
                 let frac = fbin - b0 as f32;
                 let m_spec = mag1025[b0] + (mag1025[b1] - mag1025[b0]) * frac;
                 let a_weight = if cur_voiced {
-                    let bap = interp_bap5(&bap5, norm_f);
-                    // Linear-power aperiodicity suppresses spurious hiss on clean vowels (-12 dB)
-                    // while keeping genuine breathiness and unvoiced consonants intact
-                    bap.powf(1.25)
+                    let hz = norm_f * f_nyq;
+                    let bap_raw = interp_bap5(&bap5, hz);
+                    let rd_breath = ((rd - 1.45) * 0.22).clamp(0.0, 0.40) * (hz / 6000.0).clamp(0.0, 1.0);
+                    bap_raw.max(rd_breath).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };

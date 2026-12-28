@@ -489,7 +489,7 @@ struct BuildParams {
     analysis_threads: usize,
     store_llsm: bool,
     neural_align: bool,
-    train_auto_pitch: bool,
+    auto_pitch_mode: silica_studio::r2_models::AutoPitchMode,
 }
 
 fn parse_pitch_mode(s: &str) -> Result<dsp::PitchEstimatorMode, String> {
@@ -523,7 +523,7 @@ fn op_build(params: BuildParams, stream_logs: bool) -> Result<Value, String> {
         analysis_threads: params.analysis_threads,
         store_llsm: params.store_llsm,
         neural_align: params.neural_align,
-        train_auto_pitch: params.train_auto_pitch,
+        auto_pitch_mode: params.auto_pitch_mode,
     };
 
     let (tx, rx) = mpsc::channel();
@@ -941,7 +941,15 @@ fn cli_build(args: &[String], stream_logs: bool) -> Result<Value, String> {
         analysis_threads: threads,
         store_llsm: has_flag(args, "--hq"),
         neural_align: !has_flag(args, "--no-neural-align"),
-        train_auto_pitch: !has_flag(args, "--no-autopitch"),
+        auto_pitch_mode: if has_flag(args, "--no-autopitch") {
+            silica_studio::r2_models::AutoPitchMode::Off
+        } else {
+            match flag_val(args, "--autopitch").as_deref() {
+                Some("off") | Some("none") => silica_studio::r2_models::AutoPitchMode::Off,
+                Some("gen3") | Some("g3") => silica_studio::r2_models::AutoPitchMode::Gen3,
+                _ => silica_studio::r2_models::AutoPitchMode::Gen1,
+            }
+        },
     };
     op_build(params, stream_logs)
 }
@@ -1298,7 +1306,8 @@ fn mcp_tools_schema() -> Value {
                     "export_sfpk": { "type": "boolean" },
                     "synth_missing_cl_br": { "type": "boolean" },
                     "store_llsm": { "type": "boolean" },
-                    "train_auto_pitch": { "type": "boolean" }
+                    "train_auto_pitch": { "type": "boolean" },
+                    "auto_pitch_mode": { "type": "string", "enum": ["gen1", "gen3", "off"] }
                 },
                 "required": ["project_dir", "output_nofs"]
             }
@@ -1497,7 +1506,16 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<Value, String> {
                 analysis_threads: args.get("threads").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 store_llsm: args.get("store_llsm").and_then(|v| v.as_bool()).unwrap_or(false),
                 neural_align: args.get("neural_align").and_then(|v| v.as_bool()).unwrap_or(true),
-                train_auto_pitch: args.get("train_auto_pitch").and_then(|v| v.as_bool()).unwrap_or(true),
+                auto_pitch_mode: match args.get("auto_pitch_mode").and_then(|v| v.as_str()) {
+                    Some("gen3") | Some("g3") => silica_studio::r2_models::AutoPitchMode::Gen3,
+                    Some("off") | Some("none") => silica_studio::r2_models::AutoPitchMode::Off,
+                    Some("gen1") | Some("g1") => silica_studio::r2_models::AutoPitchMode::Gen1,
+                    _ => if args.get("train_auto_pitch").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        silica_studio::r2_models::AutoPitchMode::Gen1
+                    } else {
+                        silica_studio::r2_models::AutoPitchMode::Off
+                    },
+                },
             };
             op_build(params, false)
         }
