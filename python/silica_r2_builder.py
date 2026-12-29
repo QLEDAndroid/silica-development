@@ -1424,7 +1424,7 @@ def build_llsm_table_from_features(
                 for m in ch256_masks
             ]
 
-        _trs_item = trs_map.get(t) if trs_map else None
+        _ = trs_map
         llsm_frames.append(
             r2conv.R1AnalyzedFrame(
                 f0=f0_t,
@@ -1437,12 +1437,6 @@ def build_llsm_table_from_features(
                 noise_scale=1.0,
                 noise_psd=noise_psd_256,
                 noise_dc=ndc,
-                has_transition=bool(_trs_item is not None),
-                trs_count=len(_trs_item[2]) if _trs_item is not None else 0,
-                trs_f0=_trs_item[0] if _trs_item is not None else 0.0,
-                trs_type=0,
-                trs_scale=_trs_item[1] if _trs_item is not None else 0.0,
-                trs_values=_trs_item[2] if _trs_item is not None else [],
             )
         )
 
@@ -2519,56 +2513,7 @@ def build_r2_std_from_project(
             txt_b = pack_txt_from_boundaries(smp_phs, smp_bnds)
             txtp_b = build_acoustic_txtp_from_wav(txt_b, x, SAMPLE_RATE)
             ld, li, td, ti = pack_lcod72_and_thumb_arrays(v, f0, rd, sp64, bp5)
-            _trs_map: Optional[Dict[int, Tuple[float, float, List[int]]]] = None
-            if store_llsm:
-                _trs_map = {}
-                _plosive_set = {"p", "t", "k", "ch", "tr", "ts", "py", "ty", "ky", "kw", "q", "ph", "kh", "tsh", "ts\\", "ts\\h", "ts`", "ts`h", "p_t", "t_t", "k_t"}
-                for _si, _ph in enumerate(smp_phs):
-                    if _ph not in _plosive_set:
-                        continue
-                    _fa = max(0, int(round(smp_bnds[_si] / HOP_SIZE)))
-                    _fb = min(len(v), int(round(smp_bnds[_si + 1] / HOP_SIZE)))
-                    if _fb <= _fa:
-                        continue
-                    _best_fi = None
-                    _best_e = 1e-6
-                    for _fi in range(_fa, _fb):
-                        if v[_fi] > 0.5:
-                            continue
-                        _s0 = _fi * HOP_SAMPLES
-                        _s1 = min(len(x), _s0 + HOP_SAMPLES)
-                        if _s1 > _s0 + 4:
-                            _e = float(np.mean(x[_s0:_s1] ** 2))
-                            if _e > _best_e:
-                                _best_e = _e
-                                _best_fi = _fi
-                    if _best_fi is not None:
-                        _t_cnt = 529
-                        _half = _t_cnt // 2
-                        _e_thresh = max(1e-6, _best_e * 0.05)
-                        for _fi in range(_fa, _fb):
-                            if v[_fi] > 0.5:
-                                continue
-                            _s0 = _fi * HOP_SAMPLES
-                            _s1 = min(len(x), _s0 + HOP_SAMPLES)
-                            if _s1 <= _s0 + 4:
-                                continue
-                            _e = float(np.mean(x[_s0:_s1] ** 2))
-                            if _fi != _best_fi and _e < _e_thresh:
-                                continue
-                            _center = _fi * HOP_SAMPLES + HOP_SAMPLES // 2
-                            _sl = np.zeros(_t_cnt, dtype=np.float32)
-                            _a0 = max(0, _center - _half)
-                            _a1 = min(len(x), _center + (_t_cnt - _half))
-                            if _a1 > _a0:
-                                _dst0 = _a0 - (_center - _half)
-                                _sl[_dst0:_dst0 + (_a1 - _a0)] = x[_a0:_a1]
-                            _tpk = float(np.max(np.abs(_sl)))
-                            if _tpk > 1e-4:
-                                _toff = -float(_half) / float(SAMPLE_RATE)
-                                _q = np.clip(np.rint((_sl / _tpk) * 32767.0), -32767, 32767).astype(np.int16).tolist()
-                                _trs_map[_fi] = (_toff, _tpk, _q)
-            llsm_pair = build_llsm_table_from_features(v, f0, rd, sp64, bp5, hop_size=HOP_SIZE, spec_psd_1025=cal_psd, trs_map=_trs_map) if store_llsm else None
+            llsm_pair = build_llsm_table_from_features(v, f0, rd, sp64, bp5, hop_size=HOP_SIZE, spec_psd_1025=cal_psd) if store_llsm else None
             return (u_i, len(v), med_f0_u, smp_phs, cand_clips, (str(u_i), txt_b, txtp_b, td, ti, ld, li, llsm_pair))
 
         if n_workers > 1 and len(samples) > 1:

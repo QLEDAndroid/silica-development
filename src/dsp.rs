@@ -979,13 +979,8 @@ fn build_llsm_table_from_features(
         item.push(1u8);
         item.extend_from_slice(&(blob8_empty.len() as i32).to_le_bytes());
         item.extend_from_slice(&blob8_empty);
-        if let Some(Some(tblob)) = trs_blobs.and_then(|tb| tb.get(t)) {
-            item.push(1u8);
-            item.extend_from_slice(&(tblob.len() as i32).to_le_bytes());
-            item.extend_from_slice(tblob);
-        } else {
-            item.push(0u8);
-        }
+        let _ = trs_blobs;
+        item.push(0u8);
 
         items.push(item);
     }
@@ -2611,66 +2606,7 @@ fn analyze_and_pack_unit(
                 cal_psd_1025[fi][b] = (2.0 * lv).exp().max(1e-12);
             }
         }
-        let mut trs_blobs: Vec<Option<Vec<u8>>> = vec![None; n_frames];
-        for si in 0..smp.phonemes.len() {
-            let fa = ((smp.boundaries[si] / HOP_SEC).round() as usize).min(n_frames);
-            let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as usize).min(n_frames);
-            if fb <= fa || u_class[fa] != 1 {
-                continue;
-            }
-            let mut best_fi = None;
-            let mut best_e = 1e-6f32;
-            for fi in fa..fb {
-                if v_mask[fi] || sil_mask[fi] { continue; }
-                let s0 = fi * HOP_SAMPLES;
-                let s1 = (s0 + HOP_SAMPLES).min(x.len());
-                if s1 > s0 + 4 {
-                    let e: f32 = x[s0..s1].iter().map(|&v| v * v).sum::<f32>() / (s1 - s0) as f32;
-                    if e > best_e {
-                        best_e = e;
-                        best_fi = Some(fi);
-                    }
-                }
-            }
-            if let Some(pk_fi) = best_fi {
-                let t_cnt = 529usize; // ~12 ms transient burst window at 44.1 kHz
-                let half = t_cnt / 2;
-                let e_thresh = (best_e * 0.05).max(1e-6);
-                for fi in fa..fb {
-                    if v_mask[fi] || sil_mask[fi] { continue; }
-                    let s0 = fi * HOP_SAMPLES;
-                    let s1 = (s0 + HOP_SAMPLES).min(x.len());
-                    if s1 <= s0 + 4 { continue; }
-                    let e: f32 = x[s0..s1].iter().map(|&v| v * v).sum::<f32>() / (s1 - s0) as f32;
-                    if fi != pk_fi && e < e_thresh { continue; }
-                    let center = fi * HOP_SAMPLES + HOP_SAMPLES / 2;
-                    let mut t_slice = vec![0.0f32; t_cnt];
-                    let mut t_peak = 0.0f32;
-                    for i in 0..t_cnt {
-                        let idx = center as isize + i as isize - half as isize;
-                        if idx >= 0 && (idx as usize) < x.len() {
-                            let v = x[idx as usize];
-                            t_slice[i] = v;
-                            t_peak = t_peak.max(v.abs());
-                        }
-                    }
-                    if t_peak > 1e-4 {
-                        let toff = -(half as f32) / SAMPLE_RATE as f32;
-                        let mut blob9 = Vec::with_capacity(16 + t_cnt * 2);
-                        blob9.extend_from_slice(&(t_cnt as i32).to_le_bytes());
-                        blob9.extend_from_slice(&(SAMPLE_RATE as f32).to_le_bytes());
-                        blob9.extend_from_slice(&toff.to_le_bytes());
-                        blob9.extend_from_slice(&t_peak.to_le_bytes());
-                        for &v in &t_slice {
-                            let q = ((v / t_peak) * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-                            blob9.extend_from_slice(&q.to_le_bytes());
-                        }
-                        trs_blobs[fi] = Some(blob9);
-                    }
-                }
-            }
-        }
-        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), Some(&trs_blobs), tables, HOP_SEC as f32)
+        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), None, tables, HOP_SEC as f32)
     } else {
         (Vec::new(), Vec::new())
     };
