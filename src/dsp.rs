@@ -1155,7 +1155,7 @@ fn make_synthetic_cl_br_unit(
         thumb_items.push(item);
     }
 
-    let (txt, txtp) = build_txt_and_txtp(phonemes, boundaries, &[]);
+    let (txt, txtp) = build_txt_and_txtp(phonemes, boundaries, &[], SAMPLE_RATE);
     let diphones: Vec<(String, String)> = phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
     PackedUnit {
         txt,
@@ -1408,7 +1408,7 @@ fn make_spliced_cl_br_unit(
         thumb_items.push(item);
     }
 
-    let (txt, txtp) = build_txt_and_txtp(&phonemes, &boundaries, &[]);
+    let (txt, txtp) = build_txt_and_txtp(&phonemes, &boundaries, &[], SAMPLE_RATE);
     let diphones: Vec<(String, String)> = phonemes.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
     PackedUnit {
         txt,

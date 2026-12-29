@@ -1,0 +1,1 @@
+/* Empty unistd.h shim for Windows MSVC builds of upstream libpyin */
