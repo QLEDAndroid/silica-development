@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::os::raw::{c_float, c_int};
 
+#[link(name = "silica_llsm", kind = "static")]
 extern "C" {
     fn silica_free(ptr: *mut c_void);
 

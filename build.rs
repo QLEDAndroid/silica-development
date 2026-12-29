@@ -44,4 +44,5 @@ fn main() {
     }
 
     build.compile("silica_llsm");
+    println!("cargo:rustc-link-lib=static=silica_llsm");
 }
