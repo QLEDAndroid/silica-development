@@ -404,7 +404,7 @@ pub fn build_root_config_x91(
         FeffRow::F64("voc_npsd".into(), vec![256.0]),
         FeffRow::F64("voc_fnyq".into(), vec![sample_rate as f64 * 0.5]),
         FeffRow::F64("voc_nchannel".into(), vec![4.0]),
-        FeffRow::F64("voc_chanfreq".into(), vec![3000.0, 6000.0, 10000.0]),
+        FeffRow::F64("voc_chanfreq".into(), vec![2000.0, 4000.0, 8000.0]),
         FeffRow::F64("voc_nspec".into(), vec![1025.0]),
         FeffRow::F64("voc_lipradius".into(), vec![1.5]),
         FeffRow::F64("voc_order_spec".into(), vec![64.0]),
@@ -441,8 +441,8 @@ pub fn build_root_config_x91(
             "unitsynth".into(),
             vec![String::new(), String::new()],
         ),
-        FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 8000.0, 0.0, 12000.0, -1.5, 24000.0, -1.5]),
-        FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, -3.0, 6000.0, -3.0, 8000.0, 0.0, 24000.0, 0.0]),
+        FeffRow::F64("pf_eq_voiced".into(), vec![0.0, 0.0, 24000.0, 0.0]),
+        FeffRow::F64("pf_eq_unvoiced".into(), vec![0.0, 0.0, 24000.0, 0.0]),
     ]);
     // Donor-free builds omit dummy unitsynth_embd rows (pure LLSM concatenation parity).
 

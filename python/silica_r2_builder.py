@@ -599,6 +599,22 @@ def analyze_wav_to_features(
             last_v = float(f0[i])
         else:
             f0[i] = last_v
+    if n_frames >= 3:
+        _f0_orig = f0.copy()
+        for _fi in range(1, n_frames - 1):
+            if v_mask[_fi - 1] and v_mask[_fi] and v_mask[_fi + 1] and _f0_orig[_fi - 1] > 65.0 and _f0_orig[_fi] > 65.0 and _f0_orig[_fi + 1] > 65.0:
+                f0[_fi] = float(np.median([_f0_orig[_fi - 1], _f0_orig[_fi], _f0_orig[_fi + 1]]))
+        _max_r = 2.0 ** (0.90 / 12.0)
+        _min_r = 1.0 / _max_r
+        for _fi in range(1, n_frames):
+            if v_mask[_fi - 1] and v_mask[_fi] and f0[_fi - 1] > 65.0 and f0[_fi] > 65.0:
+                f0[_fi] = float(np.clip(f0[_fi], f0[_fi - 1] * _min_r, f0[_fi - 1] * _max_r))
+        for _fi in range(n_frames):
+            if v_mask[_fi]:
+                last_v = float(f0[_fi])
+            else:
+                f0[_fi] = last_v
+    med_f0 = float(np.median(f0[v_mask])) if np.any(v_mask) else 261.63
 
     # 2. High-resolution 2048-pt Hann STFT (used for crisp unvoiced consonants + harmonic-comb bap5)
     half_fft = N_FFT // 2
@@ -715,9 +731,9 @@ def analyze_wav_to_features(
         low_e = env_v[:, 10:48].mean(axis=1) + np.float32(1e-18)
         mid_e = env_v[:, 70:186].mean(axis=1) + np.float32(1e-18)
         tilt_db = np.float32(10.0) * np.log10(low_e / mid_e)
-        # Universal acoustic glottal Rd spanning modal/power (~0.4), clear (~0.75), normal (~1.0), nasal (~1.6), & whisper (~1.9-2.4)
-        breathy_rd = np.maximum(np.float32(0.0), bap5[v_idx, 0] - np.float32(0.03)) * np.float32(2.20)
-        rd[v_idx] = np.clip(np.float32(0.32) + np.float32(0.024) * np.clip(tilt_db, np.float32(0.0), np.float32(24.0)) + breathy_rd, np.float32(0.30), np.float32(2.50))
+        # Universal acoustic glottal Rd calibrated to official R2 STD (med ~1.12, p10 ~0.72, p90 ~2.1)
+        breathy_rd = np.maximum(np.float32(0.0), bap5[v_idx, 0] - np.float32(0.02)) * np.float32(3.00)
+        rd[v_idx] = np.clip(np.float32(0.68) + np.float32(0.034) * np.clip(tilt_db, np.float32(0.0), np.float32(24.0)) + breathy_rd, np.float32(0.60), np.float32(2.55))
 
     # Silence frames: dead quiet -100 dB floor
     if np.any(silence_mask):
@@ -1327,13 +1343,13 @@ def build_llsm_table_from_features(
     ramp_ap_w = ((faxis24 - np.float32(500.0)) / np.float32(1500.0)).astype(np.float32)
     psd256_idx = np.linspace(0.0, 1024.0, 256, dtype=np.float32)
     idx_1025 = np.arange(1025, dtype=np.float32)
-    # 4-channel voc_chanfreq=[3000, 6000, 10000] masks on 256-bin noise PSD axis for exact Parseval noise_dc[4]
+    # 4-channel voc_chanfreq=[2000, 4000, 8000] masks on 256-bin noise PSD axis for exact Parseval noise_dc[4]
     faxis256 = np.linspace(0.0, llsm_fnyq, 256, dtype=np.float32)
     ch256_masks = (
-        faxis256 < np.float32(3000.0),
-        (faxis256 >= np.float32(3000.0)) & (faxis256 < np.float32(6000.0)),
-        (faxis256 >= np.float32(6000.0)) & (faxis256 < np.float32(10000.0)),
-        faxis256 >= np.float32(10000.0),
+        faxis256 < np.float32(2000.0),
+        (faxis256 >= np.float32(2000.0)) & (faxis256 < np.float32(4000.0)),
+        (faxis256 >= np.float32(4000.0)) & (faxis256 < np.float32(8000.0)),
+        faxis256 >= np.float32(8000.0),
     )
 
     # Direct 1:1 0..22050 Hz axis (zero frequency-axis warp)
@@ -1391,6 +1407,17 @@ def build_llsm_table_from_features(
             vt_lin[1:] = np.float32(0.77) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(32.0))
+            _ref_m = (faxis24 >= np.float32(500.0)) & (faxis24 < np.float32(2000.0))
+            _vt_ref_mid = float(np.mean(vt_db_1025[_ref_m])) if np.any(_ref_m) else -1.5
+            _vt_boost = np.zeros(1025, dtype=np.float32)
+            _m_lo = faxis24 < np.float32(500.0)
+            _vt_boost[_m_lo] = np.float32(15.5) * (np.float32(1.0) - np.float32(0.30) * (faxis24[_m_lo] / np.float32(500.0)))
+            _m_m2 = (faxis24 >= np.float32(1500.0)) & (faxis24 < np.float32(4500.0))
+            _vt_boost[_m_m2] = np.float32(7.0) * np.sin(np.float32(math.pi) * (faxis24[_m_m2] - np.float32(1500.0)) / np.float32(3000.0))
+            vt_db_1025 = np.clip(vt_db_1025 + _vt_boost, np.float32(-90.0), np.float32(32.0))
+            _m_hi = faxis24 >= np.float32(8000.0)
+            _hf_floor = np.float32(max(-12.0, min(8.0, _vt_ref_mid - 1.0)))
+            vt_db_1025[_m_hi] = np.maximum(vt_db_1025[_m_hi], _hf_floor)
 
             vt_freqs = np.arange(1, 3 * nhar + 1, dtype=np.float32) * np.float32(f0_t / 3.0)
             vt_mag = np.interp(vt_freqs, faxis24, vt_db_1025).astype(np.float32).tolist()
@@ -1410,6 +1437,18 @@ def build_llsm_table_from_features(
             vs_phs = []
 
         noise_db_1025 = np.clip(np.float32(10.0) * np.log10(np.maximum(spec_noise, np.float32(1e-12))), np.float32(-120.0), np.float32(20.0))
+        if is_v:
+            _n_24 = (faxis24 >= np.float32(2000.0)) & (faxis24 < np.float32(4000.0))
+            _n_48 = (faxis24 >= np.float32(4000.0)) & (faxis24 < np.float32(8000.0))
+            _n_8p = faxis24 >= np.float32(8000.0)
+            noise_db_1025[_n_24] = np.minimum(np.float32(-28.0), noise_db_1025[_n_24] + np.float32(13.0))
+            noise_db_1025[_n_48] = np.minimum(np.float32(-32.0), noise_db_1025[_n_48] + np.float32(8.0))
+            noise_db_1025[_n_8p] = np.maximum(np.float32(-58.0), noise_db_1025[_n_8p])
+        elif float(noise_db_1025.max()) > -92.0:
+            _n_48 = (faxis24 >= np.float32(4000.0)) & (faxis24 < np.float32(8000.0))
+            _n_8p = faxis24 >= np.float32(8000.0)
+            noise_db_1025[_n_48] = np.clip(noise_db_1025[_n_48] + np.float32(5.0), np.float32(-66.0), np.float32(-28.0))
+            noise_db_1025[_n_8p] = np.clip(noise_db_1025[_n_8p] + np.float32(8.0), np.float32(-64.0), np.float32(-34.0))
         noise_psd_arr = np.interp(psd256_idx, idx_1025, noise_db_1025).astype(np.float32)
         noise_psd_256 = noise_psd_arr.tolist()
         is_sil = (not is_v) and (float(noise_db_1025.max()) < -92.0)

@@ -894,6 +894,46 @@ fn build_llsm_table_from_features(
                 }
             }
             vt_db_1025[0] = vt_db_1025[1];
+            // Band-balance & HF-floor calibration toward official R2 STD (Yamine Renri)
+            let mut ref_sum = 0.0f32;
+            let mut ref_cnt = 0usize;
+            for b in 1..1025 {
+                let hz = fnyq * (b as f32 / 1024.0);
+                if (500.0..2000.0).contains(&hz) {
+                    ref_sum += vt_db_1025[b];
+                    ref_cnt += 1;
+                }
+            }
+            let vt_ref_mid = if ref_cnt > 0 { ref_sum / ref_cnt as f32 } else { -1.5 };
+            for b in 0..1025 {
+                let hz = fnyq * (b as f32 / 1024.0);
+                let boost = if hz < 500.0 {
+                    15.5 * (1.0 - 0.30 * (hz / 500.0))
+                } else if hz < 1500.0 {
+                    0.0
+                } else if hz < 4500.0 {
+                    let u = (hz - 1500.0) / 3000.0;
+                    7.0 * (std::f32::consts::PI * u).sin()
+                } else {
+                    0.0
+                };
+                vt_db_1025[b] = (vt_db_1025[b] + boost).clamp(-90.0, 32.0);
+                if hz >= 8000.0 {
+                    let hf_floor = (vt_ref_mid - 1.0).clamp(-12.0, 8.0);
+                    if vt_db_1025[b] < hf_floor {
+                        vt_db_1025[b] = hf_floor;
+                    }
+                }
+                // Restore voiced noise_psd presence in 2-8 kHz & prevent >-98 dB 8-22 kHz crater
+                if hz >= 2000.0 && hz < 4000.0 {
+                    noise_db_1025[b] = (noise_db_1025[b] + 13.0).min(-28.0);
+                } else if hz >= 4000.0 && hz < 8000.0 {
+                    noise_db_1025[b] = (noise_db_1025[b] + 8.0).min(-32.0);
+                } else if hz >= 8000.0 {
+                    noise_db_1025[b] = noise_db_1025[b].max(-58.0);
+                }
+                if noise_db_1025[b] > max_noise_db { max_noise_db = noise_db_1025[b]; }
+            }
 
             let vt_len = 3 * nhar;
             let mut vt_mag = Vec::with_capacity(vt_len);
@@ -927,7 +967,15 @@ fn build_llsm_table_from_features(
             }
         } else {
             for b in 0..1025 {
-                let ndb = (10.0 * psd_frame[b].max(1e-12).log10()).clamp(-120.0, 20.0);
+                let hz = fnyq * (b as f32 / 1024.0);
+                let mut ndb = (10.0 * psd_frame[b].max(1e-12).log10()).clamp(-120.0, 20.0);
+                if ndb > -92.0 {
+                    if hz >= 4000.0 && hz < 8000.0 {
+                        ndb = (ndb + 5.0).max(-66.0).min(-28.0);
+                    } else if hz >= 8000.0 {
+                        ndb = (ndb + 8.0).max(-64.0).min(-34.0);
+                    }
+                }
                 noise_db_1025[b] = ndb;
                 if ndb > max_noise_db { max_noise_db = ndb; }
             }
@@ -957,7 +1005,7 @@ fn build_llsm_table_from_features(
             for k in 0..256 {
                 let hz = fnyq * (k as f32 / 255.0);
                 let p_lin = 10.0f32.powf(noise_psd_256[k] * 0.1);
-                let ch = if hz < 3000.0 { 0 } else if hz < 6000.0 { 1 } else if hz < 10000.0 { 2 } else { 3 };
+                let ch = if hz < 2000.0 { 0 } else if hz < 4000.0 { 1 } else if hz < 8000.0 { 2 } else { 3 };
                 dc4[ch] += p_lin;
             }
             for ch in 0..4 {
@@ -1827,6 +1875,30 @@ fn analyze_and_pack_unit(
             v_mask[fi] = false;
         }
     }
+    // Smooth single-frame F0 outlier spikes (3-pt median + max 0.90 st/frame step on voiced spans)
+    if n_frames >= 3 {
+        let f0_orig = f0.clone();
+        for fi in 1..(n_frames - 1) {
+            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1] && f0_orig[fi - 1] > 65.0 && f0_orig[fi] > 65.0 && f0_orig[fi + 1] > 65.0 {
+                let mut tri = [f0_orig[fi - 1], f0_orig[fi], f0_orig[fi + 1]];
+                tri.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                f0[fi] = tri[1];
+            }
+        }
+        let max_ratio = 2.0f32.powf(0.90 / 12.0);
+        let min_ratio = 1.0 / max_ratio;
+        for fi in 1..n_frames {
+            if v_mask[fi - 1] && v_mask[fi] && f0[fi - 1] > 65.0 && f0[fi] > 65.0 {
+                f0[fi] = f0[fi].clamp(f0[fi - 1] * min_ratio, f0[fi - 1] * max_ratio);
+            }
+        }
+    }
+    pos_f0.clear();
+    for fi in 0..n_frames {
+        if v_mask[fi] && f0[fi] > 65.0 {
+            pos_f0.push(f0[fi]);
+        }
+    }
     pos_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med_f0 = if pos_f0.is_empty() { 220.0 } else { pos_f0[pos_f0.len() / 2] };
     // Fill unvoiced frames with last valid F0 / med_f0 (NEVER 50 Hz bass mud!)
@@ -2088,9 +2160,9 @@ fn analyze_and_pack_unit(
             let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
             let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
             let tilt_db = 10.0 * (low_e / mid_e).log10();
-            // Universal acoustic glottal Rd spanning modal/power (~0.4), clear (~0.75), normal (~1.0), nasal (~1.6), & whisper (~1.9-2.4)
-            let breathy_rd = (bap5_all[fi][0] - 0.03).max(0.0) * 2.20;
-            rd_all[fi] = (0.32 + 0.024 * tilt_db.clamp(0.0, 24.0) + breathy_rd).clamp(0.30, 2.50);
+            // Universal acoustic glottal Rd calibrated to official R2 STD (med ~1.12, p10 ~0.72, p90 ~2.1)
+            let breathy_rd = (bap5_all[fi][0] - 0.02).max(0.0) * 3.00;
+            rd_all[fi] = (0.68 + 0.034 * tilt_db.clamp(0.0, 24.0) + breathy_rd).clamp(0.60, 2.55);
         }
 
         // Project 0.5 * ln(sm) onto 64 Mel bins (and retain true 1025-bin log spectrum for Full LLSM)
