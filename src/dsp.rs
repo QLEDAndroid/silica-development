@@ -232,27 +232,12 @@ pub struct CoderTables {
 const LF_H_GRID_LEN: usize = 1024;
 
 fn ciglet_lfmodel_from_rd(rd: f64) -> (f64, f64, f64, f64, f64) {
-    let rd_val = if rd.is_finite() { rd.max(0.02) } else { 0.8 };
-    let (ra, rk, rg) = if rd_val <= 2.7 {
-        if rd_val < 0.21 {
-            (1e-4, 0.224 + 0.118 * 0.21, 1.5023073)
-        } else {
-            let ra = if rd_val > 2.4320833 {
-                (3.29 / rd_val - 0.9) * 0.25
-            } else {
-                0.048 * rd_val - 0.01
-            };
-            let rk = 0.118 * rd_val + 0.224;
-            let rg = ((rk * 0.25 + 0.0275) * rd_val) / (0.11 * rd_val - ra * (rk * 2.0 + 0.5));
-            (ra, rk, rg)
-        }
-    } else {
-        let rd_c = rd_val.min(3.3);
-        let ra = 0.31830987 * (1.0 - ((3.3 - rd_c) * (PI / 2.0)).cos());
-        let rk = 0.45;
-        let rg = 0.29032257 / (((2.7968001 - ra * 1.4) / 0.65319991) * (PI / 2.0)).sin();
-        (ra, rk, rg)
-    };
+    // Exact Fant (1995) Eq. (5)-(7) glottal source parameterization, smoothly clamped
+    // to [0.21, 2.7] so high-Rd breathy/nasal frames never hit the rg blowup or te collapse.
+    let rd_val = if rd.is_finite() { rd.clamp(0.21, 2.7) } else { 0.8 };
+    let ra = (-1.0 + 4.8 * rd_val) / 100.0;
+    let rk = (22.4 + 11.8 * rd_val) / 100.0;
+    let rg = (rk * (0.5 + 1.2 * rk)) / (0.44 * rd_val - 4.0 * ra * (0.5 + 1.2 * rk));
     ((1.0 / (2.0 * rg)) * (rk + 1.0), 1.0 / (2.0 * rg), ra, 1.0, 1.0)
 }
 
@@ -483,6 +468,12 @@ impl CoderTables {
         let hf = hp - h0 as f32;
         let off = r_idx * LF_H_GRID_LEN;
         self.lf_table[off + h0] * (1.0 - hf) + self.lf_table[off + h0 + 1] * hf
+    }
+
+    /// Normalized glottal flow-derivative magnitude |G'(2*pi*h)| / |G'(2*pi)| (includes lip radiation d/dt).
+    #[inline]
+    pub fn eval_lf_deriv_mag(&self, rd: f32, h: f32) -> f32 {
+        self.eval_lf_mag(rd, h) * h.max(0.02)
     }
 
     #[inline]

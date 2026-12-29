@@ -1118,27 +1118,14 @@ _LLSM_CODER_CACHE: Dict[float, Dict[str, object]] = {}
 
 def _ciglet_lfmodel_from_rd(rd: float, T0: float = 1.0, Ee: float = 1.0) -> Tuple[float, float, float, float, float]:
     """
-    Exact port of `lfmodel_from_rd` (`0x140061750` in `amoris_worker.exe` / `ciglet.c`).
+    Exact Fant (1995) Eq. (5)-(7) glottal source parameterization, smoothly clamped
+    to [0.21, 2.7] so high-Rd breathy/nasal frames never hit the rg blowup or te collapse.
     Returns `(te, mtp, ta, tc, Ee)`.
     """
-    rd_val = max(0.02, float(rd) if math.isfinite(rd) else 0.8)
-    if rd_val <= 2.7:
-        if rd_val < 0.21:
-            ra = 1e-4
-            rk = 0.224 + 0.118 * 0.21
-            rg = 1.5023073
-        else:
-            if rd_val > 2.4320833:
-                ra = (3.29 / rd_val - 0.9) * 0.25
-            else:
-                ra = 0.048 * rd_val - 0.01
-            rk = 0.118 * rd_val + 0.224
-            rg = ((rk * 0.25 + 0.0275) * rd_val) / (0.11 * rd_val - ra * (rk * 2.0 + 0.5))
-    else:
-        rd_c = min(3.3, rd_val)
-        ra = 0.31830987 * (1.0 - math.cos((3.3 - rd_c) * (math.pi / 2.0)))
-        rk = 0.45
-        rg = 0.29032257 / math.sin(((2.7968001 - ra * 1.4) / 0.65319991) * (math.pi / 2.0))
+    rd_val = max(0.21, min(2.7, float(rd) if math.isfinite(rd) else 0.8))
+    ra = (-1.0 + 4.8 * rd_val) / 100.0
+    rk = (22.4 + 11.8 * rd_val) / 100.0
+    rg = (rk * (0.5 + 1.2 * rk)) / (0.44 * rd_val - 4.0 * ra * (0.5 + 1.2 * rk))
     return (T0 / (2.0 * rg)) * (rk + 1.0), (T0 / (2.0 * rg)), ra * T0, T0, Ee
 
 

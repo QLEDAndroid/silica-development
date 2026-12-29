@@ -485,7 +485,7 @@ fn decode_predictor8_64(row: &[u8], low: f32, high: f32) -> Option<[f32; 64]> {
                 let a = (codes[i.saturating_sub(1)] as f32) * f32::from_bits(0x3FD3_3333);
                 let b = (codes[i.saturating_sub(2)] as f32) * f32::from_bits(0x3F26_6666);
                 let residual = (code >> 1) ^ -(code & 1);
-                ((a - b).round() as i32).wrapping_add(residual) as u16
+                ((a - b).round() as i32).wrapping_add(residual).clamp(0, 255) as u16
             };
         }
     }
@@ -1019,7 +1019,7 @@ fn decode_predictor8_vec(
                 let a = (codes[i.saturating_sub(1)] as f32) * f32::from_bits(0x3FD3_3333);
                 let b = (codes[i.saturating_sub(2)] as f32) * f32::from_bits(0x3F26_6666);
                 let residual = (code >> 1) ^ -(code & 1);
-                ((a - b).round() as i32).wrapping_add(residual) as u16
+                ((a - b).round() as i32).wrapping_add(residual).clamp(0, 255) as u16
             };
         }
     }
@@ -1081,11 +1081,11 @@ fn resynthesize_llsm_to_wav(
     let mut nbuf = vec![Complex::new(0.0f32, 0.0f32); NOISE_FFT];
 
     let ola_gain = (hop_samples as f32 / (0.375 * NOISE_FFT as f32)).sqrt();
-    let voiced_noise_scale = (0.46 / (NOISE_FFT as f32).sqrt()) * ola_gain;
-    let unvoiced_noise_scale = (0.76 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let voiced_noise_scale = (0.85 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let unvoiced_noise_scale = (1.00 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
     for (fi, &ioff) in item_offsets.iter().take(n_frames).enumerate() {
-        let parsed_frame = (|| -> Option<(f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32)> {
+        let parsed_frame = (|| -> Option<(f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32, f32)> {
             let p = usize::try_from(ioff).ok()?;
             if p.checked_add(10)? > raw.len() {
                 return None;
@@ -1176,6 +1176,7 @@ fn resynthesize_llsm_to_wav(
             let mut noise_psd_db: Vec<f32> = Vec::new();
             let mut trs_pcm: Vec<f32> = Vec::new();
             let mut trs_sr: f32 = 48000.0;
+            let mut trs_toff: f32 = f32::NAN;
             if pos + 8 <= row.len() {
                 let pmin = f32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
                 let pmax = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
@@ -1216,6 +1217,7 @@ fn resynthesize_llsm_to_wav(
                                             let b9 = &row[pos..pos + (len9 as usize)];
                                             let t_cnt = i32::from_le_bytes(b9[0..4].try_into().unwrap());
                                             let sr_t = f32::from_le_bytes(b9[4..8].try_into().unwrap());
+                                            let toff_t = f32::from_le_bytes(b9[8..12].try_into().unwrap());
                                             let t_scale = f32::from_le_bytes(b9[12..16].try_into().unwrap());
                                             if t_cnt > 0
                                                 && t_cnt <= 8192
@@ -1227,6 +1229,7 @@ fn resynthesize_llsm_to_wav(
                                                 && 16 + (t_cnt as usize) * 2 <= b9.len()
                                             {
                                                 trs_sr = sr_t;
+                                                trs_toff = toff_t;
                                                 let tc = t_cnt as usize;
                                                 trs_pcm.reserve(tc);
                                                 let sc = t_scale / 32768.0;
@@ -1244,15 +1247,15 @@ fn resynthesize_llsm_to_wav(
                 }
             }
 
-            Some((vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr))
+            Some((vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr, trs_toff))
         })();
 
-        let (vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr) = match parsed_frame {
+        let (vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr, trs_toff) = match parsed_frame {
             Some(vals) => {
                 decoded_frames += 1;
                 vals
             }
-            None => (0.0, 0.0, 1.0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 48000.0),
+            None => (0.0, 0.0, 1.0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 48000.0, f32::NAN),
         };
         let s0 = fi * hop_samples;
         let s1 = (s0 + hop_samples).min(total_samples);
@@ -1308,9 +1311,9 @@ fn resynthesize_llsm_to_wav(
                 let frac = fidx - i0 as f32;
                 let db = vt_db[i0] + (vt_db[i1] - vt_db[i0]) * frac;
                 let vt_lin = 10.0f32.powf((db.clamp(-96.0, 36.0)) * 0.05);
-                let g_lf = tables.eval_lf_mag(rd, k);
-                let lip = tables.eval_lip_mag(hz);
-                cur_amps[h] = vt_lin * g_lf * lip;
+                let g_lf_deriv = tables.eval_lf_deriv_mag(rd, k);
+                let h_scale = 0.398_942_28_f32 * (4.0 * f0 / sample_rate as f32).sqrt();
+                cur_amps[h] = vt_lin * g_lf_deriv * h_scale;
 
                 let fbin = ((hz / f_nyq) * 1024.0).clamp(0.0, 1023.999);
                 let b0 = fbin as usize;
@@ -1389,7 +1392,7 @@ fn resynthesize_llsm_to_wav(
                     let mut m_noise = 10.0f32.powf(ndb * 0.05);
                     if cur_voiced {
                         let hz = norm_f * f_nyq;
-                        let hp = ((hz - 500.0) / 1500.0).clamp(0.0, 1.0);
+                        let hp = ((hz - 300.0) / 700.0).clamp(0.0, 1.0);
                         m_noise *= hp;
                     }
                     let mag = m_noise * n_sc;
@@ -1410,16 +1413,19 @@ fn resynthesize_llsm_to_wav(
             }
         }
 
-        // Col 9 (`trs`): overlap-add recorded studio plosive/transient waveform centered on the frame
+        // Col 9 (`trs`): overlap-add recorded studio plosive/transient waveform at exact `toff_sec`
         if trs_pcm.len() >= 4 {
             let ratio = trs_sr / sample_rate as f32;
             let out_len = ((trs_pcm.len() as f32) / ratio).round().clamp(4.0, 8192.0) as usize;
-            let center = s0 + hop_samples / 2;
-            let half_out = (out_len / 2) as isize;
+            let start_pos = if trs_toff.is_finite() && (-0.5..=0.5).contains(&trs_toff) {
+                s0 as isize + (trs_toff * sample_rate as f32).round() as isize
+            } else {
+                (s0 + hop_samples / 2) as isize - (out_len / 2) as isize
+            };
             let fade = (out_len / 8).clamp(4, 24);
             let last_src = (trs_pcm.len() - 1) as f32;
             for i in 0..out_len {
-                let dst = center as isize + i as isize - half_out;
+                let dst = start_pos + i as isize;
                 if dst < 0 || (dst as usize) >= total_samples {
                     continue;
                 }
