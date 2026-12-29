@@ -5,6 +5,7 @@ mod boundary_refiner;
 mod audio;
 mod dsp;
 mod importer;
+mod llsm_ffi;
 mod nofs;
 mod project;
 mod r2_models;

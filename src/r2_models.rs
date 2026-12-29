@@ -753,7 +753,7 @@ impl UdeMember {
         }
     }
 
-    /// Export in exact SynthV R2 / Eigen column-major layout (matching dahlia/ude.py).
+    /// Export in exact SynthV R2 / Eigen column-major layout.
     fn export(&self) -> Vec<u8> {
         let mut floats: Vec<f32> = Vec::with_capacity(
             self.n_phones * 48 + 2 * (64 * 48 + 64 + 32 * 64 + 32) + 96 + 64,
@@ -1367,7 +1367,7 @@ pub fn train_psdres_model(
         abs.step(&mut bs, &mut gbs, lr, bc1, bc2, 0.0);
     }
 
-    // Export exact 132,743-float (530,972-byte) column-major layout (matching dahlia/psdres.py)
+    // Export exact 132,743-float (530,972-byte) column-major layout
     let mut floats: Vec<f32> = Vec::with_capacity(132_743);
     floats.push(256.0);
     floats.extend_from_slice(&lower);
@@ -2544,13 +2544,15 @@ pub fn train_and_build_f0model_g3(
 
     // _fpolv0 (post-net + Gaussian output head _gaolv0)
     // Official Maki probe confirms moda1 is SiLU (slope ~0.506 near 0).
-    // With w_post1 = 0.05, w_post2 = 39.5, b_gaol = 0.0, SiLU(0.05*u)*39.5 maps [0, 1] -> [0, 1] within +/-0.05 st!
+    // With w_post1 = 0.05, w_post2 = 39.5, SiLU(0.05*u)*39.5 maps [0, 1] -> [0, 1] within +/-0.05 st!
+    // b_gaol = 12.0 / midi_span compensates the exact -12.0 st octave offset observed at b_gaol = 0.0.
     let mut w_post1 = vec![0.0f32; 256 * 64];
     w_post1[0 * 64 + 0] = 0.05;
     let mut w_post2 = vec![0.0f32; 64 * 256];
     w_post2[0 * 256 + 0] = 39.5;
     let mut w_gaol = vec![0.0f32; 2 * 64];
     w_gaol[0 * 64 + 0] = 1.0;
+    let b_gaol = 12.0f32 / midi_span;
 
     write_f0_node(&mut out, 0x7FCA_41FF, b"_fpolv0\0", 2, &64u32.to_le_bytes());
     write_f0_node(&mut out, 0x7FCA_41FF, b"modm0\0\0\0", 3, &[]);
@@ -2558,7 +2560,7 @@ pub fn train_and_build_f0model_g3(
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda1\0\0\0", 0, &[]);
     write_g3_modl0_exact(&mut out, 64, 256, &w_post2, None);
     write_f0_node(&mut out, 0x7FCA_41FF, b"_gaolv0\0", 1, &[]);
-    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.0f32, log_std]));
+    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[b_gaol, log_std]));
 
     // 3) _cosev0
     write_f0_node(&mut out, 0x7FCA_41FF, b"_cosev0\0", 0, &[]);

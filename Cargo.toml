@@ -3,7 +3,10 @@ name = "silica-studio"
 version = "0.3.0"
 edition = "2021"
 description = "Silica Creator — Native Rust Voicebank Editor & Compiler"
-license = "MIT"
+license = "GPL-3.0-or-later"
+
+[build-dependencies]
+cc = "1"
 
 [dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries"] }

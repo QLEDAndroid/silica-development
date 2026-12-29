@@ -4,6 +4,7 @@ pub mod addons;
 pub mod boundary_refiner;
 pub mod dsp;
 pub mod importer;
+pub mod llsm_ffi;
 pub mod nofs;
 pub mod project;
 pub mod r2_models;

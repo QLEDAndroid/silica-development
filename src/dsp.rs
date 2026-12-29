@@ -42,6 +42,10 @@ pub struct LoadedAudio {
 }
 
 pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
+    load_wav_mono_sr(path, SAMPLE_RATE)
+}
+
+pub fn load_wav_mono_sr(path: &Path, target_sr: usize) -> Result<Vec<f32>, String> {
     let mut reader = hound::WavReader::open(path).map_err(|e| format!("WAV open error: {e}"))?;
     let spec = reader.spec();
     let ch = spec.channels.max(1) as usize;
@@ -65,7 +69,7 @@ pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
         let sum: f32 = frame.iter().sum();
         mono.push(sum / ch as f32);
     }
-    // Remove DC offset (matching Python load_wav_mono_44k)
+    // Remove DC offset
     if !mono.is_empty() {
         let mean: f64 = mono.iter().map(|&s| s as f64).sum::<f64>() / mono.len() as f64;
         let mean_f = mean as f32;
@@ -73,10 +77,10 @@ pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
             *s -= mean_f;
         }
     }
-    if spec.sample_rate as usize == SAMPLE_RATE || mono.len() < 4 {
+    if spec.sample_rate as usize == target_sr || mono.len() < 4 {
         return Ok(mono);
     }
-    Ok(resample_sinc_aa(&mono, spec.sample_rate, SAMPLE_RATE as u32))
+    Ok(resample_sinc_aa(&mono, spec.sample_rate, target_sr as u32))
 }
 
 /// Anti-aliased Hann-windowed sinc resampler (prevents HF foldover aliasing & droop on 48k->44.1k and 44.1k->16k).
@@ -1424,7 +1428,7 @@ fn make_spliced_cl_br_unit(
     }
 }
 
-fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Vec<u8>, Vec<u8>) {
+fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32], sample_rate: usize) -> (Vec<u8>, Vec<u8>) {
     // Merge only consecutive silence labels (never identical vowels) + set flag=0 on trailing silence after unvoiced consonant
     let mut segs: Vec<(f64, u8, String)> = Vec::with_capacity(phonemes.len());
     for (i, ph) in phonemes.iter().enumerate() {
@@ -1463,7 +1467,7 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
     } else {
         Vec::new()
     };
-    let win_n = ((0.004 * SAMPLE_RATE as f64).round() as usize).max(16);
+    let win_n = ((0.004 * sample_rate as f64).round() as usize).max(16);
     let half_w = win_n / 2;
 
     for i in 1..segs.len() {
@@ -1488,8 +1492,8 @@ fn build_txt_and_txtp(phonemes: &[String], boundaries: &[f64], x: &[f32]) -> (Ve
             eps[i - 1] = prev_ep + 0.50 * dur;
             continue;
         }
-        let s0 = ((prev_ep * SAMPLE_RATE as f64).round() as isize).clamp(0, x_hp.len() as isize) as usize;
-        let s1 = ((cur_ep * SAMPLE_RATE as f64).round() as isize).clamp(0, x_hp.len() as isize) as usize;
+        let s0 = ((prev_ep * sample_rate as f64).round() as isize).clamp(0, x_hp.len() as isize) as usize;
+        let s1 = ((cur_ep * sample_rate as f64).round() as isize).clamp(0, x_hp.len() as isize) as usize;
         let slen = s1.saturating_sub(s0);
         if slen < win_n + 4 {
             eps[i - 1] = prev_ep + 0.50 * dur;
@@ -1583,21 +1587,318 @@ fn refine_f0_harmonic_continuity(f0: &mut [f32], v_mask: &[bool]) {
     }
 }
 
+fn compute_utterance_vowel_rms_db(smp: &AnnotatedSample, target_sr: usize) -> Option<f64> {
+    let x = load_wav_mono_sr(&smp.wav_path, target_sr).ok()?;
+    if x.is_empty() {
+        return None;
+    }
+    let mut sq_sum = 0.0f64;
+    let mut cnt = 0usize;
+    for (i, ph) in smp.phonemes.iter().enumerate() {
+        if !is_vowel(ph) || i + 1 >= smp.boundaries.len() {
+            continue;
+        }
+        let s0 = ((smp.boundaries[i] * target_sr as f64).round() as isize).clamp(0, x.len() as isize) as usize;
+        let s1 = ((smp.boundaries[i + 1] * target_sr as f64).round() as isize).clamp(0, x.len() as isize) as usize;
+        if s1 > s0 {
+            for &v in &x[s0..s1] {
+                sq_sum += (v as f64) * (v as f64);
+            }
+            cnt += s1 - s0;
+        }
+    }
+    if cnt < 32 {
+        return None;
+    }
+    Some(10.0 * (sq_sum / cnt as f64).max(1e-12).log10())
+}
+
+fn is_plosive_burst_ph(ph: &str) -> bool {
+    matches!(
+        ph,
+        "p" | "t" | "k" | "b" | "d" | "g" | "ch" | "j" | "ts"
+        | "ty" | "dy" | "ky" | "gy" | "py" | "by"
+        | "ph" | "th" | "kh" | "tsh" | "tS" | "dZ" | "pf" | "tr" | "dr"
+    )
+}
+
+fn build_llsm_table_from_chunk(
+    chunk: &crate::llsm_ffi::LlsmChunk,
+    residual: &[f32],
+    phonemes: &[String],
+    boundaries: &[f64],
+    f0_smooth: &[f32],
+    hop_samples: usize,
+    sample_rate: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let hop_sec = hop_samples as f32 / sample_rate as f32;
+    let fnyq = sample_rate as f32 * 0.5;
+    let col_desc = build_llsm_col_desc(hop_sec);
+    let n_frames = chunk.nfrm().min(f0_smooth.len());
+    let mut items = Vec::with_capacity(n_frames);
+
+    // Precompute 1.5 kHz high-pass residual for Col 9 plosive burst detection
+    let mut res_hp = vec![0.0f32; residual.len()];
+    if residual.len() >= 2 {
+        let alpha = (-std::f32::consts::TAU * 1500.0 / sample_rate as f32).exp();
+        let g = 0.5 * (1.0 + alpha);
+        let mut prev_y = 0.0f32;
+        for i in 1..residual.len() {
+            let y = g * (residual[i] - residual[i - 1]) + alpha * prev_y;
+            res_hp[i] = y;
+            prev_y = y;
+        }
+    }
+
+    // Detect non-overlapping 480-sample plosive bursts with >= 6 dB 1.5 kHz HP energy rise
+    let burst_len = 480usize;
+    let mut bursts: HashMap<usize, (f32, Vec<i16>, f32)> = HashMap::new();
+    let mut prev_burst_end = 0usize;
+    if res_hp.len() >= burst_len * 2 {
+        for (pi, ph) in phonemes.iter().enumerate() {
+            if !is_plosive_burst_ph(ph.as_str()) || pi + 1 >= boundaries.len() {
+                continue;
+            }
+            let s_seg0 = ((boundaries[pi] * sample_rate as f64).round() as usize).max(prev_burst_end);
+            let s_seg1 = ((boundaries[pi + 1] * sample_rate as f64).round() as usize).min(res_hp.len());
+            if s_seg1 < s_seg0 + burst_len {
+                continue;
+            }
+            let mut best_rise = 0.0f32;
+            let mut best_start = 0usize;
+            let mut pos = s_seg0;
+            while pos + burst_len <= s_seg1 {
+                let prev_s0 = pos.saturating_sub(burst_len);
+                let prev_len = (pos - prev_s0).max(1) as f32;
+                let prev_p: f32 = res_hp[prev_s0..pos].iter().map(|&v| v * v).sum::<f32>() / prev_len;
+                let cur_p: f32 = res_hp[pos..pos + burst_len].iter().map(|&v| v * v).sum::<f32>() / burst_len as f32;
+                if cur_p > 1e-8 {
+                    let rise_db = 10.0 * ((cur_p + 1e-12) / (prev_p + 1e-12)).log10();
+                    if rise_db >= 6.0 && rise_db > best_rise {
+                        best_rise = rise_db;
+                        best_start = pos;
+                    }
+                }
+                pos += hop_samples.max(60);
+            }
+            if best_rise >= 6.0 && best_start + burst_len <= residual.len() {
+                let fi = ((best_start as f32 / (sample_rate as f32 * hop_sec)).round() as usize).min(n_frames.saturating_sub(1));
+                let offset = best_start as f32 / sample_rate as f32 - (fi as f32) * hop_sec;
+                let seg = &residual[best_start..best_start + burst_len];
+                let peak = seg.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
+                let q: Vec<i16> = seg
+                    .iter()
+                    .map(|&v| ((v / peak) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+                    .collect();
+                bursts.insert(fi, (offset, q, peak));
+                prev_burst_end = best_start + burst_len;
+            }
+        }
+    }
+
+    // 9-point moving average of voiced F0 for Col 2 micro_pitch
+    let mut avg9_f0 = vec![0.0f32; n_frames];
+    for fi in 0..n_frames {
+        if f0_smooth[fi] > 0.0 {
+            let a = fi.saturating_sub(4);
+            let b = (fi + 4).min(n_frames.saturating_sub(1));
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for k in a..=b {
+                if f0_smooth[k] > 0.0 {
+                    sum += f0_smooth[k];
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                avg9_f0[fi] = sum / cnt as f32;
+            }
+        }
+    }
+
+    for fi in 0..n_frames {
+        let frm = match chunk.get_frame(fi, 128, 1025, 256, 4, 5) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut item = Vec::with_capacity(512);
+        let f0_t = if frm.f0 > 20.0 { frm.f0.clamp(40.0, 1200.0) } else { 0.0 };
+        let is_v = f0_t > 0.0 && !frm.vtmagn.is_empty();
+        let rd_t = frm.rd.clamp(0.02, 5.0);
+
+        if is_v {
+            // Col 0: step = f0 / 3
+            let step = (f0_t / 3.0).clamp(0.01, 1000.0);
+            let u16_c0 = ((step / 1000.0) * 65535.0).round().clamp(1.0, 65535.0) as u16;
+            item.push(1u8);
+            item.extend_from_slice(&u16_c0.to_le_bytes());
+
+            // Col 1: compact vt_db sampled at 1*step, 2*step, ... (starting at F0/3, NOT 0 Hz, floor -120 dB)
+            let nhar = frm.nhar.clamp(1, 120);
+            let vt_len = 3 * nhar;
+            let nspec = frm.vtmagn.len();
+            let mut vt_mag = Vec::with_capacity(vt_len);
+            for m in 1..=vt_len {
+                let hz = (m as f32) * step;
+                let fb = (hz / fnyq * (nspec - 1) as f32).clamp(0.0, (nspec - 1) as f32 - 0.001);
+                let b0 = fb as usize;
+                let bf = fb - b0 as f32;
+                let val = frm.vtmagn[b0] * (1.0 - bf) + frm.vtmagn[b0 + 1] * bf;
+                vt_mag.push(val.max(-120.0));
+            }
+            let (vmin, vmax, vt_comp) = encode_ar2_u8_raw(&vt_mag);
+            item.push(1u8);
+            item.extend_from_slice(&(vt_len as i32).to_le_bytes());
+            item.extend_from_slice(&vmin.to_le_bytes());
+            item.extend_from_slice(&vmax.to_le_bytes());
+            item.extend_from_slice(&vt_comp);
+
+            // Col 2: micro_pitch = clamp(ln(hz / moving_avg9(hz)), -0.2, 0.2)
+            let avg_hz = if avg9_f0[fi] > 20.0 { avg9_f0[fi] } else { f0_t };
+            let mp = (f0_t / avg_hz).ln().clamp(-0.2, 0.2);
+            let u16_mp = (((mp + 0.2) / 0.4) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.push(1u8);
+            item.extend_from_slice(&u16_mp.to_le_bytes());
+
+            // Col 3: f0 & Col 4: rd
+            let u16_f0 = ((f0_t / 1200.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_f0.to_le_bytes());
+            let u16_rd = ((rd_t / 5.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_rd.to_le_bytes());
+
+            // Col 5: vsphse (from LLSM_FRAME_VSPHSE)
+            let nvs = frm.vsphse.len().min(nhar);
+            item.push(1u8);
+            item.extend_from_slice(&(nvs as i32).to_le_bytes());
+            let inv_2pi_255 = 255.0 / std::f32::consts::TAU;
+            for h in 0..nvs {
+                let p = (frm.vsphse[h] + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                let pu8 = ((p + std::f32::consts::PI) * inv_2pi_255).round().clamp(0.0, 255.0) as u8;
+                item.push(pu8);
+            }
+        } else {
+            item.push(0u8); // Col 0 absent
+            item.push(0u8); // Col 1 absent
+            item.push(0u8); // Col 2 absent
+            item.extend_from_slice(&0u16.to_le_bytes()); // Col 3 f0=0
+            let u16_rd = ((rd_t / 5.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            item.extend_from_slice(&u16_rd.to_le_bytes()); // Col 4 rd
+            item.push(0u8); // Col 5 absent
+        }
+
+        // Col 6: nm->psd (256-pt)
+        let mut psd_256 = [-120.0f32; 256];
+        for (k, &v) in frm.psd.iter().take(256).enumerate() {
+            psd_256[k] = if v.is_finite() { v.clamp(-120.0, 24.0) } else { -120.0 };
+        }
+        let (pmin, pmax, psd_comp) = encode_ar2_u8_raw(&psd_256);
+        item.extend_from_slice(&pmin.to_le_bytes());
+        item.extend_from_slice(&pmax.to_le_bytes());
+        item.extend_from_slice(&psd_comp);
+
+        // Col 7: nm->edc (4-ch)
+        let mut dc4 = [0.0f32; 4];
+        for (ch, &v) in frm.edc.iter().take(4).enumerate() {
+            dc4[ch] = if v.is_finite() { v } else { 0.0 };
+        }
+        let dc_min = dc4.iter().copied().fold(f32::INFINITY, f32::min);
+        let mut dc_max = dc4.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if dc_max - dc_min < 1e-6 {
+            dc_max = dc_min + 1.0;
+        }
+        item.extend_from_slice(&dc_min.to_le_bytes());
+        item.extend_from_slice(&dc_max.to_le_bytes());
+        for ch in 0..4 {
+            let u = (((dc4[ch] - dc_min) / (dc_max - dc_min)) * 255.0).round().clamp(0.0, 255.0) as u8;
+            item.push(u);
+        }
+
+        // Col 8: nm->eenv (4 ch x 5 harmonics amp + phase)
+        let mut blob8 = Vec::with_capacity(60);
+        let inv_2pi_255 = 255.0 / std::f32::consts::TAU;
+        for ch in 0..4 {
+            blob8.push(5u8);
+            let mut max_amp = 0.0f32;
+            for k in 0..5 {
+                let idx = ch * 5 + k;
+                let a = if idx < frm.eenv_ampl.len() && frm.eenv_ampl[idx].is_finite() {
+                    frm.eenv_ampl[idx].abs()
+                } else {
+                    0.0
+                };
+                if a > max_amp {
+                    max_amp = a;
+                }
+            }
+            blob8.extend_from_slice(&max_amp.to_le_bytes());
+            for k in 0..5 {
+                let idx = ch * 5 + k;
+                let a = if idx < frm.eenv_ampl.len() && frm.eenv_ampl[idx].is_finite() {
+                    frm.eenv_ampl[idx].abs()
+                } else {
+                    0.0
+                };
+                let au8 = if max_amp > 1e-12 {
+                    ((a / max_amp) * 255.0).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+                blob8.push(au8);
+            }
+            for k in 0..5 {
+                let idx = ch * 5 + k;
+                let p = if idx < frm.eenv_phse.len() && frm.eenv_phse[idx].is_finite() {
+                    (frm.eenv_phse[idx] + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+                } else {
+                    0.0
+                };
+                let pu8 = ((p + std::f32::consts::PI) * inv_2pi_255).round().clamp(0.0, 255.0) as u8;
+                blob8.push(pu8);
+            }
+        }
+        item.push(1u8);
+        item.extend_from_slice(&(blob8.len() as i32).to_le_bytes());
+        item.extend_from_slice(&blob8);
+
+        // Col 9: burst-only wave (480 samples @ 48 kHz from residual)
+        if let Some((offset, q, peak)) = bursts.get(&fi) {
+            let len9 = 16 + q.len() * 2;
+            item.push(1u8);
+            item.extend_from_slice(&(len9 as i32).to_le_bytes());
+            item.extend_from_slice(&(q.len() as i32).to_le_bytes());
+            item.extend_from_slice(&(sample_rate as f32).to_le_bytes());
+            item.extend_from_slice(&offset.to_le_bytes());
+            item.extend_from_slice(&peak.to_le_bytes());
+            for &s16 in q {
+                item.extend_from_slice(&s16.to_le_bytes());
+            }
+        } else {
+            item.push(0u8);
+        }
+
+        items.push(item);
+    }
+    (col_desc, items)
+}
+
 fn analyze_and_pack_unit(
     smp: &AnnotatedSample,
     voiced_map: &HashMap<String, bool>,
     tables: &CoderTables,
     expected_f0_hz: Option<f64>,
-    target_dbfs: f64,
-    pitch_mode: PitchEstimatorMode,
+    _target_dbfs: f64,
+    _pitch_mode: PitchEstimatorMode,
     neural_align: bool,
-    reg_comp_db: f64,
+    _reg_comp_db: f64,
     store_llsm: bool,
+    sample_rate: usize,
+    hop_samples: usize,
+    pre_norm_gain: f32,
 ) -> Result<PackedUnit, String> {
-    let raw_x = load_wav_mono_44k(&smp.wav_path)?;
-    // Trim excessive leading/trailing silence (>0.20s) while shifting boundaries cleanly
+    let hop_sec = hop_samples as f64 / sample_rate as f64;
+    let raw_x = load_wav_mono_sr(&smp.wav_path, sample_rate)?;
     let mut trim_start = 0.0_f64;
-    let mut trim_end = raw_x.len() as f64 / SAMPLE_RATE as f64;
+    let mut trim_end = raw_x.len() as f64 / sample_rate as f64;
     if let (Some(first_ns), Some(last_ns)) = (
         smp.phonemes.iter().position(|p| !is_silence(p)),
         smp.phonemes.iter().rposition(|p| !is_silence(p)),
@@ -1611,10 +1912,13 @@ fn analyze_and_pack_unit(
             }
         }
     }
-    let s0_trim = ((trim_start * SAMPLE_RATE as f64).round() as usize).min(raw_x.len());
-    let s1_trim = ((trim_end * SAMPLE_RATE as f64).round() as usize).min(raw_x.len()).max((s0_trim + 1).min(raw_x.len()));
+    let s0_trim = ((trim_start * sample_rate as f64).round() as usize).min(raw_x.len());
+    let s1_trim = ((trim_end * sample_rate as f64).round() as usize).min(raw_x.len()).max((s0_trim + 1).min(raw_x.len()));
     let mut x = raw_x[s0_trim..s1_trim].to_vec();
-    let trimmed_dur = x.len() as f64 / SAMPLE_RATE as f64;
+    for s in &mut x {
+        *s *= pre_norm_gain;
+    }
+    let trimmed_dur = x.len() as f64 / sample_rate as f64;
     let mut adj_bounds: Vec<f64> = smp
         .boundaries
         .iter()
@@ -1625,852 +1929,144 @@ fn analyze_and_pack_unit(
     let mut adj_smp = smp.clone();
     adj_smp.boundaries = adj_bounds;
     let smp = &adj_smp;
-    let n_frames = ((x.len() + HOP_SAMPLES - 1) / HOP_SAMPLES).max(1);
-    let mut v_mask = vec![false; n_frames];
+
+    let n_frames = ((x.len() + hop_samples - 1) / hop_samples).max(1);
     let mut sil_mask = vec![false; n_frames];
-    let mut h_mask = vec![false; n_frames];
+    let mut label_v_mask = vec![false; n_frames];
     let is_vob_ph = |p: &str| {
         matches!(p, "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh" | "dr")
     };
     let n_segs = smp.phonemes.len();
     for (i, ph) in smp.phonemes.iter().enumerate() {
-        let fa = ((smp.boundaries[i] / HOP_SEC).round() as usize).min(n_frames);
-        let fb = ((smp.boundaries[i + 1] / HOP_SEC).round() as usize).min(n_frames);
+        let fa = ((smp.boundaries[i] / hop_sec).round() as usize).min(n_frames);
+        let fb = ((smp.boundaries[i + 1] / hop_sec).round() as usize).min(n_frames);
         if fb <= fa {
             continue;
         }
         let is_sil_only = is_silence(ph);
-        let is_s = is_sil_only || ph == "cl";
-        let is_v = is_phone_voiced(ph, voiced_map);
-        if is_s {
-            // Keep 7-frame (35ms) buffer around sil/phone boundaries when neural_align is active so
-            // genuine speech onsets/offsets aren't nuked to -100 dB before boundary snapping!
+        if is_sil_only || ph == "cl" {
             let guard_f = if neural_align && is_sil_only { 3 } else { 2 };
-            let sil_start = if is_sil_only && i > 0 {
-                (fa + guard_f).min(fb)
-            } else {
-                fa
-            };
-            let sil_end = if is_sil_only && i + 1 < n_segs {
-                fb.saturating_sub(guard_f).max(sil_start)
-            } else {
-                fb
-            };
+            let sil_start = if is_sil_only && i > 0 { (fa + guard_f).min(fb) } else { fa };
+            let sil_end = if is_sil_only && i + 1 < n_segs { fb.saturating_sub(guard_f).max(sil_start) } else { fb };
             for fi in sil_start..sil_end {
                 sil_mask[fi] = true;
             }
-        } else if is_vob_ph(ph.as_str()) || is_v {
-            // Keep voiced obstruents (b/d/g/z/j/v) naturally voiced (matching official official R2 STD 95.2% voiced vob);
-            // let real F0 detection + BAP5 express mixed voicing & frication instead of forcing unvoiced hiss.
+        } else if is_vob_ph(ph.as_str()) || is_phone_voiced(ph, voiced_map) {
             for fi in fa..fb {
-                v_mask[fi] = true;
-            }
-        }
-        if ph == "h" || ph == "hy" || ph == "hh" {
-            for fi in fa..fb {
-                h_mask[fi] = true;
-            }
-        }
-    }
-
-    // Pre-STFT ~200 Hz high-pass auto-gain + 50% sustained-vowel dynamic leveling (matching Python L498-531)
-    if x.len() >= HOP_SAMPLES * 2 {
-        let mut xhp = vec![0.0f32; x.len()];
-        xhp[0] = x[0];
-        for i in 1..x.len() {
-            xhp[i] = x[i] - 0.97 * x[i - 1];
-        }
-        let v_frm: Vec<usize> = (0..n_frames)
-            .filter(|&fi| v_mask[fi] && (fi + 1) * HOP_SAMPLES <= x.len())
-            .collect();
-        if v_frm.len() >= 2 {
-            let mut frm_rms: Vec<f32> = v_frm
-                .iter()
-                .map(|&fi| {
-                    let s0 = fi * HOP_SAMPLES;
-                    let e: f32 = xhp[s0..s0 + HOP_SAMPLES].iter().map(|&v| v * v).sum::<f32>() / HOP_SAMPLES as f32;
-                    e.sqrt()
-                })
-                .collect();
-            frm_rms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let top_k = &frm_rms[frm_rms.len() / 2..];
-            let act_rms = if !top_k.is_empty() { top_k[top_k.len() / 2] } else { frm_rms[frm_rms.len() / 2] };
-            let has_any_vowel = smp.phonemes.iter().any(|p| is_vowel(p));
-            if act_rms > 1e-5 {
-                let pre_gain = if has_any_vowel {
-                    (0.10 / act_rms).clamp(0.03, 64.0)
-                } else {
-                    (0.032 / act_rms).clamp(0.03, 2.0)
-                };
-                for s in &mut x {
-                    *s *= pre_gain;
-                }
-                if v_frm.len() >= 12 {
-                    let all_f = x.len() / HOP_SAMPLES;
-                    let mut raw_fe = vec![0.0f32; all_f];
-                    for fi in 0..all_f {
-                        let s0 = fi * HOP_SAMPLES;
-                        let e: f32 = x[s0..s0 + HOP_SAMPLES].iter().map(|&v| v * v).sum::<f32>() / HOP_SAMPLES as f32;
-                        raw_fe[fi] = e.sqrt();
-                    }
-                    let mut env = vec![0.0f32; all_f];
-                    for fi in 0..all_f {
-                        let mut acc = 0.0f32;
-                        for d in -7isize..=7isize {
-                            let j = (fi as isize + d).clamp(0, all_f as isize - 1) as usize;
-                            acc += raw_fe[j];
-                        }
-                        env[fi] = acc / 15.0;
-                    }
-                    let mut v_envs: Vec<f32> = v_frm.iter().filter(|&&fi| fi < all_f).map(|&fi| env[fi]).collect();
-                    v_envs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let v_env_med = if !v_envs.is_empty() { v_envs[v_envs.len() / 2] } else { 0.0 };
-                    if v_env_med > 1e-4 {
-                        let mut fgain = vec![1.0f32; all_f];
-                        let mut any_trim = false;
-                        for fi in 0..all_f {
-                            if v_mask[fi] && env[fi] > v_env_med * 0.35 {
-                                let ratio = (v_env_med / env[fi].max(1e-6)).sqrt();
-                                fgain[fi] = ratio.clamp(0.50, 1.78);
-                                any_trim = true;
-                            }
-                        }
-                        if any_trim {
-                            let mut fg_sm = vec![1.0f32; all_f];
-                            for fi in 0..all_f {
-                                let mut acc = 0.0f32;
-                                for d in -5isize..=5isize {
-                                    let j = (fi as isize + d).clamp(0, all_f as isize - 1) as usize;
-                                    acc += fgain[j];
-                                }
-                                fg_sm[fi] = acc / 11.0;
-                            }
-                            for (si, s) in x.iter_mut().enumerate() {
-                                let pos = (si as f32 / HOP_SAMPLES as f32 - 0.5).clamp(0.0, (all_f - 1) as f32);
-                                let f0i = (pos.floor() as usize).min(all_f - 1);
-                                let f1i = (f0i + 1).min(all_f - 1);
-                                let frac = pos - f0i as f32;
-                                *s *= fg_sm[f0i] * (1.0 - frac) + fg_sm[f1i] * frac;
-                            }
-                        }
-                    }
-                }
+                label_v_mask[fi] = true;
             }
         }
     }
 
     let (f0_min, f0_max) = match expected_f0_hz {
-        Some(ef) if (65.0..=1050.0).contains(&ef) => ((ef * 0.65).max(65.0), (ef * 1.55).min(1050.0)),
-        _ => (65.0, 1050.0),
+        Some(ef) if (50.0..=1050.0).contains(&ef) => ((ef * 0.60).max(50.0) as f32, (ef * 1.65).min(1050.0) as f32),
+        _ => (55.0f32, 950.0f32),
     };
-    let f0 = if pitch_mode == PitchEstimatorMode::SwiftF0Onnx {
-        match crate::swiftf0::estimate_f0_swiftf0(&x, n_frames, &v_mask, f0_min, f0_max) {
-            Ok(mut s_f0) => {
-                refine_f0_harmonic_continuity(&mut s_f0, &v_mask);
-                s_f0
-            }
-            Err(_) => {
-                let mut fb = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
-                refine_f0_harmonic_continuity(&mut fb, &v_mask);
-                fb
-            }
-        }
-    } else {
-        let mut y = estimate_f0_yin(&x, n_frames, &v_mask, f0_min, f0_max);
-        if pitch_mode == PitchEstimatorMode::HarmonicRefined {
-            refine_f0_harmonic_continuity(&mut y, &v_mask);
-        }
-        y
+
+    let mut f0 = match crate::llsm_ffi::pyin_f0(&x, sample_rate as f32, hop_samples, f0_min, f0_max, 1.0) {
+        Ok(v) => v,
+        Err(_) => estimate_f0_yin(&x, n_frames, &label_v_mask, f0_min as f64, f0_max as f64),
     };
-    let mut f0 = f0;
-    // Bridge 1-2 frame (<=10ms) isolated pitch dropouts inside non-obstruent voiced segments
-    let mut is_vob_frame = vec![false; n_frames];
-    for (i, ph) in smp.phonemes.iter().enumerate() {
-        if is_vob_ph(ph.as_str()) {
-            let fa = ((smp.boundaries[i] / HOP_SEC).round() as usize).min(n_frames);
-            let fb = ((smp.boundaries[i + 1] / HOP_SEC).round() as usize).min(n_frames);
-            for fi in fa..fb {
-                is_vob_frame[fi] = true;
-            }
-        }
-    }
-    for fi in 1..n_frames.saturating_sub(1) {
-        if v_mask[fi] && !is_vob_frame[fi] && f0[fi] <= 65.0 {
-            if f0[fi - 1] > 65.0 && f0[fi + 1] > 65.0 {
-                f0[fi] = 0.5 * (f0[fi - 1] + f0[fi + 1]);
-            } else if fi + 2 < n_frames && f0[fi - 1] > 65.0 && f0[fi + 1] <= 65.0 && f0[fi + 2] > 65.0 && v_mask[fi + 1] && !is_vob_frame[fi + 1] {
-                f0[fi] = f0[fi - 1] * (2.0 / 3.0) + f0[fi + 2] * (1.0 / 3.0);
-                f0[fi + 1] = f0[fi - 1] * (1.0 / 3.0) + f0[fi + 2] * (2.0 / 3.0);
-            }
-        }
-    }
-    let mut pos_f0: Vec<f32> = Vec::new();
-    for fi in 0..n_frames {
-        if v_mask[fi] && f0[fi] > 65.0 {
-            // For voiced obstruents (b/d/g/z/j/v), do not force v_mask=true on unvoiced high-freq burst frames
-            let mut keep_v = true;
-            if is_vob_frame[fi] {
-                let s0 = fi * HOP_SAMPLES;
-                let s1 = (s0 + HOP_SAMPLES).min(x.len());
-                if s1 > s0 + 8 {
-                    let mut e_tot = 0.0f32;
-                    let mut e_hf = 0.0f32;
-                    for k in (s0 + 1)..s1 {
-                        e_tot += x[k] * x[k];
-                        let d = x[k] - x[k - 1];
-                        e_hf += d * d;
-                    }
-                    if e_tot > 1e-10 && (e_hf / e_tot) > 1.25 {
-                        keep_v = false;
-                    }
-                }
-            }
-            if keep_v {
-                pos_f0.push(f0[fi]);
-            } else {
-                v_mask[fi] = false;
-            }
-        } else {
-            // CRITICAL (matching Python L538): never mark unvoiced/closure frames with f0==0 as voiced!
-            v_mask[fi] = false;
-        }
-    }
-    // Smooth single-frame F0 outlier spikes (3-pt median + max 0.90 st/frame step on voiced spans)
-    if n_frames >= 3 {
-        let f0_orig = f0.clone();
-        for fi in 1..(n_frames - 1) {
-            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1] && f0_orig[fi - 1] > 65.0 && f0_orig[fi] > 65.0 && f0_orig[fi + 1] > 65.0 {
-                let mut tri = [f0_orig[fi - 1], f0_orig[fi], f0_orig[fi + 1]];
-                tri.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                f0[fi] = tri[1];
-            }
-        }
-        let max_ratio = 2.0f32.powf(0.90 / 12.0);
-        let min_ratio = 1.0 / max_ratio;
-        for fi in 1..n_frames {
-            if v_mask[fi - 1] && v_mask[fi] && f0[fi - 1] > 65.0 && f0[fi] > 65.0 {
-                f0[fi] = f0[fi].clamp(f0[fi - 1] * min_ratio, f0[fi - 1] * max_ratio);
-            }
-        }
-    }
-    pos_f0.clear();
-    for fi in 0..n_frames {
-        if v_mask[fi] && f0[fi] > 65.0 {
-            pos_f0.push(f0[fi]);
-        }
-    }
-    pos_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med_f0 = if pos_f0.is_empty() { 220.0 } else { pos_f0[pos_f0.len() / 2] };
-    // Fill unvoiced frames with last valid F0 / med_f0 (NEVER 50 Hz bass mud!)
-    let mut last_v = med_f0;
-    for fi in 0..n_frames {
-        if v_mask[fi] {
-            last_v = f0[fi];
-        } else {
-            f0[fi] = last_v;
-        }
-    }
+    f0.resize(n_frames, 0.0);
 
-    // STFT + CheapTrick-smoothed 64-dim Mel-DCT + 5-band SFM bap5
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N_FFT);
-    let ifft = planner.plan_fft_inverse(N_FFT);
-    let fft_bap = planner.plan_fft_forward(N_FFT * 2);
-    let mut cep_buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let mut buf_bap = vec![Complex::new(0.0f32, 0.0f32); N_FFT * 2];
-    let win: Vec<f32> = (0..N_FFT)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N_FFT as f32).cos())
-        .collect();
-    let win_e: f32 = win.iter().map(|w| w * w).sum::<f32>().max(1.0);
-
-    let sil_floor_np: f32 = 0.5 * (1e-10f32).ln(); // -11.5129 Np (-100 dB, matching Python)
-    let mut spec64_all = vec![vec![sil_floor_np; 64]; n_frames];
-    let mut raw_log_spec1025: Vec<[f32; 1025]> = if store_llsm { vec![[-14.0f32; 1025]; n_frames] } else { Vec::new() };
-    let mut raw_spec64_pre: Vec<Vec<f32>> = if store_llsm { vec![vec![sil_floor_np; 64]; n_frames] } else { Vec::new() };
-    let mut bap5_all = vec![[1.0f32; 5]; n_frames];
-    let mut rd_all = vec![0.80f32; n_frames];
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    let bap_floor = [0.010f32, 0.08, 0.35, 0.68, 0.82];
-    let bap_ceil = [0.65f32, 0.88, 0.96, 0.98, 0.99];
-
-    let mut hrms_dbs = Vec::new();
-    let mut hrms_np_all = vec![-12.0f32; n_frames];
-    let mut u_class = vec![0u8; n_frames];
-    let mut stab_exclude = vec![false; n_frames];
-    for (si, ph) in smp.phonemes.iter().enumerate() {
-        let fa = ((smp.boundaries[si] / HOP_SEC).round() as usize).min(n_frames);
-        let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as usize).min(n_frames);
-        let p = ph.as_str();
-        let uc: u8 = match p {
-            "p" | "t" | "k" | "ch" | "ts" | "tr" | "py" | "ty" | "ky" | "kw" | "q"
-            | "ph" | "kh" | "tsh" | "ts\\" | "ts\\h" | "ts`" | "ts`h" => 1,
-            "f" | "fy" | "th" | "C" | "x" => 2,
-            "s" | "sh" | "s\\" | "s`" | "s_t" => 3,
-            "br" => 4,
-            _ => 0,
-        };
-        let is_vob = matches!(
-            p,
-            "b" | "d" | "g" | "z" | "j" | "v" | "by" | "dy" | "gy" | "gw" | "dz" | "jh" | "dh" | "zh" | "dr"
-            | "m" | "n" | "my" | "ny" | "ng" | "N" | "J" | "r" | "ry" | "l" | "w" | "y" | "rr" | "ll" | "dx"
-        );
-        let nxt_sil = si + 1 < smp.phonemes.len() && is_silence(&smp.phonemes[si + 1]);
-        let taper_start = if nxt_sil && is_vowel(p) && fb > fa {
-            let tn = ((0.015f64 / HOP_SEC).round() as usize).max(1).min(fb - fa);
-            fb - tn
-        } else {
-            fb
-        };
-        let bnd_ex = si > 0 && si + 1 <= smp.phonemes.len();
-        for fi in fa..fb {
-            if uc > 0 { u_class[fi] = uc; }
-            let near_bnd = bnd_ex && (fi < fa + 2 || fi + 2 >= fb);
-            if is_vob || fi >= taper_start || near_bnd { stab_exclude[fi] = true; }
-        }
-    }
-    let df = SAMPLE_RATE as f64 / N_FFT as f64;
-    // Pitch-adaptive 3.0 * T0 Hann window for voiced spectral envelope (matches Python L575: prevents 3-6 kHz FM smearing)
-    let mut win_len_v = ((3.0 * SAMPLE_RATE as f64 / (med_f0 as f64).max(75.0)).round() as usize).clamp(256, 1536);
-    if win_len_v % 2 != 0 {
-        win_len_v += 1;
-    }
-    let hw_v = win_len_v / 2;
-    let win_v: Vec<f32> = (0..win_len_v)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (win_len_v - 1) as f32).cos())
-        .collect();
-    let win_v_e: f32 = win_v.iter().map(|w| w * w).sum::<f32>().max(1e-6);
-    let mut buf_v = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
-    // Short 512-sample (11.6 ms) Hann window for unvoiced consonants (4x sharper plosive/fricative transients)
-    let win_len_u: usize = 512;
-    let hw_u: usize = win_len_u / 2;
-    let win_u: Vec<f32> = (0..win_len_u)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (win_len_u - 1) as f32).cos())
-        .collect();
-    let win_u_e: f32 = win_u.iter().map(|w| w * w).sum::<f32>().max(1e-6);
-
+    // Zero F0 on silence phones
     for fi in 0..n_frames {
         if sil_mask[fi] {
-            continue;
-        }
-        let center = fi * HOP_SAMPLES;
-        let half = N_FFT / 2;
-        for i in 0..N_FFT {
-            let idx = center as isize + i as isize - half as isize;
-            let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
-            buf[i] = Complex::new(s * win[i], 0.0);
-        }
-        fft.process(&mut buf);
-        let mut pwr = vec![1e-12f32; 1025];
-        for i in 0..1025 {
-            pwr[i] = (buf[i].norm_sqr() / win_e).max(1e-12);
-        }
-
-        // Smooth PSD by f0 width for voiced frames using pitch-adaptive 3.0 * T0 window
-        let mut sm = pwr.clone();
-        if !v_mask[fi] {
-            // Short 11.6 ms (512-sample) zero-padded FFT for crisp plosive/fricative consonant attacks
-            for b in &mut buf_v {
-                *b = Complex::new(0.0, 0.0);
-            }
-            for i in 0..win_len_u {
-                let idx = center as isize + i as isize - hw_u as isize;
-                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
-                buf_v[i] = Complex::new(s * win_u[i], 0.0);
-            }
-            fft.process(&mut buf_v);
-            let mut pwr_u = vec![1e-12f32; 1025];
-            for i in 0..1025 {
-                pwr_u[i] = (buf_v[i].norm_sqr() / win_u_e).max(1e-12);
-            }
-            sm[0] = pwr_u[0];
-            sm[1024] = pwr_u[1024];
-            for i in 1..1024 {
-                sm[i] = ((pwr_u[i - 1] + pwr_u[i] + pwr_u[i + 1]) / 3.0).max(1e-12);
-            }
-        }
-        if v_mask[fi] {
-            for b in &mut buf_v {
-                *b = Complex::new(0.0, 0.0);
-            }
-            for i in 0..win_len_v {
-                let idx = center as isize + i as isize - hw_v as isize;
-                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
-                buf_v[i] = Complex::new(s * win_v[i], 0.0);
-            }
-            fft.process(&mut buf_v);
-            let mut pwr_v = vec![1e-12f32; 1025];
-            for i in 0..1025 {
-                pwr_v[i] = (buf_v[i].norm_sqr() / win_v_e).max(1e-12);
-            }
-            let f = f0[fi].max(65.0) as f64;
-            let hw = ((f / df) * 0.5).round().max(1.0) as usize;
-            let mut cs = vec![0.0f64; 1026];
-            for i in 0..1025 {
-                cs[i + 1] = cs[i] + pwr_v[i] as f64;
-            }
-            for i in 0usize..1025 {
-                let a = i.saturating_sub(hw);
-                let b = (i + hw + 1).min(1025);
-                sm[i] = ((cs[b] - cs[a]) / (b - a) as f64).max(1e-12) as f32;
-            }
-            // Fill sub-F0 bins (0..f0) with H1 envelope level (matching Python L602 for warm fundamental support)
-            let f0_b = ((f / df).round() as usize).clamp(1, 1024);
-            let h1_lvl = sm[f0_b];
-            for i in 0..f0_b {
-                sm[i] = h1_lvl.max(1e-12);
-            }
-            // Stage 2: Per-frame WORLD CheapTrick quefrency lifter (q0=1.18, q1=-0.09, q*f0 < 0.75)
-            // Removes source-pitch harmonic comb ripples so pitch-shifted notes never sound metallic/buzzy!
-            for i in 0..1025 {
-                let lp = sm[i].max(1e-12).ln().max(-20.0);
-                cep_buf[i] = Complex::new(lp, 0.0);
-            }
-            for i in 1..1024 {
-                cep_buf[N_FFT - i] = cep_buf[i];
-            }
-            ifft.process(&mut cep_buf);
-            let inv_n = 1.0f32 / N_FFT as f32;
-            let f0_lift = (f as f32).max(85.0);
-            for q in 0..1025 {
-                let q_arg = f0_lift * (q as f32 / SAMPLE_RATE as f32);
-                let w = if q_arg < 0.75 {
-                    let sinc = if q_arg.abs() < 1e-6 {
-                        1.0f32
-                    } else {
-                        let x_pi = std::f32::consts::PI * q_arg;
-                        x_pi.sin() / x_pi
-                    };
-                    sinc * (1.18 - 0.18 * (2.0 * std::f32::consts::PI * q_arg).cos())
-                } else {
-                    0.0f32
-                };
-                let v = cep_buf[q].re * inv_n * w;
-                cep_buf[q] = Complex::new(v, 0.0);
-                if q > 0 && q < 1024 {
-                    cep_buf[N_FFT - q] = Complex::new(v, 0.0);
-                }
-            }
-            fft.process(&mut cep_buf);
-            for i in 0..1025 {
-                sm[i] = cep_buf[i].re.clamp(-22.0, 10.0).exp();
-            }
-            // 5-band Peak-Locked Harmonic-Valley Aperiodicity (BAP5, 4096-pt zero-padded FFT):
-            // Tracks each harmonic's local peak and samples the true inter-harmonic valley (+0.5*f0),
-            // preventing low-F0 (A2/C3) mainlobe leakage & high-harmonic comb drift from inflating BAP5 to 0.50!
-            for i in 0..N_FFT {
-                let idx = center as isize + i as isize - half as isize;
-                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
-                buf_bap[i] = Complex::new(s * win[i], 0.0);
-            }
-            for i in N_FFT..(N_FFT * 2) {
-                buf_bap[i] = Complex::new(0.0, 0.0);
-            }
-            fft_bap.process(&mut buf_bap);
-            let n_bap_bins = N_FFT + 1;
-            let df_bap = SAMPLE_RATE as f64 / (N_FFT * 2) as f64;
-            let mut lp_bap = vec![0.0f64; n_bap_bins];
-            for k in 0..n_bap_bins {
-                lp_bap[k] = ((buf_bap[k].norm_sqr() / win_e) as f64).max(1e-20).ln();
-            }
-            let bap_edges_hz: [(f64, f64); 5] = [
-                (100.0, 4400.0),
-                (4400.0, 8800.0),
-                (8800.0, 13200.0),
-                (13200.0, 17600.0),
-                (17600.0, 22000.0),
-            ];
-            let f0_bap = f.max(65.0);
-            let half_step = ((0.5 * f0_bap / df_bap).round() as usize).max(2);
-            let search_hw = (half_step / 2).clamp(1, 3);
-            let mut diffs = Vec::with_capacity(64);
-            for (b, &(f_lo, f_hi)) in bap_edges_hz.iter().enumerate() {
-                diffs.clear();
-                let m_lo = (f_lo / f0_bap).ceil().max(1.0) as usize;
-                let m_hi = (f_hi / f0_bap).floor() as usize;
-                for m in m_lo..m_hi {
-                    let k0 = ((m as f64) * f0_bap / df_bap).round() as usize;
-                    if k0 < search_hw + 1 || k0 + half_step + 1 >= n_bap_bins {
-                        continue;
-                    }
-                    let mut k_pk = k0 - search_hw;
-                    let mut best_v = lp_bap[k_pk];
-                    for k in (k0 - search_hw + 1)..=(k0 + search_hw) {
-                        if lp_bap[k] > best_v {
-                            best_v = lp_bap[k];
-                            k_pk = k;
-                        }
-                    }
-                    let k_vl = k_pk + half_step;
-                    if k_vl >= n_bap_bins - 1 {
-                        continue;
-                    }
-                    let v_val = 0.5 * (lp_bap[k_vl] + lp_bap[k_vl - 1]);
-                    diffs.push(v_val - best_v);
-                }
-                let nhr = if !diffs.is_empty() {
-                    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let med_diff = diffs[diffs.len() / 2];
-                    let p_ratio = med_diff.clamp(-20.0, 20.0).exp();
-                    (p_ratio / (1.0 + p_ratio)).clamp(0.0, 1.0) as f32
-                } else {
-                    bap_floor[b]
-                };
-                bap5_all[fi][b] = nhr.max(bap_floor[b]).min(bap_ceil[b]);
-            }
-            let low_e: f32 = sm[10..48].iter().sum::<f32>() / 38.0 + 1e-18;
-            let mid_e: f32 = sm[70..186].iter().sum::<f32>() / 116.0 + 1e-18;
-            let tilt_db = 10.0 * (low_e / mid_e).log10();
-            // Universal acoustic glottal Rd calibrated to official R2 STD (med ~1.12, p10 ~0.72, p90 ~2.1)
-            let breathy_rd = (bap5_all[fi][0] - 0.02).max(0.0) * 3.00;
-            rd_all[fi] = (0.68 + 0.034 * tilt_db.clamp(0.0, 24.0) + breathy_rd).clamp(0.60, 2.55);
-        }
-
-        // Project 0.5 * ln(sm) onto 64 Mel bins (and retain true 1025-bin log spectrum for Full LLSM)
-        let mut sp = vec![0.0f32; 64];
-        for i in 0..1025 {
-            let lv = (0.5 * sm[i].max(1e-30).ln()).max(-20.0);
-            if store_llsm {
-                raw_log_spec1025[fi][i] = lv;
-            }
-            let row = &tables.proj_spec64[i * 64..(i + 1) * 64];
-            for k in 0..64 {
-                let w = row[k];
-                if w != 0.0 {
-                    sp[k] += lv * w;
-                }
-            }
-        }
-        if store_llsm {
-            raw_spec64_pre[fi] = sp.clone();
-        }
-        spec64_all[fi] = sp;
-    }
-
-    // Phoneme-boundary-preserving interior temporal smoothing (3-frame + 7-frame Gaussian)
-    // matching Python 11-bank official R2 STD calibration (zero blur across phoneme boundaries!)
-    let mut seg_id = vec![-1i32; n_frames];
-    for si in 0..smp.phonemes.len() {
-        let fa = ((smp.boundaries[si] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
-        let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
-        for fi in fa..fb {
-            seg_id[fi] = si as i32;
-        }
-    }
-    if n_frames >= 5 {
-        let orig_sp = spec64_all.clone();
-        let orig_bp = bap5_all.clone();
-        let orig_rd = rd_all.clone();
-        for fi in 2..(n_frames - 2) {
-            if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1]
-                && seg_id[fi] >= 0
-                && seg_id[fi - 2] == seg_id[fi] && seg_id[fi - 1] == seg_id[fi]
-                && seg_id[fi + 1] == seg_id[fi] && seg_id[fi + 2] == seg_id[fi]
-            {
-                for k in 0..64 {
-                    spec64_all[fi][k] = 0.25 * orig_sp[fi - 1][k] + 0.50 * orig_sp[fi][k] + 0.25 * orig_sp[fi + 1][k];
-                }
-                for b in 0..5 {
-                    bap5_all[fi][b] = 0.25 * orig_bp[fi - 1][b] + 0.50 * orig_bp[fi][b] + 0.25 * orig_bp[fi + 1][b];
-                }
-                rd_all[fi] = 0.25 * orig_rd[fi - 1] + 0.50 * orig_rd[fi] + 0.25 * orig_rd[fi + 1];
-            }
-        }
-    }
-    if n_frames >= 7 {
-        let orig_sp = spec64_all.clone();
-        let orig_bp = bap5_all.clone();
-        for fi in 3..(n_frames - 3) {
-            let is_steady_v = seg_id[fi] >= 0 && {
-                let p = smp.phonemes[seg_id[fi] as usize].as_str();
-                matches!(
-                    p,
-                    "a" | "i" | "u" | "e" | "o"
-                    | "aa" | "ae" | "ah" | "ao" | "ax" | "eh" | "er" | "ih" | "iy" | "uh" | "uw"
-                    | "i\\" | "7" | "y" | "@`" | "E" | "A" | "O" | "M" | "V" | "6" | "9" | "2" | "I" | "U"
-                )
-            };
-            if is_steady_v
-                && seg_id[fi - 3] == seg_id[fi]
-                && seg_id[fi + 3] == seg_id[fi]
-                && v_mask[fi - 3] && v_mask[fi - 2] && v_mask[fi - 1]
-                && v_mask[fi]
-                && v_mask[fi + 1] && v_mask[fi + 2] && v_mask[fi + 3]
-            {
-                for k in 0..64 {
-                    spec64_all[fi][k] = 0.06 * orig_sp[fi - 3][k]
-                        + 0.11 * orig_sp[fi - 2][k]
-                        + 0.18 * orig_sp[fi - 1][k]
-                        + 0.30 * orig_sp[fi][k]
-                        + 0.18 * orig_sp[fi + 1][k]
-                        + 0.11 * orig_sp[fi + 2][k]
-                        + 0.06 * orig_sp[fi + 3][k];
-                }
-                for b in 0..5 {
-                    bap5_all[fi][b] = 0.06 * orig_bp[fi - 3][b]
-                        + 0.11 * orig_bp[fi - 2][b]
-                        + 0.18 * orig_bp[fi - 1][b]
-                        + 0.30 * orig_bp[fi][b]
-                        + 0.18 * orig_bp[fi + 1][b]
-                        + 0.11 * orig_bp[fi + 2][b]
-                        + 0.06 * orig_bp[fi + 3][b];
-                }
-            }
+            f0[fi] = 0.0;
         }
     }
 
-    // Compute exact post-smoothing harmonic RMS (matching Python L750-762)
+    // 5-pt median smooth on voiced runs
+    let f0_orig = f0.clone();
     for fi in 0..n_frames {
-        if v_mask[fi] && !sil_mask[fi] {
-            let sp = &spec64_all[fi];
-            let f = f0[fi].max(65.0) as f64;
-            let nh = ((16000.0 / f) as usize).max(1);
-            let mut hp = 0.0f64;
-            for h in 1..=nh {
-                let bin = ((h as f64 * f / df).round() as usize).min(1024);
-                let mut lv = 0.0f64;
-                for k in 0..64 {
-                    let w = tables.recon_spec64[k * 1025 + bin];
-                    if w != 0.0 {
-                        lv += sp[k] as f64 * w as f64;
-                    }
-                }
-                let amp = lv.clamp(-18.0, 6.0).exp();
-                hp += amp * amp;
+        if f0_orig[fi] > 0.0 {
+            let a = fi.saturating_sub(2);
+            let b = (fi + 2).min(n_frames - 1);
+            let mut win: Vec<f32> = (a..=b)
+                .filter_map(|k| if f0_orig[k] > 0.0 { Some(f0_orig[k]) } else { None })
+                .collect();
+            if win.len() >= 3 {
+                win.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                f0[fi] = win[win.len() / 2];
             }
-            let hpwr = 0.5 * hp * (f * 4.0 / SAMPLE_RATE as f64);
-            let hdb = 10.0 * (hpwr + 1e-18).log10();
-            hrms_dbs.push(hdb);
-            hrms_np_all[fi] = (hdb / 8.6858896) as f32;
         }
     }
 
-    // Calibrate harmonic RMS to 11-bank official R2 STD parity (-17.8 dB + adaptive pitch-center comp)
-    // + per-class unvoiced ceilings + bidirectional voiced harmonic-RMS stabilizer!
-    if !hrms_dbs.is_empty() {
-        hrms_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let med_hdb = hrms_dbs[hrms_dbs.len() / 2];
-        let cons_only_att = if smp.phonemes.iter().any(|p| is_vowel(p)) { 0.0 } else { -7.5 };
-        let target_hdb = target_dbfs + reg_comp_db + cons_only_att;
-        let target_hrms_np = (target_hdb / 8.6858896) as f32;
-        let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.70 - 0.15).clamp(-2.5, 2.0);
+    // Real libllsm2 analysis: Layer 0 -> Layer 1 (2048) -> RPS phase sync
+    let chanfreq = [3000.0f32, 6000.0f32, 10000.0f32];
+    let (chunk, residual) = crate::llsm_ffi::llsm_analyze_chunk(
+        &x,
+        sample_rate as f32,
+        &f0,
+        hop_sec as f32,
+        6.0,
+        120,
+        5,
+        256,
+        1.5,
+        &chanfreq,
+        2048,
+        true,
+    )?;
 
-        for fi in 0..n_frames {
-            if sil_mask[fi] {
-                continue;
-            }
-            if v_mask[fi] {
-                for v in &mut spec64_all[fi] {
-                    *v += delta_np;
-                }
-                hrms_np_all[fi] += delta_np;
-            } else {
-                for v in &mut spec64_all[fi] {
-                    *v += u_delta;
-                }
-                if h_mask[fi] {
-                    // Keep aspirate h/hy/hh naturally airy without burying articulation
-                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += -0.20 - 0.30 * (k as f32 / 63.0);
-                    }
-                }
-                let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-                match u_class[fi] {
-                    1 => {
-                        // Plosives: lift actual burst frames (u_mean > -6.5 Np) to crisp Renri-parity attack
-                        if u_mean > -6.50 {
-                            let lift = (-3.70 - u_mean).clamp(0.0, 0.85);
-                            for v in &mut spec64_all[fi] { *v += lift; }
-                        }
-                    }
-                    2 => {
-                        // Soft fricatives (f, th, h, C, x): crisp ceiling -4.05 Np + light HF polish
-                        let cut = (-4.05 - u_mean).clamp(-1.20, 0.0);
-                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.25 * (k as f32 / 63.0);
-                        }
-                    }
-                    3 => {
-                        // Sibilants (s, sh): crisp Renri-parity ceiling -3.65 Np + light HF polish
-                        let cut = (-3.65 - u_mean).clamp(-1.20, 0.0);
-                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.15 * (k as f32 / 63.0);
-                        }
-                    }
-                    4 => {
-                        // Breath (br): keep soft natural breath contour below -5.80 Np + warm HF rolloff
-                        let cut = (-5.80 - u_mean).clamp(-3.50, 0.0);
-                        for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.65 * (k as f32 / 63.0);
-                        }
-                    }
-                    _ => {}
-                }
-                // Soft unvoiced knee (-3.05 Np, matching official Renri max=-3.06 Np)
-                let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-                if u_mean2 > -3.05 {
-                    let u_lim = -3.05 + 0.35 * ((u_mean2 + 3.05) / 0.35).tanh();
-                    let u_att = u_lim - u_mean2;
-                    for v in &mut spec64_all[fi] { *v += u_att; }
-                }
-            }
-        }
+    // Encode LCOD72 directly via llsm_coder_encode(64, 5)
+    let enc = chunk.encode_all(64, 5)?;
+    let dim = 64 + 5 + 3;
+    let enc_nfrm = (enc.len() / dim).min(n_frames);
 
-        // Bidirectional voiced harmonic-RMS stabilizer (31-frame local smooth, 45% pull, 15-frame gain smooth)
-        let mut h_fill = vec![target_hrms_np; n_frames];
-        let mut active_v = vec![false; n_frames];
-        for fi in 0..n_frames {
-            if v_mask[fi] && !sil_mask[fi] && !stab_exclude[fi] {
-                h_fill[fi] = hrms_np_all[fi];
-                if hrms_np_all[fi] > target_hrms_np - 2.07 {
-                    active_v[fi] = true;
-                }
-            }
+    let mut v_mask = vec![false; n_frames];
+    let mut f0_lcod = vec![0.0f32; n_frames];
+    let mut rd_all = vec![1.0f32; n_frames];
+    let mut spec64_all = vec![vec![0.0f32; 64]; n_frames];
+    let mut bap5_all = vec![[0.0f32; 5]; n_frames];
+
+    for fi in 0..enc_nfrm {
+        let base = fi * dim;
+        let is_v = enc[base] > 0.5 && enc[base + 1] > 20.0;
+        v_mask[fi] = is_v;
+        f0_lcod[fi] = if is_v { enc[base + 1] } else { 0.0 };
+        rd_all[fi] = if is_v { enc[base + 2].clamp(0.02, 5.0) } else { 1.0f32.clamp(0.02, 5.0) };
+        for k in 0..64 {
+            let v = enc[base + 3 + k];
+            spec64_all[fi][k] = if v.is_finite() { v } else { 0.0 };
         }
-        let mut raw_corr = vec![0.0f32; n_frames];
-        for fi in 0..n_frames {
-            if active_v[fi] {
-                let lo = fi.saturating_sub(15);
-                let hi = (fi + 16).min(n_frames);
-                let h_sm: f32 = h_fill[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
-                raw_corr[fi] = ((target_hrms_np - h_sm) * 0.45).clamp(-0.48, 0.54);
-            }
+        for b in 0..5 {
+            let v = enc[base + 67 + b];
+            bap5_all[fi][b] = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
         }
-        for fi in 0..n_frames {
-            if v_mask[fi] && !sil_mask[fi] {
-                let lo = fi.saturating_sub(7);
-                let hi = (fi + 8).min(n_frames);
-                let c_sm: f32 = raw_corr[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
-                for v in &mut spec64_all[fi] { *v += c_sm; }
-                hrms_np_all[fi] += c_sm;
-            }
-        }
-        // Final soft voiced harmonic-RMS peak ceiling + smoothed 8-22 kHz studio air restoration
-        let fmt_knee = target_hrms_np + 0.10;
-        let fmt_head = 0.12f32;
-        let mut air_need_all = vec![0.0f32; n_frames];
-        for fi in 0..n_frames {
-            if v_mask[fi] && !sil_mask[fi] {
-                if hrms_np_all[fi] > fmt_knee {
-                    let lim = fmt_knee + fmt_head * ((hrms_np_all[fi] - fmt_knee) / fmt_head).tanh();
-                    let att = lim - hrms_np_all[fi];
-                    for v in &mut spec64_all[fi] { *v += att; }
-                }
-                let is_dark_v = seg_id[fi] >= 0 && matches!(
-                    smp.phonemes[seg_id[fi] as usize].as_str(),
-                    "u" | "o" | "N" | "m" | "n" | "my" | "ny" | "ng" | "uw" | "uh" | "ow" | "ao" | "w"
-                );
-                let v_low: f32 = spec64_all[fi][0..16].iter().sum::<f32>() / 16.0;
-                let v_air: f32 = spec64_all[fi][48..64].iter().sum::<f32>() / 16.0;
-                if !is_dark_v && v_air >= -8.0 {
-                    air_need_all[fi] = ((v_low - 6.60) - v_air).clamp(0.0, 0.35);
-                }
-            }
-        }
-        for fi in 0..n_frames {
-            if v_mask[fi] && !sil_mask[fi] {
-                let lo = fi.saturating_sub(4);
-                let hi = (fi + 5).min(n_frames);
-                let air_sm: f32 = air_need_all[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
-                if air_sm > 0.0 {
-                    for k in 42..64 {
-                        let w = if k < 52 { (k - 42) as f32 / 9.0 } else { 1.0 };
-                        spec64_all[fi][k] += air_sm * w;
-                    }
-                }
-            }
-        }
+    }
+
+    let mut voiced_f0s: Vec<f32> = f0_lcod.iter().copied().filter(|&v| v > 65.0).collect();
+    voiced_f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_f0 = if voiced_f0s.is_empty() {
+        expected_f0_hz.unwrap_or(220.0) as f32
     } else {
-        // Pure-unvoiced units (e.g. standalone br/s/h/k-s): still apply -1.10 Np alignment, h_mask de-hiss, and consonant balancing (Python L790-866)
-        for fi in 0..n_frames {
-            if sil_mask[fi] || v_mask[fi] {
-                continue;
-            }
-            for v in &mut spec64_all[fi] {
-                *v -= 0.15;
-            }
-            if h_mask[fi] {
-                for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    *v += -0.20 - 0.30 * (k as f32 / 63.0);
-                }
-            }
-            let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-            match u_class[fi] {
-                1 => {
-                    if u_mean > -6.50 {
-                        let lift = (-3.70 - u_mean).clamp(0.0, 0.85);
-                        for v in &mut spec64_all[fi] { *v += lift; }
-                    }
-                }
-                2 => {
-                    let cut = (-4.05 - u_mean).clamp(-1.20, 0.0);
-                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.25 * (k as f32 / 63.0);
-                    }
-                }
-                3 => {
-                    let cut = (-3.65 - u_mean).clamp(-1.20, 0.0);
-                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.15 * (k as f32 / 63.0);
-                    }
-                }
-                4 => {
-                    let cut = (-5.80 - u_mean).clamp(-3.50, 0.0);
-                    for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.65 * (k as f32 / 63.0);
-                    }
-                }
-                _ => {}
-            }
-            let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-            if u_mean2 > -3.05 {
-                let u_lim = -3.05 + 0.35 * ((u_mean2 + 3.05) / 0.35).tanh();
-                let u_att = u_lim - u_mean2;
-                for v in &mut spec64_all[fi] { *v += u_att; }
-            }
-        }
-    }
+        voiced_f0s[voiced_f0s.len() / 2]
+    };
 
-    // Smooth per-bin soft ceiling (-0.10 Np knee / 0.35 Np head) for heavy-parameter R2 headroom
-    let bin_knee = -0.10f32;
-    let bin_head = 0.35f32;
-    for fi in 0..n_frames {
-        if sil_mask[fi] {
-            continue;
+    // Interpolate F0 through unvoiced frames for LCOD72
+    let mut f0_interp = f0_lcod.clone();
+    let v_indices: Vec<usize> = (0..n_frames).filter(|&i| f0_interp[i] > 20.0).collect();
+    if v_indices.is_empty() {
+        f0_interp.fill(med_f0);
+    } else {
+        let first = v_indices[0];
+        for i in 0..first {
+            f0_interp[i] = f0_interp[first];
         }
-        for v in &mut spec64_all[fi] {
-            if *v > bin_knee {
-                *v = bin_knee + bin_head * ((*v - bin_knee) / bin_head).tanh();
+        for w in v_indices.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let fa = f0_interp[a];
+            let fb = f0_interp[b];
+            for i in (a + 1)..b {
+                let frac = (i - a) as f32 / (b - a) as f32;
+                f0_interp[i] = fa + (fb - fa) * frac;
             }
         }
-    }
-
-    // Vowel-only 15 ms / -6.0 dB (-0.70 Np) anti-click release taper into trailing silence
-    for si in 0..smp.phonemes.len() {
-        let ph = smp.phonemes[si].as_str();
-        let nxt_sil = si + 1 < smp.phonemes.len() && is_silence(&smp.phonemes[si + 1]);
-        if nxt_sil && is_vowel(ph) {
-            let f0_i = ((smp.boundaries[si] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
-            let f1_i = ((smp.boundaries[si + 1] / HOP_SEC).round() as isize).clamp(0, n_frames as isize) as usize;
-            let taper_n = ((0.015f64 / HOP_SEC).round() as usize).max(1).min(f1_i.saturating_sub(f0_i));
-            if taper_n > 0 && f1_i > f0_i {
-                let t_start = f1_i - taper_n;
-                for fi in t_start..f1_i {
-                    let u = (fi - t_start + 1) as f32 / taper_n as f32;
-                    let dip_scale = if matches!(ph, "oy" | "ay" | "ey" | "ow" | "aw") { 0.35f32 } else { 1.0f32 };
-                    let t_val = 0.5 * (1.0 - (std::f32::consts::PI * u).cos()) * dip_scale;
-                    for v in &mut spec64_all[fi] {
-                        *v = (*v - 0.70 * t_val).max(-12.0);
-                    }
-                    if v_mask[fi] {
-                        for b in 0..5 {
-                            if bap5_all[fi][b] < 0.65 {
-                                bap5_all[fi][b] = (bap5_all[fi][b] + (0.65 - bap5_all[fi][b]) * 0.5 * t_val).min(1.0);
-                            }
-                        }
-                    }
-                }
-            }
+        let last = *v_indices.last().unwrap();
+        for i in (last + 1)..n_frames {
+            f0_interp[i] = f0_interp[last];
         }
     }
 
@@ -2501,9 +2097,9 @@ fn analyze_and_pack_unit(
     for fi in 0..n_frames {
         let mut row = vec![0u8; 98];
         row[0] = if v_mask[fi] { 255 } else { 0 };
-        let f_val = f0[fi].clamp(50.0, 2000.0);
+        let f_val = f0_interp[fi].clamp(50.0, 2000.0);
         row[1..5].copy_from_slice(&f_val.to_le_bytes());
-        let rd_u16 = ((rd_all[fi].clamp(0.05, 2.95) / 5.0) * 65535.0).round() as u16;
+        let rd_u16 = ((rd_all[fi].clamp(0.02, 5.0) / 5.0) * 65535.0).round() as u16;
         row[5..7].copy_from_slice(&rd_u16.to_le_bytes());
 
         let sp = &spec64_all[fi];
@@ -2576,7 +2172,7 @@ fn analyze_and_pack_unit(
             &v_f32,
             &spec64_all,
             &bap5_all,
-            HOP_SEC,
+            hop_sec,
             0.032,
             0.012,
             2,
@@ -2584,26 +2180,27 @@ fn analyze_and_pack_unit(
     } else {
         smp.boundaries.clone()
     };
+
     let mut extracted_clips: Vec<(String, PhoneClip)> = Vec::new();
     for (pi, ph) in smp.phonemes.iter().enumerate() {
         if matches!(ph.as_str(), "sil" | "pau" | "sp") {
             continue;
         }
-        let f0 = ((final_bnds[pi] / HOP_SEC).round() as usize).min(n_frames);
-        let f1 = ((final_bnds[pi + 1] / HOP_SEC).round() as usize).min(n_frames);
-        let flen = f1.saturating_sub(f0);
+        let f0i = ((final_bnds[pi] / hop_sec).round() as usize).min(n_frames);
+        let f1i = ((final_bnds[pi + 1] / hop_sec).round() as usize).min(n_frames);
+        let flen = f1i.saturating_sub(f0i);
         let is_v = is_vowel(ph);
         let clip_range = if is_v && flen >= 12 {
             if matches!(ph.as_str(), "ay" | "ey" | "oy" | "aw" | "ow") {
-                Some((f0, f1.min(f0 + 36).min(n_frames)))
+                Some((f0i, f1i.min(f0i + 36).min(n_frames)))
             } else {
-                let mid = (f0 + f1) / 2;
-                let s0 = mid.saturating_sub(10).max(f0);
-                let s1 = (mid + 10).min(f1).min(n_frames);
+                let mid = (f0i + f1i) / 2;
+                let s0 = mid.saturating_sub(10).max(f0i);
+                let s1 = (mid + 10).min(f1i).min(n_frames);
                 Some((s0, s1))
             }
         } else if !is_v && flen >= 4 {
-            Some((f0, f1.min(f0 + 28).min(n_frames)))
+            Some((f0i, f1i.min(f0i + 28).min(n_frames)))
         } else {
             None
         };
@@ -2621,24 +2218,15 @@ fn analyze_and_pack_unit(
     }
 
     let (llsm_desc, llsm_items) = if store_llsm {
-        let mut cal_psd_1025 = vec![[1e-12f32; 1025]; n_frames];
-        for fi in 0..n_frames {
-            for b in 0..1025 {
-                let mut coarse_cal = 0.0f32;
-                let mut coarse_raw = 0.0f32;
-                for k in 0..64 {
-                    let w = tables.recon_spec64[k * 1025 + b];
-                    if w != 0.0 {
-                        coarse_cal += spec64_all[fi][k] * w;
-                        coarse_raw += raw_spec64_pre[fi][k] * w;
-                    }
-                }
-                let detail = (raw_log_spec1025[fi][b] - coarse_raw).clamp(-1.8, 1.8);
-                let lv = (coarse_cal + detail).clamp(-15.0, 6.0);
-                cal_psd_1025[fi][b] = (2.0 * lv).exp().max(1e-12);
-            }
-        }
-        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), None, tables, HOP_SEC as f32)
+        build_llsm_table_from_chunk(
+            &chunk,
+            &residual,
+            &smp.phonemes,
+            &final_bnds,
+            &f0,
+            hop_samples,
+            sample_rate,
+        )
     } else {
         (Vec::new(), Vec::new())
     };
@@ -2660,7 +2248,7 @@ fn analyze_and_pack_unit(
         bap5: bap5_all,
     });
 
-    let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &final_bnds, &x);
+    let (txt, txtp) = build_txt_and_txtp(&smp.phonemes, &final_bnds, &x, sample_rate);
     Ok(PackedUnit {
         txt,
         txtp,
@@ -2676,7 +2264,7 @@ fn analyze_and_pack_unit(
         extracted_clips,
         train_data,
         f0_track: Some(UnitF0Track {
-            f0_hz: f0,
+            f0_hz: f0_lcod,
             voiced: v_mask,
             phonemes: smp.phonemes.clone(),
             boundaries: final_bnds,
@@ -2684,7 +2272,6 @@ fn analyze_and_pack_unit(
         }),
     })
 }
-
 pub struct BuildConfig {
     pub output_nofs: PathBuf,
     pub voice_name: String,
@@ -2733,7 +2320,11 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         return;
     }
 
-    let tables = CoderTables::new(F_NYQ as f64);
+    let build_sr: usize = if cfg.store_llsm { 48000 } else { 44100 };
+    let build_hop: usize = if cfg.store_llsm { 240 } else { 220 };
+    let build_hop_sec: f64 = build_hop as f64 / build_sr as f64;
+    let build_fnyq: f32 = build_sr as f32 * 0.5;
+    let tables = CoderTables::new(build_fnyq as f64);
     let active_groups: Vec<String> = if cfg.selected_groups.is_empty() {
         work_proj.groups_order.clone()
     } else {
@@ -2829,11 +2420,50 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             0.0
         };
 
+        // Per-group vowel RMS loudness normalization (target -18.0 dB RMS, per-utterance clamp +/-6.0 dB around group median)
+        let utt_rms_dbs: Vec<Option<f64>> = smps
+            .par_iter()
+            .map(|s| compute_utterance_vowel_rms_db(s, build_sr))
+            .collect();
+        let mut valid_rms: Vec<f64> = utt_rms_dbs.iter().filter_map(|&v| v).collect();
+        valid_rms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let group_med_rms_db = if valid_rms.is_empty() {
+            -18.0
+        } else {
+            valid_rms[valid_rms.len() / 2]
+        };
+        let group_gain_db = -18.0 - group_med_rms_db;
+        let utt_gains: Vec<f32> = utt_rms_dbs
+            .iter()
+            .map(|&opt_db| {
+                let gdb = match opt_db {
+                    Some(db) => (-18.0 - db).clamp(group_gain_db - 6.0, group_gain_db + 6.0),
+                    None => group_gain_db,
+                };
+                10.0f32.powf((gdb / 20.0) as f32)
+            })
+            .collect();
+
         let pitch_mode = cfg.pitch_mode;
         let run_pack = || -> Vec<PackedUnit> {
             smps.par_iter()
-                .filter_map(|s| {
-                    analyze_and_pack_unit(s, &work_proj.voiced_map, &tables, exp_f0, cfg.target_dbfs, pitch_mode, cfg.neural_align, reg_comp_db, cfg.store_llsm).ok()
+                .enumerate()
+                .filter_map(|(si, s)| {
+                    analyze_and_pack_unit(
+                        s,
+                        &work_proj.voiced_map,
+                        &tables,
+                        exp_f0,
+                        cfg.target_dbfs,
+                        pitch_mode,
+                        cfg.neural_align,
+                        reg_comp_db,
+                        cfg.store_llsm,
+                        build_sr,
+                        build_hop,
+                        utt_gains[si],
+                    )
+                    .ok()
                 })
                 .collect()
         };
@@ -3271,8 +2901,8 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         &group_labels,
         &pitch_names,
         &voice_color_groups,
-        HOP_SAMPLES,
-        SAMPLE_RATE,
+        build_hop,
+        build_sr,
         use_enc_only,
     );
     writer.add_plaintext(b"\x91", x91, false);
@@ -3329,14 +2959,14 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
         .map(|(_, _, _, _, _, units)| units.iter().filter_map(|u| u.train_data.as_ref()).collect())
         .collect();
     let group_is_vc: Vec<bool> = built_groups.iter().map(|(_, _, _, _, is_vc, _)| *is_vc).collect();
-    let learned_pts = train_pitch_transform_models(&group_td, &group_f0s, &group_is_vc, &tables, HOP_SEC, 4000);
+    let learned_pts = train_pitch_transform_models(&group_td, &group_f0s, &group_is_vc, &tables, build_hop_sec, 4000);
     let mut learned_pt_count = 0usize;
     for g_idx in 0..group_f0s.len() {
         let pt_blob = if let Some(ref b) = learned_pts[g_idx] {
             learned_pt_count += 1;
             b.clone()
         } else {
-            build_pt_model0_stream(None, F_NYQ)
+            build_pt_model0_stream(None, build_fnyq)
         };
         writer.add_plaintext(format!("pt_model_{g_idx}").as_bytes(), pt_blob, true);
     }

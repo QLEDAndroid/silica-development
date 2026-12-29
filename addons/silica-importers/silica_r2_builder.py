@@ -2294,7 +2294,7 @@ def build_std_f0model_g3_blob(
     w_node(0x7FCA41FF, b"moda1\x00\x00\x00", 0)
     w_modl0_arr(w_post2, None)
     w_node(0x7FCA41FF, b"_gaolv0\x00", 1)
-    w_modl0_arr(w_gaol, [0.0, log_std])
+    w_modl0_arr(w_gaol, [12.0 / max(midi_max - midi_min, 12.0), log_std])
 
     # 3) _cosev0
     w_node(0x7FCA41FF, b"_cosev0\x00", 0)
