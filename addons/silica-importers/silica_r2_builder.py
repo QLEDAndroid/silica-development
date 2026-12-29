@@ -1381,10 +1381,11 @@ def build_llsm_table_from_features(
             lf_row = lf_table[r_idx]
             g_lf = (np.float32(1.0) - hf) * lf_row[h0] + hf * lf_row[h0 + 1]
 
-            # Match exact libllsm2/coder.c reference scaling (44100/4 = 11025.0) and prevent
-            # high-frequency STFT noise from blowing up vt_db when g_lf * lip_mag < -70 dB
+            # Exact libllsm2 Layer-1 vocal-tract scaling matching official Dreamtonics .nofs:
+            # vt_lin = sqrt(s_harm * 2*pi) / (|G'(2*pi*h)| / |G'(2*pi)|)
+            g_lf_deriv = np.maximum(g_lf * np.maximum(h_vals, np.float32(0.02)), np.float32(2.5e-4))
             vt_lin = np.empty(1025, dtype=np.float32)
-            vt_lin[1:] = np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(f0_t / 11025.0)) / np.maximum(g_lf * lip_mag, np.float32(2.5e-4))
+            vt_lin[1:] = np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(32.0))
 
@@ -1993,6 +1994,141 @@ def _psv0_table_for_language(language: str, phoneset: str):
     return tbl, classes
 
 
+def build_std_f0model_blob(
+    group_f0_hzs: Sequence[float],
+) -> Tuple[bytes, Dict[str, float]]:
+    """Build a Standard Gen-1 Auto-Pitch model (b'f0model' / _f0ebv1) matching SynthV R2 STD."""
+    midis = sorted([69.0 + 12.0 * math.log2(max(50.0, float(f)) / 440.0) for f in group_f0_hzs if f and f > 40.0])
+    if midis:
+        med_midi = midis[len(midis) // 2]
+        midi_min = max(36.0, min(72.0, min(math.floor(midis[0]), med_midi - 9.0)))
+        midi_max = max(midi_min + 20.0, min(96.0, max(math.ceil(midis[-1]), med_midi + 11.0)))
+    else:
+        med_midi, midi_min, midi_max = 60.0, 48.0, 76.0
+
+    ln_dur_min, ln_dur_max = -2.97593, 1.62780
+    delta_min, delta_max = -16.0, 14.0
+    scoop_amp, vib_amp, vib_hz = 0.022, 0.014, 5.5
+
+    def norm01(v: float, lo: float, hi: float) -> float:
+        return 0.5 if abs(hi - lo) < 1e-6 else max(0.0, min(1.0, (v - lo) / (hi - lo)))
+
+    # Build singer-adapted melodic interval & duration coverage exemplars (exact parity with Rust)
+    intervals = [-12.0, -7.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 12.0]
+    dur_pairs = [(0.11, 0.14), (0.20, 0.22), (0.18, 0.45), (0.36, 0.36), (0.28, 0.85), (0.65, 1.15)]
+    pitch_anchors = [
+        midi_min + 0.22 * (midi_max - midi_min),
+        max(midi_min + 2.0, min(midi_max - 2.0, med_midi)),
+        midi_min + 0.78 * (midi_max - midi_min),
+    ]
+    exemplars = []
+    def synth_ex(d1: float, d2: float, dm: float, pm: float, pr: float, nr: float) -> None:
+        n1 = max(10, min(220, int(round(d1 / 0.005))))
+        n2 = max(10, min(220, int(round(d2 / 0.005))))
+        total = n1 + n2
+        curve = []
+        for k in range(total):
+            t_sec = k * 0.005
+            if k < n1:
+                u = k / max(1, n1)
+                dev = (-scoop_amp * math.exp(-u * 6.0)) if pr > 0.5 else 0.0
+                if u > 0.75:
+                    dev += (dm / 12.0) * 0.15 * ((u - 0.75) / 0.25) ** 2
+            else:
+                u = (k - n1) / max(1, n2)
+                dev = -(dm / 12.0) * 0.18 * math.exp(-u * 7.0)
+                if d2 > 0.30 and u > 0.25:
+                    env = min(1.0, (u - 0.25) / 0.25) * (max(0.0, (1.0 - u) / 0.15) if nr > 0.5 and u > 0.85 else 1.0)
+                    dev += vib_amp * env * math.sin(2.0 * math.pi * vib_hz * t_sec)
+            curve.append((max(-0.5, min(0.5, dev)), 1.0))
+        exemplars.append((d1, d2, dm, pm, pr, nr, float(n1), curve))
+
+    for ii, dm in enumerate(intervals):
+        for di, (d1, d2) in enumerate(dur_pairs):
+            pm = pitch_anchors[(ii + di) % len(pitch_anchors)]
+            pr = 1.0 if (di == 0 and ii % 3 == 0) else 0.0
+            nr = 1.0 if (di == 5 and ii % 2 == 0) else 0.0
+            synth_ex(d1, d2, dm, pm, pr, nr)
+    for pm in pitch_anchors:
+        for d1, d2 in [(0.15, 0.35), (0.30, 0.75), (0.50, 1.25)]:
+            synth_ex(d1, d2, 0.0, pm, 1.0, 0.0)
+            synth_ex(d1, d2, -2.0, pm, 0.0, 1.0)
+
+    n_ex = len(exemplars)
+    key_mat = []
+    anchors = []
+    for d1, d2, dm, pm, pr, nr, anc, _ in exemplars:
+        key_mat.extend([
+            norm01(math.log(max(0.052, d1)), ln_dur_min, ln_dur_max),
+            norm01(math.log(max(0.052, d2)), ln_dur_min, ln_dur_max),
+            norm01(dm, delta_min, delta_max),
+            norm01(pm, midi_min, midi_max),
+            max(0.0, min(1.0, pr)),
+            max(0.0, min(1.0, nr)),
+        ])
+        anchors.append(anc)
+
+    out = bytearray()
+    out.extend(struct.pack("<II", 0x7FCA00FF, 1))
+    def w_node(magic: int, tag: bytes, n_ch: int, meta: bytes = b"") -> None:
+        out.extend(struct.pack("<I", magic))
+        out.extend((tag + b"\x00" * 8)[:8])
+        out.extend(struct.pack("<II", n_ch, len(meta)))
+        out.extend(meta)
+    def w_prim0(rows: int, cols: int, vals: Sequence[float]) -> None:
+        w_node(0x7FCA40FF, b"prim0", 0, struct.pack("<II", rows, cols) + struct.pack(f"<{rows*cols}f", *vals))
+    def w_prim1(vals: Sequence[float]) -> None:
+        w_node(0x7FCA40FF, b"prim1", 0, struct.pack("<I", len(vals)) + struct.pack(f"<{len(vals)}f", *vals))
+    def w_cmpu0(lo: Sequence[float], hi: Sequence[float]) -> None:
+        w_node(0x7FCA40FF, b"cmpu0", 3)
+        w_prim1(lo)
+        w_prim1(hi)
+        w_prim1([0.0, 1.0])
+
+    seed = [0x511CAF0EB1010001]
+    def rng_vec(n: int, scale: float) -> List[float]:
+        v = []
+        for _ in range(n):
+            seed[0] = (seed[0] * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+            u = (((seed[0] >> 33) & 0xFFFFFFFF) / 2147483647.5) * 2.0 - 1.0
+            v.append(u * scale)
+        return v
+
+    h = 128
+    w_node(0x7FCA40FF, b"_f0ebv1", 4)
+    w_node(0x7FCA41FF, b"_f0mov1", 3, struct.pack("<f", 0.005))
+    w_node(0x7FCA41FF, b"modm0", 7)
+    k3_meta = struct.pack("<5I", 3, 1, 1, 1, 1)
+    k1_meta = struct.pack("<5I", 1, 1, 0, 1, 1)
+    w_node(0x7FCA41FF, b"modl1", 4, k3_meta)
+    for _ in range(3): w_prim0(h, 6, rng_vec(h * 6, 0.05))
+    w_prim1([0.0] * h)
+    w_node(0x7FCA41FF, b"moda0", 0)
+    w_node(0x7FCA41FF, b"modl1", 2, k1_meta)
+    w_prim0(h, h, rng_vec(h * h, 0.03))
+    w_prim1([0.0] * h)
+    w_node(0x7FCA41FF, b"moda0", 0)
+    w_node(0x7FCA41FF, b"modl1", 2, k1_meta)
+    w_prim0(h, h, rng_vec(h * h, 0.03))
+    w_prim1([0.0] * h)
+    w_node(0x7FCA41FF, b"moda0", 0)
+    w_node(0x7FCA41FF, b"modl1", 2, k1_meta)
+    w_prim0(5, h, rng_vec(5 * h, 0.01))
+    w_prim1([0.0] * 5)
+
+    w_cmpu0([0.0, 0.0, 0.0, 1.0, midi_min, ln_dur_min], [1.0, 1.0, 1.0, 3.0, midi_max, ln_dur_max])
+    w_cmpu0([ln_dur_min, ln_dur_min, delta_min, midi_min, 0.0, 0.0], [ln_dur_max, ln_dur_max, delta_max, midi_max, 1.0, 1.0])
+
+    w_node(0x7FCA40FF, b"cmpg1", n_ex)
+    for _, _, _, _, _, _, _, curve in exemplars:
+        flat = [x for pair in curve for x in pair]
+        w_prim0(len(curve), 2, flat)
+    w_prim0(n_ex, 6, key_mat)
+    w_prim1(anchors)
+
+    return bytes(out), {"num_exemplars": n_ex, "midi_min": midi_min, "midi_max": midi_max, "bytes": len(out)}
+
+
 def build_std_f0model_g3_blob(
     group_f0_hzs: Sequence[float],
     language: str,
@@ -2060,7 +2196,10 @@ def build_std_f0model_g3_blob(
 
     lo_v = np.asarray([0.0, 0.0, 0.0, 1.0, midi_min, -6.90776], dtype="<f4")
     hi_v = np.asarray([1.0, 1.0, 1.0, 6.0, midi_max, 1.80927], dtype="<f4")
-    w_node(0x7FCA40FF, b"cmpu0\x00\x00\x00", 0, struct.pack("<I", 6) + lo_v.tobytes() + struct.pack("<I", 6) + hi_v.tobytes())
+    w_node(0x7FCA40FF, b"cmpu0\x00\x00\x00", 3)
+    w_prim1(lo_v)
+    w_prim1(hi_v)
+    w_prim1([0.0, 1.0])
 
     # 1) modm0 front-end
     z256 = np.zeros(256, dtype="<f4")

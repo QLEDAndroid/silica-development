@@ -1081,8 +1081,11 @@ fn resynthesize_llsm_to_wav(
     let mut nbuf = vec![Complex::new(0.0f32, 0.0f32); NOISE_FFT];
 
     let ola_gain = (hop_samples as f32 / (0.375 * NOISE_FFT as f32)).sqrt();
-    let voiced_noise_scale = (0.85 / (NOISE_FFT as f32).sqrt()) * ola_gain;
-    let unvoiced_noise_scale = (1.00 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    // Hermitian two-sided IFFT (nbuf[b] + nbuf[N-b]) doubles power (+3.01 dB),
+    // so divide by sqrt(2) (FRAC_1_SQRT_2) for exact one-sided Parseval energy
+    // to prevent harsh sibilants (s/ts/sh/z) from clipping peak normalization.
+    let voiced_noise_scale = (0.60 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let unvoiced_noise_scale = (std::f32::consts::FRAC_1_SQRT_2 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
     for (fi, &ioff) in item_offsets.iter().take(n_frames).enumerate() {
         let parsed_frame = (|| -> Option<(f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32, f32)> {

@@ -2508,3 +2508,85 @@ pub fn train_and_build_f0model_g3(
     };
     (out, summary)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_f0_tree(blob: &[u8], expected_root: &str) -> (usize, usize) {
+        assert!(blob.len() >= 8);
+        assert_eq!(u32::from_le_bytes(blob[0..4].try_into().unwrap()), 0x7FCA_00FF);
+        assert_eq!(u32::from_le_bytes(blob[4..8].try_into().unwrap()), 1);
+        let mut off = 8usize;
+        let mut nodes = 0usize;
+        let mut floats = 0usize;
+        fn walk(blob: &[u8], off: &mut usize, nodes: &mut usize, floats: &mut usize, is_root: bool, expected_root: &str) {
+            let magic = u32::from_le_bytes(blob[*off..*off + 4].try_into().unwrap());
+            assert!(matches!(magic, 0x7FCA_40FF | 0x7FCA_41FF | 0x7FCA_42FF), "bad magic {magic:#x}");
+            let tag_raw = &blob[*off + 4..*off + 12];
+            let tag_end = tag_raw.iter().position(|&b| b == 0).unwrap_or(8);
+            let tag = std::str::from_utf8(&tag_raw[..tag_end]).unwrap();
+            if is_root {
+                assert_eq!(tag, expected_root);
+            }
+            let n_ch = u32::from_le_bytes(blob[*off + 12..*off + 16].try_into().unwrap()) as usize;
+            let meta_len = u32::from_le_bytes(blob[*off + 16..*off + 20].try_into().unwrap()) as usize;
+            *off += 20;
+            let meta = &blob[*off..*off + meta_len];
+            *off += meta_len;
+            if tag == "prim0" {
+                let rows = u32::from_le_bytes(meta[0..4].try_into().unwrap()) as usize;
+                let cols = u32::from_le_bytes(meta[4..8].try_into().unwrap()) as usize;
+                assert_eq!(8 + rows * cols * 4, meta_len);
+                for c in meta[8..].chunks_exact(4) {
+                    let v = f32::from_le_bytes(c.try_into().unwrap());
+                    assert!(v.is_finite(), "non-finite float in prim0");
+                    *floats += 1;
+                }
+            } else if tag == "prim1" {
+                let cnt = u32::from_le_bytes(meta[0..4].try_into().unwrap()) as usize;
+                assert_eq!(4 + cnt * 4, meta_len);
+                for c in meta[4..].chunks_exact(4) {
+                    let v = f32::from_le_bytes(c.try_into().unwrap());
+                    assert!(v.is_finite(), "non-finite float in prim1");
+                    *floats += 1;
+                }
+            }
+            *nodes += 1;
+            for _ in 0..n_ch {
+                walk(blob, off, nodes, floats, false, expected_root);
+            }
+        }
+        walk(blob, &mut off, &mut nodes, &mut floats, true, expected_root);
+        assert_eq!(off, blob.len(), "trailing bytes in f0model blob");
+        (nodes, floats)
+    }
+
+    #[test]
+    fn test_gen1_and_gen3_autopitch_binary_trees() {
+        let mut f0 = vec![0.0f32; 160];
+        for i in 10..70 { f0[i] = 220.0 + 3.0 * (i as f32 * 0.2).sin(); }
+        for i in 80..150 { f0[i] = 293.66 + 4.0 * (i as f32 * 0.2).sin(); }
+        let voiced: Vec<bool> = f0.iter().map(|&v| v > 50.0).collect();
+        let tracks = vec![UnitF0Track {
+            f0_hz: f0,
+            voiced,
+            phonemes: vec!["sil".into(), "a".into(), "k".into(), "a".into(), "sil".into()],
+            boundaries: vec![0.0, 0.05, 0.35, 0.40, 0.75, 0.80],
+            median_f0: 255.0,
+        }];
+
+        let (g1_blob, g1_sum) = train_and_build_f0model(&tracks);
+        let (g1_nodes, g1_floats) = verify_f0_tree(&g1_blob, "_f0ebv1");
+        assert!(g1_sum.num_exemplars >= 100);
+        assert!(g1_nodes > 100 && g1_floats > 10_000);
+
+        for (lang, ps) in [("japanese", "romaji"), ("english", "arpabet"), ("mandarin", "xsampa")] {
+            let (g3_blob, g3_sum) = train_and_build_f0model_g3(&tracks, lang, ps);
+            let (g3_nodes, g3_floats) = verify_f0_tree(&g3_blob, "_fjvav0");
+            assert_eq!(g3_nodes, 185);
+            assert!(g3_floats > 700_000);
+            assert!(g3_sum.blob_bytes > 3_100_000);
+        }
+    }
+}

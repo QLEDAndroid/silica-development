@@ -887,9 +887,8 @@ fn build_llsm_table_from_features(
                 if ndb > max_noise_db { max_noise_db = ndb; }
                 if b >= 1 {
                     let h_val = hz / f0_t;
-                    let g_lf = tables.eval_lf_mag(rd_t, h_val);
-                    let denom = (g_lf * tables.lip_mag[b - 1]).max(2.5e-4);
-                    let vt_lin = (s_harm.max(1e-30) * (f0_t / 11025.0)).sqrt() / denom;
+                    let g_lf_deriv = tables.eval_lf_deriv_mag(rd_t, h_val).max(2.5e-4);
+                    let vt_lin = (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
                     vt_db_1025[b] = (20.0 * vt_lin.max(1e-12).log10()).clamp(-90.0, 32.0);
                 }
             }
