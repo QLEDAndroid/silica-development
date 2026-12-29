@@ -1085,7 +1085,7 @@ fn resynthesize_llsm_to_wav(
     // so divide by sqrt(2) (FRAC_1_SQRT_2) for exact one-sided Parseval energy
     // to prevent harsh sibilants (s/ts/sh/z) from clipping peak normalization.
     let voiced_noise_scale = (0.60 / (NOISE_FFT as f32).sqrt()) * ola_gain;
-    let unvoiced_noise_scale = (std::f32::consts::FRAC_1_SQRT_2 / (NOISE_FFT as f32).sqrt()) * ola_gain;
+    let unvoiced_noise_scale = (0.56f32 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
     for (fi, &ioff) in item_offsets.iter().take(n_frames).enumerate() {
         let parsed_frame = (|| -> Option<(f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32, f32)> {

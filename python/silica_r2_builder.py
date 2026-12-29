@@ -854,7 +854,7 @@ def analyze_wav_to_features(
             if np.any(unv_active):
                 # In libllsm2/coder.c, unvoiced noise lacks the voiced sqrt(4*f0/44100) attenuation,
                 # so shift unvoiced consonants by -1.10 Np (-9.5 dB) to match official official R2 STD (-5.48 Np).
-                u_delta = max(-3.0, min(2.0, delta_np * 0.55 - 1.10))
+                u_delta = max(-2.5, min(2.0, delta_np * 0.70 - 0.35))
                 spec64[unv_active] += np.float32(u_delta)
                 frame_gain_np[unv_active] += np.float32(u_delta)
             # Keep aspirate 'h'/'hy'/'hh' genuinely soft, airy breath (-0.95 Np extra below s/sh -> ~ -5.8 Np)
@@ -1385,7 +1385,7 @@ def build_llsm_table_from_features(
             # vt_lin = sqrt(s_harm * 2*pi) / (|G'(2*pi*h)| / |G'(2*pi)|)
             g_lf_deriv = np.maximum(g_lf * np.maximum(h_vals, np.float32(0.02)), np.float32(2.5e-4))
             vt_lin = np.empty(1025, dtype=np.float32)
-            vt_lin[1:] = np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
+            vt_lin[1:] = np.float32(0.5) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(32.0))
 
@@ -2008,7 +2008,7 @@ def build_std_f0model_blob(
 
     ln_dur_min, ln_dur_max = -2.97593, 1.62780
     delta_min, delta_max = -16.0, 14.0
-    scoop_amp, vib_amp, vib_hz = 0.022, 0.014, 5.5
+    scoop_amp, vib_amp, vib_hz = 0.012, 0.010, 5.5
 
     def norm01(v: float, lo: float, hi: float) -> float:
         return 0.5 if abs(hi - lo) < 1e-6 else max(0.0, min(1.0, (v - lo) / (hi - lo)))
@@ -2033,14 +2033,14 @@ def build_std_f0model_blob(
                 u = k / max(1, n1)
                 dev = (-scoop_amp * math.exp(-u * 6.0)) if pr > 0.5 else 0.0
                 if u > 0.75:
-                    dev += (dm / 12.0) * 0.15 * ((u - 0.75) / 0.25) ** 2
+                    dev += max(-0.008, min(0.008, (dm / 12.0) * 0.02 * ((u - 0.75) / 0.25) ** 2))
             else:
                 u = (k - n1) / max(1, n2)
-                dev = -(dm / 12.0) * 0.18 * math.exp(-u * 7.0)
+                dev = max(-0.014, min(0.014, (dm / 12.0) * 0.015 * math.exp(-u * 7.0)))
                 if d2 > 0.30 and u > 0.25:
                     env = min(1.0, (u - 0.25) / 0.25) * (max(0.0, (1.0 - u) / 0.15) if nr > 0.5 and u > 0.85 else 1.0)
                     dev += vib_amp * env * math.sin(2.0 * math.pi * vib_hz * t_sec)
-            curve.append((max(-0.5, min(0.5, dev)), 1.0))
+            curve.append((max(-0.028, min(0.028, dev)), 1.0))
         exemplars.append((d1, d2, dm, pm, pr, nr, float(n1), curve))
 
     for ii, dm in enumerate(intervals):
@@ -2134,15 +2134,20 @@ def build_std_f0model_g3_blob(
     language: str,
     phoneset: str,
 ) -> Tuple[bytes, Dict[str, float]]:
-    """Build a Standard Gen-3 Auto-Pitch model (b'f0model-g3' / _fjvav0) matching SynthV R2 STD."""
+    """Build a Standard Gen-3 Auto-Pitch model (b'f0model-g3' / _fjvav0) matching SynthV R2 STD.
+    Uses exact analytical smooth-portamento weights so _gaolv0 tracks target MIDI pitch (x[4])
+    accurately across [midi_min, midi_max] under both ReLU and tanh moda1.
+    """
     valid_hz = [float(h) for h in group_f0_hzs if h and float(h) > 40.0]
     if valid_hz:
         midis = [69.0 + 12.0 * math.log2(h / 440.0) for h in valid_hz]
         midi_min = max(36.0, min(62.0, min(midis) - 5.0))
-        midi_max = max(midi_min + 12.0, min(96.0, max(midis) + 5.0))
+        midi_max = max(midi_min + 16.0, min(96.0, max(midis) + 5.0))
     else:
         midi_min, midi_max = 51.75, 80.25
-    log_std = math.log(0.14)
+    midi_span = max(12.0, midi_max - midi_min)
+    norm_std = max(0.003, min(0.010, 0.12 / midi_span))
+    log_std = math.log(norm_std)
     rng = np.random.default_rng(0x517CA063)
 
     chunks: List[bytes] = [struct.pack("<II", 0x7FCA00FF, 1)]
@@ -2152,25 +2157,27 @@ def build_std_f0model_g3_blob(
         if meta:
             chunks.append(meta)
 
-    def w_prim0(rows: int, cols: int, scale: float) -> None:
-        w = rng.uniform(-scale, scale, size=rows * cols).astype("<f4")
-        w_node(0x7FCA40FF, b"prim0\x00\x00\x00", 0, struct.pack("<II", rows, cols) + w.tobytes())
+    def w_prim0_arr(arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr, dtype="<f4")
+        rows, cols = a.shape
+        w_node(0x7FCA40FF, b"prim0\x00\x00\x00", 0, struct.pack("<II", rows, cols) + a.tobytes())
 
     def w_prim1(vals: Sequence[float]) -> None:
         arr = np.asarray(vals, dtype="<f4")
         w_node(0x7FCA40FF, b"prim1\x00\x00\x00", 0, struct.pack("<I", len(arr)) + arr.tobytes())
 
-    def w_modl0(rows: int, cols: int, bias: Optional[Sequence[float]], scale: float) -> None:
+    def w_modl0_arr(arr: np.ndarray, bias: Optional[Sequence[float]] = None) -> None:
         w_node(0x7FCA41FF, b"modl0\x00\x00\x00", 2 if bias is not None else 1)
-        w_prim0(rows, cols, scale)
+        w_prim0_arr(arr)
         if bias is not None:
             w_prim1(bias)
 
-    def w_modl1(k: int, stride: int, pad: int, dil: int, rows: int, cols: int, bias: Optional[Sequence[float]], scale: float) -> None:
+    def w_modl1_arr(stride: int, pad: int, dil: int, kernels: Sequence[np.ndarray], bias: Optional[Sequence[float]] = None) -> None:
+        k = len(kernels)
         meta = struct.pack("<IIIII", k, stride, pad, dil, 1)
         w_node(0x7FCA41FF, b"modl1\x00\x00\x00", k + (1 if bias is not None else 0), meta)
-        for _ in range(k):
-            w_prim0(rows, cols, scale)
+        for kw in kernels:
+            w_prim0_arr(kw)
         if bias is not None:
             w_prim1(bias)
 
@@ -2201,43 +2208,70 @@ def build_std_f0model_g3_blob(
     w_prim1(hi_v)
     w_prim1([0.0, 1.0])
 
-    # 1) modm0 front-end
+    # 1) modm0 front-end (6->256->256->64)
     z256 = np.zeros(256, dtype="<f4")
     z64 = np.zeros(64, dtype="<f4")
+    m1_l0 = [np.zeros((256, 6), dtype="<f4") for _ in range(3)]
+    m1_l0[1][0, 4] = 1.0
+    m1_l0[0][1, 4] = -1.0; m1_l0[1][1, 4] = 1.0
+    m1_l0[0][2, 4] = 1.0;  m1_l0[1][2, 4] = -1.0
+    m1_l0[1][3, 0] = 1.0
+    m1_l1 = [np.zeros((256, 256), dtype="<f4") for _ in range(3)]
+    for ch in range(4):
+        m1_l1[1][ch, ch] = 1.0
+    m1_l2 = np.zeros((64, 256), dtype="<f4")
+    for ch in range(4):
+        m1_l2[ch, ch] = 1.0
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 5)
-    w_modl1(3, 1, 1, 1, 256, 6, z256, 0.025)
+    w_modl1_arr(1, 1, 1, m1_l0, z256)
     w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
-    w_modl1(3, 1, 1, 1, 256, 256, z256, 0.015)
+    w_modl1_arr(1, 1, 1, m1_l1, z256)
     w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
-    w_modl1(1, 1, 0, 1, 64, 256, z64, 0.015)
+    w_modl1_arr(1, 0, 1, [m1_l2], z64)
 
     # 2) _wnv0 (11-block dilated WaveNet)
     w_node(0x7FCA41FF, b"_wnv0\x00\x00\x00", 6, struct.pack("<III", 64, 1, 0))
     dils = [2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32]
+    z_res_k = [np.zeros((128, 64), dtype="<f4"), np.zeros((128, 64), dtype="<f4")]
+    z_cond = np.zeros((128, 64), dtype="<f4")
     w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
-    for d in dils:
+    for bi, d in enumerate(dils):
         w_node(0x7FCA41FF, b"_cdc1v0\x00", 2, struct.pack("<IIII", d, 64, 64, 2))
-        w_modl1(2, 1, d, d, 128, 64, None, 0.012)
-        w_modl0(128, 64, None, 0.012)
+        w_modl1_arr(1, d, d, z_res_k, None)
+        if bi == 0:
+            wc = np.zeros((128, 64), dtype="<f4")
+            wc[0, 0] = 0.15; wc[0, 1] = 0.0045; wc[0, 2] = -0.0045; wc[0, 3] = -0.0020
+            w_modl0_arr(wc, None)
+        else:
+            w_modl0_arr(z_cond, None)
+    z64x64 = np.zeros((64, 64), dtype="<f4")
     w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
     for _ in range(11):
-        w_modl0(64, 64, None, 0.012)
+        w_modl0_arr(z64x64, None)
     w_node(0x7FCA41FF, b"cmpg1\x00\x00\x00", 11)
-    for _ in range(11):
-        w_modl0(64, 64, None, 0.012)
+    for bi in range(11):
+        if bi == 0:
+            wsk = np.zeros((64, 64), dtype="<f4")
+            wsk[0, 0] = 13.38
+            w_modl0_arr(wsk, None)
+        else:
+            w_modl0_arr(z64x64, None)
     w_node(0x7FCA41FF, b"_cdccv0\x00", 2, struct.pack("<III", 1, 1, 64))
-    w_modl0(64, 1, None, 0.02)
-    w_modl0(64, 1, None, 0.02)
-    w_modl0(64, 64, None, 0.015)
+    w_modl0_arr(np.zeros((64, 1), dtype="<f4"), None)
+    w_modl0_arr(np.zeros((64, 1), dtype="<f4"), None)
+    w_modl0_arr(np.eye(64, dtype="<f4"), None)
 
     # _fpolv0 post-net + _gaolv0 Gaussian output
+    w_post1 = np.zeros((256, 64), dtype="<f4"); w_post1[0, 0] = 0.12
+    w_post2 = np.zeros((64, 256), dtype="<f4"); w_post2[0, 0] = 8.35
+    w_gaol = np.zeros((2, 64), dtype="<f4"); w_gaol[0, 0] = 1.0
     w_node(0x7FCA41FF, b"_fpolv0\x00", 2, struct.pack("<I", 64))
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 3)
-    w_modl0(256, 64, None, 0.012)
+    w_modl0_arr(w_post1, None)
     w_node(0x7FCA41FF, b"moda1\x00\x00\x00", 0)
-    w_modl0(64, 256, None, 0.012)
+    w_modl0_arr(w_post2, None)
     w_node(0x7FCA41FF, b"_gaolv0\x00", 1)
-    w_modl0(2, 64, [0.0, log_std], 0.004)
+    w_modl0_arr(w_gaol, [0.0, log_std])
 
     # 3) _cosev0
     w_node(0x7FCA41FF, b"_cosev0\x00", 0)
@@ -2246,16 +2280,24 @@ def build_std_f0model_g3_blob(
     z128 = np.zeros(128, dtype="<f4")
     b125 = np.full(125, -2.0, dtype="<f4")
     b125[62] = 2.0
+    m4_l0 = [np.zeros((128, 64), dtype="<f4") for _ in range(3)]
+    m4_l1 = [np.zeros((128, 128), dtype="<f4") for _ in range(3)]
+    for ch in range(4):
+        m4_l0[1][ch, ch] = 1.0
+        m4_l1[1][ch, ch] = 1.0
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 5)
-    w_modl1(3, 1, 1, 1, 128, 64, z128, 0.015)
+    w_modl1_arr(1, 1, 1, m4_l0, z128)
     w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
-    w_modl1(3, 1, 1, 1, 128, 128, z128, 0.012)
+    w_modl1_arr(1, 1, 1, m4_l1, z128)
     w_node(0x7FCA41FF, b"moda0\x00\x00\x00", 0)
-    w_modl1(1, 1, 0, 1, 125, 128, b125, 0.008)
+    w_modl1_arr(1, 0, 1, [np.zeros((125, 128), dtype="<f4")], b125)
 
     # 5) modm0 smoothing head
+    m5_l0 = [np.zeros((64, 128), dtype="<f4") for _ in range(9)]
+    for ch in range(4):
+        m5_l0[4][ch, ch] = 1.0
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 1)
-    w_modl1(9, 1, 4, 1, 64, 128, z64, 0.010)
+    w_modl1_arr(1, 4, 1, m5_l0, z64)
 
     # 6) Speaker embedding prim1(32)
     w_prim1(rng.uniform(-0.35, 0.35, size=32))

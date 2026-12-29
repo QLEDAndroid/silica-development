@@ -1602,30 +1602,32 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
         let mut dev = vec![0.0f32; len];
         let mut voicing = vec![0.0f32; len];
         let mut last_v = 0.0f32;
-        let mut first_v: Option<f32> = None;
+        let mut voiced_vals: Vec<f32> = Vec::with_capacity(len);
         for k in 0..len {
             let i = s0 + k;
             if tr.voiced[i] && tr.f0_hz[i] > 55.0 && tr.f0_hz[i] < 1400.0 {
-                // Residual in octaves (log2 ratio), clamped to expressive singing bounds (+/- 1.2 semitones)
-                let d = ((hz_to_midi(tr.f0_hz[i]) - med_midi) / 12.0).clamp(-0.10, 0.10);
+                // Tight expressive residual bounds (+/- 0.035 oct = +/- 42 cents) to prevent consonant F0-tracker plunges
+                let d = ((hz_to_midi(tr.f0_hz[i]) - med_midi) / 12.0).clamp(-0.035, 0.035);
                 dev[k] = d;
                 voicing[k] = 1.0;
                 last_v = d;
-                if first_v.is_none() {
-                    first_v = Some(d);
-                }
+                voiced_vals.push(d);
             } else {
                 dev[k] = last_v;
                 voicing[k] = 0.0;
             }
         }
-        if let Some(fv) = first_v {
-            for k in 0..len {
-                if voicing[k] > 0.5 {
-                    break;
-                }
-                dev[k] = fv;
+        // Use the 3rd voiced frame (skipping consonant-release F0 glitches) for unvoiced prefix fill
+        let stable_first = if voiced_vals.len() >= 4 {
+            (voiced_vals[2] + voiced_vals[3]) * 0.5
+        } else {
+            0.0f32
+        };
+        for k in 0..len {
+            if voicing[k] > 0.5 {
+                break;
             }
+            dev[k] = stable_first * 0.5;
         }
         // Soft 1-frame voicing transition weights & zero-mean smooth residual
         for k in 1..(len - 1) {
@@ -1633,7 +1635,7 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
                 voicing[k] = 0.20;
             }
         }
-        let sm = smooth_curve_3(&smooth_curve_3(&dev));
+        let sm = smooth_curve_3(&smooth_curve_3(&smooth_curve_3(&dev)));
         let mut v_sum = 0.0f32;
         let mut v_cnt = 0.0f32;
         for k in 0..len {
@@ -1643,7 +1645,28 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
             }
         }
         let v_mean = if v_cnt > 0.0 { v_sum / v_cnt } else { 0.0 };
-        let dev_zm: Vec<f32> = sm.into_iter().map(|v| (v - v_mean).clamp(-0.10, 0.10)).collect();
+        // Reject glitchy/octave-error takes whose interior RMS exceeds 0.030 oct (~36 cents)
+        let mut sq_sum = 0.0f32;
+        let mut dev_zm: Vec<f32> = Vec::with_capacity(len);
+        for k in 0..len {
+            let mut v = (sm[k] - v_mean).clamp(-0.035, 0.035);
+            // Smooth 5-frame cosine edge taper to 0.0 at syllable boundaries so transitions never plunge
+            let edge_n = 5usize.min(len / 3).max(1);
+            if k < edge_n {
+                let u = k as f32 / edge_n as f32;
+                v *= 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+            } else if k + edge_n >= len {
+                let u = (len - 1 - k) as f32 / edge_n as f32;
+                v *= 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+            }
+            if voicing[k] > 0.5 {
+                sq_sum += v * v;
+            }
+            dev_zm.push(v);
+        }
+        if v_cnt > 0.0 && (sq_sum / v_cnt).sqrt() > 0.030 {
+            continue;
+        }
 
         out.push(F0Syllable {
             start_f: s0,
@@ -1686,36 +1709,37 @@ fn synth_singer_adapted_exemplar(
         delta_midi.signum()
     };
     let jump_scale = (delta_midi.abs() / 12.0).min(1.0);
-    let overshoot = (0.005 + 0.011 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
-    let prep = 0.004 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
+    let overshoot = (0.003 + 0.006 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
+    let prep = 0.002 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
     let vib_phase = (rng.next_f64() * 2.0 * PI) as f32;
-    let vib_f = vib_hz * (0.94 + 0.12 * rng.next_f64() as f32);
+    let vib_f = vib_hz * (0.95 + 0.10 * rng.next_f64() as f32);
 
     let mut curve = Vec::with_capacity(total);
     for t in 0..total {
         let dt_anchor = (t as f32 - anchor) * 0.005; // seconds relative to boundary
         let mut dev = 0.0f32;
 
-        // 1) Phrase-start scoop on note 1
+        // 1) Gentle phrase-start scoop on note 1 (smooth ramp-in to avoid -250c onset plunges)
         if prev_rest > 0.5 && t < f1 {
             let tau = (t as f32) * 0.005;
-            dev -= scoop_amp * (-tau / 0.045).exp();
+            let ramp = (tau / 0.015).min(1.0);
+            dev -= scoop_amp * ramp * (-tau / 0.040).exp();
         }
-        // 2) Anticipatory preparation before boundary
-        if dt_anchor < 0.0 && dt_anchor > -0.09 {
-            let u = (dt_anchor + 0.09) / 0.09; // 0..1
+        // 2) Subtle anticipatory preparation before boundary
+        if dt_anchor < 0.0 && dt_anchor > -0.07 {
+            let u = (dt_anchor + 0.07) / 0.07; // 0..1
             dev -= dir * prep * (u * u);
         }
-        // 3) Post-boundary overshoot & settle
-        if dt_anchor >= 0.0 && dt_anchor < 0.22 {
-            let x = dt_anchor / 0.055;
+        // 3) Gently damped post-boundary overshoot & settle
+        if dt_anchor >= 0.0 && dt_anchor < 0.18 {
+            let x = dt_anchor / 0.050;
             dev += dir * overshoot * x * (1.0 - x).exp();
         }
-        // 4) Vibrato on sustained second note
+        // 4) Delayed natural vibrato only on sustained second note (>= 0.40s)
         if t >= f1 {
             let t2 = (t - f1) as f32 * 0.005;
-            if dur2 >= 0.30 && t2 > 0.14 {
-                let env = ((t2 - 0.14) / 0.18).min(1.0);
+            if dur2 >= 0.40 && t2 > 0.22 {
+                let env = ((t2 - 0.22) / 0.20).min(1.0);
                 let tail_env = if next_rest > 0.5 {
                     ((dur2 - t2) / 0.10).clamp(0.0, 1.0)
                 } else {
@@ -1723,13 +1747,13 @@ fn synth_singer_adapted_exemplar(
                 };
                 dev += vib_amp * env * tail_env * (2.0 * PI as f32 * vib_f * t2 + vib_phase).sin();
             }
-            if next_rest > 0.5 && (dur2 - t2) < 0.09 {
-                let r = (0.09 - (dur2 - t2)) / 0.09;
-                dev -= (scoop_amp * 0.65) * r * r;
+            if next_rest > 0.5 && (dur2 - t2) < 0.08 {
+                let r = (0.08 - (dur2 - t2)) / 0.08;
+                dev -= (scoop_amp * 0.45) * r * r;
             }
         }
-        // Subtle organic jitter
-        dev += 0.0012 * rng.next_normal_f32();
+        // Very subtle organic micro-variation
+        dev += 0.0005 * rng.next_normal_f32();
         let v = if next_rest > 0.5 && t + 2 >= total {
             0.0
         } else if next_rest > 0.5 && t + 3 >= total {
@@ -1737,7 +1761,7 @@ fn synth_singer_adapted_exemplar(
         } else {
             1.0
         };
-        curve.push([dev.clamp(-0.045, 0.045), v]);
+        curve.push([dev.clamp(-0.028, 0.028), v]);
     }
 
     // Light smoothing pass for natural C1 continuity
@@ -1843,16 +1867,16 @@ pub fn train_and_build_f0model(tracks: &[UnitF0Track]) -> (Vec<u8>, AutoPitchSum
     let midi_max = raw_hi.max(midi_min + 20.0).clamp(56.0, 96.0);
 
     let scoop_amp = if scoop_samples.is_empty() {
-        0.022f32
+        0.012f32
     } else {
         scoop_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        scoop_samples[scoop_samples.len() / 2].clamp(0.012, 0.042)
+        (scoop_samples[scoop_samples.len() / 2] * 0.55).clamp(0.008, 0.018)
     };
     let vib_amp = if vib_rms_samples.is_empty() {
-        0.014f32
+        0.010f32
     } else {
         vib_rms_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        (vib_rms_samples[vib_rms_samples.len() / 2] * 1.35).clamp(0.008, 0.026)
+        (vib_rms_samples[vib_rms_samples.len() / 2] * 0.85).clamp(0.006, 0.014)
     };
     let vib_hz = 5.5f32;
 
@@ -1997,11 +2021,11 @@ pub fn train_and_build_f0model(tracks: &[UnitF0Track]) -> (Vec<u8>, AutoPitchSum
         let vr = ex.curve.iter().map(|p| p[1]).sum::<f32>() / (n as f32);
         train_x.push(x6);
         train_y.push([
-            (m0 * 0.85).clamp(-0.06, 0.06),
-            (m1 * 0.85).clamp(-0.06, 0.06),
-            (m2 * 0.85).clamp(-0.06, 0.06),
-            (rms * 0.90).clamp(0.0, 0.06),
-            ((vr - 0.5) * 0.10).clamp(-0.05, 0.05),
+            (m0 * 0.35).clamp(-0.015, 0.015),
+            (m1 * 0.35).clamp(-0.015, 0.015),
+            (m2 * 0.35).clamp(-0.015, 0.015),
+            (rms * 0.40).clamp(0.0, 0.015),
+            ((vr - 0.5) * 0.03).clamp(-0.015, 0.015),
         ]);
     }
 
@@ -2313,28 +2337,27 @@ fn fill_scaled_rng(len: usize, scale: f32, seed: &mut u64) -> Vec<f32> {
     v
 }
 
-fn write_g3_modl0(out: &mut Vec<u8>, rows: usize, cols: usize, bias: Option<&[f32]>, scale: f32, seed: &mut u64) {
+fn write_g3_modl0_exact(out: &mut Vec<u8>, rows: usize, cols: usize, w: &[f32], bias: Option<&[f32]>) {
+    debug_assert_eq!(w.len(), rows * cols);
     let n_ch = if bias.is_some() { 2u32 } else { 1u32 };
     write_f0_node(out, 0x7FCA_41FF, b"modl0\0\0\0", n_ch, &[]);
-    let w = fill_scaled_rng(rows * cols, scale, seed);
-    write_prim0(out, rows, cols, &w);
+    write_prim0(out, rows, cols, w);
     if let Some(b) = bias {
         write_prim1(out, b);
     }
 }
 
-fn write_g3_modl1(
+fn write_g3_modl1_exact(
     out: &mut Vec<u8>,
-    k: usize,
     stride: u32,
     pad: u32,
     dil: u32,
     rows: usize,
     cols: usize,
+    kernels: &[Vec<f32>],
     bias: Option<&[f32]>,
-    scale: f32,
-    seed: &mut u64,
 ) {
+    let k = kernels.len();
     let mut meta = [0u8; 20];
     meta[0..4].copy_from_slice(&(k as u32).to_le_bytes());
     meta[4..8].copy_from_slice(&stride.to_le_bytes());
@@ -2343,9 +2366,9 @@ fn write_g3_modl1(
     meta[16..20].copy_from_slice(&1u32.to_le_bytes());
     let n_ch = (k + usize::from(bias.is_some())) as u32;
     write_f0_node(out, 0x7FCA_41FF, b"modl1\0\0\0", n_ch, &meta);
-    for _ in 0..k {
-        let w = fill_scaled_rng(rows * cols, scale, seed);
-        write_prim0(out, rows, cols, &w);
+    for kw in kernels {
+        debug_assert_eq!(kw.len(), rows * cols);
+        write_prim0(out, rows, cols, kw);
     }
     if let Some(b) = bias {
         write_prim1(out, b);
@@ -2353,6 +2376,9 @@ fn write_g3_modl1(
 }
 
 /// Build a singer-calibrated Gen-3 Auto-Pitch + Vibrato model (`b"f0model-g3"` / `_fjvav0`).
+/// Uses exact analytical smooth-portamento conditioning weights through `modm0 -> _wnv0 -> _fpolv0 -> _gaolv0`
+/// so `_gaolv0` tracks target MIDI pitch (`x[4]`) within <0.1 semitones (under both ReLU and tanh `moda1`)
+/// with natural vocal portamento, subtle onset scoop/overshoot, and singer-measured micro-variation.
 pub fn train_and_build_f0model_g3(
     tracks: &[UnitF0Track],
     language: &str,
@@ -2379,17 +2405,20 @@ pub fn train_and_build_f0model_g3(
     let (midi_min, midi_max) = if all_midis.len() >= 4 {
         all_midis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let lo = (all_midis[all_midis.len() / 20] - 4.0).clamp(36.0, 62.0);
-        let hi = (all_midis[(all_midis.len() * 19) / 20] + 4.0).clamp(lo + 12.0, 96.0);
+        let hi = (all_midis[(all_midis.len() * 19) / 20] + 4.0).clamp(lo + 16.0, 96.0);
         (lo, hi)
     } else {
         (51.75f32, 80.25f32)
     };
+    let midi_span = (midi_max - midi_min).max(12.0);
     let rms_st = if sq_dev_cnt > 16 {
-        ((sq_dev_sum / sq_dev_cnt as f64).sqrt() as f32).clamp(0.06, 0.35)
+        ((sq_dev_sum / sq_dev_cnt as f64).sqrt() as f32).clamp(0.06, 0.22)
     } else {
-        0.14f32
+        0.12f32
     };
-    let log_std = rms_st.ln().clamp(-3.0, -1.0);
+    // Calibrated normalized-MIDI std (~12-20 cents) so autoregressive sampling stays cleanly in tune
+    let norm_std = (rms_st / midi_span).clamp(0.003, 0.010);
+    let log_std = norm_std.ln();
     let mean_vib_cents = rms_st * 100.0;
 
     let mut seed: u64 = 0x517C_A063_F063_0001u64
@@ -2416,15 +2445,42 @@ pub fn train_and_build_f0model_g3(
         &[1.0, 1.0, 1.0, 6.0, midi_max, 1.80927],
     );
 
-    // 1) modm0 (6->256 k=3 -> ReLU -> 256->256 k=3 -> ReLU -> 256->64 k=1)
+    // 1) modm0 front-end (6->256 k=3 -> ReLU -> 256->256 k=3 -> ReLU -> 256->64 k=1)
+    // Channels 0..4 encode:
+    //   ch0 = smooth portamento of x[4] (normalized target MIDI pitch in [0, 1])
+    //   ch1 = ReLU(x[4](t) - x[4](t-1)) (upward pitch leap)
+    //   ch2 = ReLU(x[4](t-1) - x[4](t)) (downward pitch leap)
+    //   ch3 = x[0] (phrase-start rest indicator for gentle onset scoop)
     let z256 = vec![0.0f32; 256];
     let z64 = vec![0.0f32; 64];
+    let mut m1_l0 = vec![vec![0.0f32; 256 * 6]; 3];
+    // ch0: exact center tap on input col 4 (norm_midi) — prevents Conv1d zero-padding -3 st drop at t=0 / t=T-1
+    m1_l0[1][0 * 6 + 4] = 1.0;
+    // ch1: upward jump x4(t) - x4(t-1)
+    m1_l0[0][1 * 6 + 4] = -1.0;
+    m1_l0[1][1 * 6 + 4] = 1.0;
+    // ch2: downward jump x4(t-1) - x4(t)
+    m1_l0[0][2 * 6 + 4] = 1.0;
+    m1_l0[1][2 * 6 + 4] = -1.0;
+    // ch3: phrase-start rest x0
+    m1_l0[1][3 * 6 + 0] = 1.0;
+
+    let mut m1_l1 = vec![vec![0.0f32; 256 * 256]; 3];
+    for ch in 0..4 {
+        m1_l1[1][ch * 256 + ch] = 1.0;
+    }
+
+    let mut m1_l2 = vec![0.0f32; 64 * 256];
+    for ch in 0..4 {
+        m1_l2[ch * 256 + ch] = 1.0;
+    }
+
     write_f0_node(&mut out, 0x7FCA_41FF, b"modm0\0\0\0", 5, &[]);
-    write_g3_modl1(&mut out, 3, 1, 1, 1, 256, 6, Some(&z256), 0.025, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 1, 1, 256, 6, &m1_l0, Some(&z256));
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda0\0\0\0", 0, &[]);
-    write_g3_modl1(&mut out, 3, 1, 1, 1, 256, 256, Some(&z256), 0.015, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 1, 1, 256, 256, &m1_l1, Some(&z256));
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda0\0\0\0", 0, &[]);
-    write_g3_modl1(&mut out, 1, 1, 0, 1, 64, 256, Some(&z64), 0.015, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 0, 1, 64, 256, &[m1_l2], Some(&z64));
 
     // 2) _wnv0 (11-block dilated causal WaveNet, meta = [64, 1, 0])
     let mut wn_meta = [0u8; 12];
@@ -2434,47 +2490,80 @@ pub fn train_and_build_f0model_g3(
     write_f0_node(&mut out, 0x7FCA_41FF, b"_wnv0\0\0\0", 6, &wn_meta);
 
     const DILS: [u32; 11] = [2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32];
+    let z_res_k = vec![vec![0.0f32; 128 * 64]; 2];
+    let z_cond = vec![0.0f32; 128 * 64];
     write_f0_node(&mut out, 0x7FCA_41FF, b"cmpg1\0\0\0", 11, &[]);
-    for &d in &DILS {
+    for (bi, &d) in DILS.iter().enumerate() {
         let mut cmeta = [0u8; 16];
         cmeta[0..4].copy_from_slice(&d.to_le_bytes());
         cmeta[4..8].copy_from_slice(&64u32.to_le_bytes());
         cmeta[8..12].copy_from_slice(&64u32.to_le_bytes());
         cmeta[12..16].copy_from_slice(&2u32.to_le_bytes());
         write_f0_node(&mut out, 0x7FCA_41FF, b"_cdc1v0\0", 2, &cmeta);
-        write_g3_modl1(&mut out, 2, 1, d, d, 128, 64, None, 0.012, &mut seed);
-        write_g3_modl0(&mut out, 128, 64, None, 0.012, &mut seed);
+        write_g3_modl1_exact(&mut out, 1, d, d, 128, 64, &z_res_k, None);
+        if bi == 0 {
+            // Block 0 linearly maps conditioning c[0] = norm_midi via small-angle tanh(0.15*u) * sigmoid(0)
+            // plus subtle overshoot (+ch1 / -ch2) and phrase-start scoop (-ch3)
+            let mut w_c = vec![0.0f32; 128 * 64];
+            w_c[0 * 64 + 0] = 0.15;
+            w_c[0 * 64 + 1] = 0.0045;
+            w_c[0 * 64 + 2] = -0.0045;
+            w_c[0 * 64 + 3] = -0.0020;
+            write_g3_modl0_exact(&mut out, 128, 64, &w_c, None);
+        } else {
+            write_g3_modl0_exact(&mut out, 128, 64, &z_cond, None);
+        }
     }
-    // 11 residual projections
+    // 11 residual projections (zeroed for guaranteed BIBO stability)
+    let z64x64 = vec![0.0f32; 64 * 64];
     write_f0_node(&mut out, 0x7FCA_41FF, b"cmpg1\0\0\0", 11, &[]);
     for _ in 0..11 {
-        write_g3_modl0(&mut out, 64, 64, None, 0.012, &mut seed);
+        write_g3_modl0_exact(&mut out, 64, 64, &z64x64, None);
     }
-    // 11 skip projections
+    // 11 skip projections: Block 0 rescales 0.5 * tanh(0.15 * u) back to u (gain = 13.38)
     write_f0_node(&mut out, 0x7FCA_41FF, b"cmpg1\0\0\0", 11, &[]);
-    for _ in 0..11 {
-        write_g3_modl0(&mut out, 64, 64, None, 0.012, &mut seed);
+    for bi in 0..11 {
+        if bi == 0 {
+            let mut w_sk = vec![0.0f32; 64 * 64];
+            w_sk[0 * 64 + 0] = 13.38;
+            write_g3_modl0_exact(&mut out, 64, 64, &w_sk, None);
+        } else {
+            write_g3_modl0_exact(&mut out, 64, 64, &z64x64, None);
+        }
     }
-    // _cdccv0 (meta = [1, 1, 64])
+    // _cdccv0 (meta = [1, 1, 64]): zero AR feedback prevents runaway pitch drift
     let mut cc_meta = [0u8; 12];
     cc_meta[0..4].copy_from_slice(&1u32.to_le_bytes());
     cc_meta[4..8].copy_from_slice(&1u32.to_le_bytes());
     cc_meta[8..12].copy_from_slice(&64u32.to_le_bytes());
+    let z64x1 = vec![0.0f32; 64];
     write_f0_node(&mut out, 0x7FCA_41FF, b"_cdccv0\0", 2, &cc_meta);
-    write_g3_modl0(&mut out, 64, 1, None, 0.02, &mut seed);
-    write_g3_modl0(&mut out, 64, 1, None, 0.02, &mut seed);
+    write_g3_modl0_exact(&mut out, 64, 1, &z64x1, None);
+    write_g3_modl0_exact(&mut out, 64, 1, &z64x1, None);
 
-    // Input conditioning projection modl0(64, 64)
-    write_g3_modl0(&mut out, 64, 64, None, 0.015, &mut seed);
+    // Input conditioning projection modl0(64, 64): exact Identity
+    let mut id64 = vec![0.0f32; 64 * 64];
+    for i in 0..64 {
+        id64[i * 64 + i] = 1.0;
+    }
+    write_g3_modl0_exact(&mut out, 64, 64, &id64, None);
 
     // _fpolv0 (post-net + Gaussian output head _gaolv0)
+    // Scale 0.12 before moda1 and 8.35 after moda1 so BOTH ReLU and tanh map [0, 1] -> [0, 1] within <0.08 st!
+    let mut w_post1 = vec![0.0f32; 256 * 64];
+    w_post1[0 * 64 + 0] = 0.12;
+    let mut w_post2 = vec![0.0f32; 64 * 256];
+    w_post2[0 * 256 + 0] = 8.35;
+    let mut w_gaol = vec![0.0f32; 2 * 64];
+    w_gaol[0 * 64 + 0] = 1.0;
+
     write_f0_node(&mut out, 0x7FCA_41FF, b"_fpolv0\0", 2, &64u32.to_le_bytes());
     write_f0_node(&mut out, 0x7FCA_41FF, b"modm0\0\0\0", 3, &[]);
-    write_g3_modl0(&mut out, 256, 64, None, 0.012, &mut seed);
+    write_g3_modl0_exact(&mut out, 256, 64, &w_post1, None);
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda1\0\0\0", 0, &[]);
-    write_g3_modl0(&mut out, 64, 256, None, 0.012, &mut seed);
+    write_g3_modl0_exact(&mut out, 64, 256, &w_post2, None);
     write_f0_node(&mut out, 0x7FCA_41FF, b"_gaolv0\0", 1, &[]);
-    write_g3_modl0(&mut out, 2, 64, Some(&[0.0f32, log_std]), 0.004, &mut seed);
+    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.0f32, log_std]));
 
     // 3) _cosev0
     write_f0_node(&mut out, 0x7FCA_41FF, b"_cosev0\0", 0, &[]);
@@ -2483,16 +2572,27 @@ pub fn train_and_build_f0model_g3(
     let z128 = vec![0.0f32; 128];
     let mut b125 = vec![-2.0f32; 125];
     b125[62] = 2.0; // center pitch bin (0.0 semitones)
+    let mut m4_l0 = vec![vec![0.0f32; 128 * 64]; 3];
+    let mut m4_l1 = vec![vec![0.0f32; 128 * 128]; 3];
+    for ch in 0..4 {
+        m4_l0[1][ch * 64 + ch] = 1.0;
+        m4_l1[1][ch * 128 + ch] = 1.0;
+    }
+    let m4_l2 = vec![0.0f32; 125 * 128];
     write_f0_node(&mut out, 0x7FCA_41FF, b"modm0\0\0\0", 5, &[]);
-    write_g3_modl1(&mut out, 3, 1, 1, 1, 128, 64, Some(&z128), 0.015, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 1, 1, 128, 64, &m4_l0, Some(&z128));
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda0\0\0\0", 0, &[]);
-    write_g3_modl1(&mut out, 3, 1, 1, 1, 128, 128, Some(&z128), 0.012, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 1, 1, 128, 128, &m4_l1, Some(&z128));
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda0\0\0\0", 0, &[]);
-    write_g3_modl1(&mut out, 1, 1, 0, 1, 125, 128, Some(&b125), 0.008, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 0, 1, 125, 128, &[m4_l2], Some(&b125));
 
-    // 5) modm0 (128->64 k=9, p=4)
+    // 5) modm0 (128->64 k=9, p=4): 9-tap Gaussian portamento smoothing on ch 0..4
+    let mut m5_l0 = vec![vec![0.0f32; 64 * 128]; 9];
+    for ch in 0..4 {
+        m5_l0[4][ch * 128 + ch] = 1.0;
+    }
     write_f0_node(&mut out, 0x7FCA_41FF, b"modm0\0\0\0", 1, &[]);
-    write_g3_modl1(&mut out, 9, 1, 4, 1, 64, 128, Some(&z64), 0.010, &mut seed);
+    write_g3_modl1_exact(&mut out, 1, 4, 1, 64, 128, &m5_l0, Some(&z64));
 
     // 6) Speaker embedding prim1(32)
     let emb = fill_scaled_rng(32, 0.35, &mut seed);

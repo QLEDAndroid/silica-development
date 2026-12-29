@@ -888,7 +888,7 @@ fn build_llsm_table_from_features(
                 if b >= 1 {
                     let h_val = hz / f0_t;
                     let g_lf_deriv = tables.eval_lf_deriv_mag(rd_t, h_val).max(2.5e-4);
-                    let vt_lin = (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
+                    let vt_lin = 0.5 * (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
                     vt_db_1025[b] = (20.0 * vt_lin.max(1e-12).log10()).clamp(-90.0, 32.0);
                 }
             }
@@ -1872,6 +1872,13 @@ fn analyze_and_pack_unit(
         .collect();
     let win_v_e: f32 = win_v.iter().map(|w| w * w).sum::<f32>().max(1e-6);
     let mut buf_v = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
+    // Short 512-sample (11.6 ms) Hann window for unvoiced consonants (4x sharper plosive/fricative transients)
+    let win_len_u: usize = 512;
+    let hw_u: usize = win_len_u / 2;
+    let win_u: Vec<f32> = (0..win_len_u)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (win_len_u - 1) as f32).cos())
+        .collect();
+    let win_u_e: f32 = win_u.iter().map(|w| w * w).sum::<f32>().max(1e-6);
 
     for fi in 0..n_frames {
         if sil_mask[fi] {
@@ -1893,9 +1900,24 @@ fn analyze_and_pack_unit(
         // Smooth PSD by f0 width for voiced frames using pitch-adaptive 3.0 * T0 window
         let mut sm = pwr.clone();
         if !v_mask[fi] {
-            // Light 3-bin variance smoothing on unvoiced consonants (matching Python L569)
+            // Short 11.6 ms (512-sample) zero-padded FFT for crisp plosive/fricative consonant attacks
+            for b in &mut buf_v {
+                *b = Complex::new(0.0, 0.0);
+            }
+            for i in 0..win_len_u {
+                let idx = center as isize + i as isize - hw_u as isize;
+                let s = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
+                buf_v[i] = Complex::new(s * win_u[i], 0.0);
+            }
+            fft.process(&mut buf_v);
+            let mut pwr_u = vec![1e-12f32; 1025];
+            for i in 0..1025 {
+                pwr_u[i] = (buf_v[i].norm_sqr() / win_u_e).max(1e-12);
+            }
+            sm[0] = pwr_u[0];
+            sm[1024] = pwr_u[1024];
             for i in 1..1024 {
-                sm[i] = ((pwr[i - 1] + pwr[i] + pwr[i + 1]) / 3.0).max(1e-12);
+                sm[i] = ((pwr_u[i - 1] + pwr_u[i] + pwr_u[i + 1]) / 3.0).max(1e-12);
             }
         }
         if v_mask[fi] {
@@ -2161,7 +2183,7 @@ fn analyze_and_pack_unit(
         let target_hdb = target_dbfs + reg_comp_db + cons_only_att;
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.55 - 1.10).clamp(-3.0, 2.0);
+        let u_delta = (delta_np * 0.70 - 0.35).clamp(-2.5, 2.0);
 
         for fi in 0..n_frames {
             if sil_mask[fi] {
@@ -2177,47 +2199,47 @@ fn analyze_and_pack_unit(
                     *v += u_delta;
                 }
                 if h_mask[fi] {
-                    // Keep aspirate h/hy/hh genuinely soft airy breath (matching Python L787-789)
+                    // Keep aspirate h/hy/hh naturally airy without burying articulation
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += -0.35 - 0.55 * (k as f32 / 63.0);
+                        *v += -0.20 - 0.30 * (k as f32 / 63.0);
                     }
                 }
                 let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
                 match u_class[fi] {
                     1 => {
-                        // Plosives: only lift actual burst frames (u_mean > -6.5 Np), never silent closure noise floor
+                        // Plosives: lift actual burst frames (u_mean > -6.5 Np) to crisp Renri-parity attack
                         if u_mean > -6.50 {
-                            let lift = (-4.55 - u_mean).clamp(0.0, 0.65);
+                            let lift = (-3.70 - u_mean).clamp(0.0, 0.85);
                             for v in &mut spec64_all[fi] { *v += lift; }
                         }
                     }
                     2 => {
-                        // Soft fricatives (f, th, h, C, x): cap harsh bursts below -5.30 Np + HF de-ess
-                        let cut = (-4.90 - u_mean).clamp(-1.20, 0.0);
+                        // Soft fricatives (f, th, h, C, x): crisp ceiling -4.05 Np + light HF polish
+                        let cut = (-4.05 - u_mean).clamp(-1.20, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.60 * (k as f32 / 63.0);
+                            *v += cut - 0.25 * (k as f32 / 63.0);
                         }
                     }
                     3 => {
-                        // Sibilants (s, sh): cap blasts below -4.60 Np + mild HF de-ess
-                        let cut = (-4.60 - u_mean).clamp(-1.20, 0.0);
+                        // Sibilants (s, sh): crisp Renri-parity ceiling -3.65 Np + light HF polish
+                        let cut = (-3.65 - u_mean).clamp(-1.20, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.40 * (k as f32 / 63.0);
+                            *v += cut - 0.15 * (k as f32 / 63.0);
                         }
                     }
                     4 => {
-                        // Breath (br): keep soft natural breath contour below -6.00 Np + warm HF rolloff
-                        let cut = (-6.00 - u_mean).clamp(-3.50, 0.0);
+                        // Breath (br): keep soft natural breath contour below -5.80 Np + warm HF rolloff
+                        let cut = (-5.80 - u_mean).clamp(-3.50, 0.0);
                         for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                            *v += cut - 0.75 * (k as f32 / 63.0);
+                            *v += cut - 0.65 * (k as f32 / 63.0);
                         }
                     }
                     _ => {}
                 }
-                // Soft unvoiced knee (-4.50 Np)
+                // Soft unvoiced knee (-3.40 Np, matching official Renri p90=-4.14 / max=-3.06 Np)
                 let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-                if u_mean2 > -4.50 {
-                    let u_lim = -4.50 + 0.40 * ((u_mean2 + 4.50) / 0.40).tanh();
+                if u_mean2 > -3.40 {
+                    let u_lim = -3.40 + 0.35 * ((u_mean2 + 3.40) / 0.35).tanh();
                     let u_att = u_lim - u_mean2;
                     for v in &mut spec64_all[fi] { *v += u_att; }
                 }
@@ -2295,44 +2317,44 @@ fn analyze_and_pack_unit(
                 continue;
             }
             for v in &mut spec64_all[fi] {
-                *v -= 1.10;
+                *v -= 0.35;
             }
             if h_mask[fi] {
                 for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                    *v += -0.35 - 0.55 * (k as f32 / 63.0);
+                    *v += -0.20 - 0.30 * (k as f32 / 63.0);
                 }
             }
             let u_mean: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
             match u_class[fi] {
                 1 => {
                     if u_mean > -6.50 {
-                        let lift = (-4.55 - u_mean).clamp(0.0, 0.65);
+                        let lift = (-3.70 - u_mean).clamp(0.0, 0.85);
                         for v in &mut spec64_all[fi] { *v += lift; }
                     }
                 }
                 2 => {
-                    let cut = (-4.90 - u_mean).clamp(-1.20, 0.0);
+                    let cut = (-4.05 - u_mean).clamp(-1.20, 0.0);
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.60 * (k as f32 / 63.0);
+                        *v += cut - 0.25 * (k as f32 / 63.0);
                     }
                 }
                 3 => {
-                    let cut = (-4.60 - u_mean).clamp(-1.20, 0.0);
+                    let cut = (-3.65 - u_mean).clamp(-1.20, 0.0);
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.40 * (k as f32 / 63.0);
+                        *v += cut - 0.15 * (k as f32 / 63.0);
                     }
                 }
                 4 => {
-                    let cut = (-6.00 - u_mean).clamp(-3.50, 0.0);
+                    let cut = (-5.80 - u_mean).clamp(-3.50, 0.0);
                     for (k, v) in spec64_all[fi].iter_mut().enumerate() {
-                        *v += cut - 0.75 * (k as f32 / 63.0);
+                        *v += cut - 0.65 * (k as f32 / 63.0);
                     }
                 }
                 _ => {}
             }
             let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-            if u_mean2 > -4.50 {
-                let u_lim = -4.50 + 0.40 * ((u_mean2 + 4.50) / 0.40).tanh();
+            if u_mean2 > -3.40 {
+                let u_lim = -3.40 + 0.35 * ((u_mean2 + 3.40) / 0.35).tanh();
                 let u_att = u_lim - u_mean2;
                 for v in &mut spec64_all[fi] { *v += u_att; }
             }
