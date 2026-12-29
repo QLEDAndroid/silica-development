@@ -417,7 +417,7 @@ pub fn build_root_config_x91(
     ];
     rows.extend(group_mapdir_rows);
 
-    if group_names.len() > 1 {
+    if !use_enc_only || group_names.len() > 1 {
         rows.extend(pitch_map_rows);
     }
 
@@ -681,50 +681,55 @@ pub struct NofsReport {
 }
 
 fn read_u16_le(data: &[u8], pos: &mut usize) -> Result<u16, String> {
-    if *pos + 2 > data.len() {
+    let end = pos.checked_add(2).ok_or_else(|| "Offset overflow reading u16".to_string())?;
+    if end > data.len() {
         return Err("Unexpected EOF reading u16".into());
     }
     let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-    *pos += 2;
+    *pos = end;
     Ok(v)
 }
 
 fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, String> {
-    if *pos + 4 > data.len() {
+    let end = pos.checked_add(4).ok_or_else(|| "Offset overflow reading u32".to_string())?;
+    if end > data.len() {
         return Err("Unexpected EOF reading u32".into());
     }
     let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
+    *pos = end;
     Ok(v)
 }
 
 fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64, String> {
-    if *pos + 8 > data.len() {
+    let end = pos.checked_add(8).ok_or_else(|| "Offset overflow reading u64".to_string())?;
+    if end > data.len() {
         return Err("Unexpected EOF reading u64".into());
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[*pos..*pos + 8]);
-    *pos += 8;
+    buf.copy_from_slice(&data[*pos..end]);
+    *pos = end;
     Ok(u64::from_le_bytes(buf))
 }
 
 fn read_f64_le(data: &[u8], pos: &mut usize) -> Result<f64, String> {
-    if *pos + 8 > data.len() {
+    let end = pos.checked_add(8).ok_or_else(|| "Offset overflow reading f64".to_string())?;
+    if end > data.len() {
         return Err("Unexpected EOF reading f64".into());
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[*pos..*pos + 8]);
-    *pos += 8;
+    buf.copy_from_slice(&data[*pos..end]);
+    *pos = end;
     Ok(f64::from_le_bytes(buf))
 }
 
 fn read_lp_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
     let n = read_u16_le(data, pos)? as usize;
-    if *pos + n > data.len() {
+    let end = pos.checked_add(n).ok_or_else(|| "Offset overflow reading length-prefixed bytes".to_string())?;
+    if end > data.len() {
         return Err("Unexpected EOF reading length-prefixed bytes".into());
     }
-    let out = &data[*pos..*pos + n];
-    *pos += n;
+    let out = &data[*pos..end];
+    *pos = end;
     Ok(out)
 }
 
@@ -742,16 +747,24 @@ fn decode_feff_rows(blob: &[u8]) -> Result<Vec<(String, DecodedVal)>, String> {
         return Err(format!("Bad FEFF magic: 0x{magic:08X}"));
     }
     let count = read_u32_le(blob, &mut pos)? as usize;
-    let mut rows = Vec::with_capacity(count);
+    let max_possible_rows = (blob.len().saturating_sub(pos)) / 14;
+    if count > max_possible_rows {
+        return Err(format!("FEFF row count {count} exceeds payload size"));
+    }
+    let mut rows = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         let kind = read_u32_le(blob, &mut pos)?;
         let _idx = read_u32_le(blob, &mut pos)?;
         let enc_key = read_lp_bytes(blob, &mut pos)?;
         let key = String::from_utf8_lossy(&lcg_xor_bytes(enc_key)).to_string();
         let n = read_u32_le(blob, &mut pos)? as usize;
+        let rem = blob.len().saturating_sub(pos);
         let val = match kind {
             0 | 3 => {
-                let mut vs = Vec::with_capacity(n);
+                if n > rem / 2 {
+                    return Err("FEFF string array count exceeds payload size".into());
+                }
+                let mut vs = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     let b = read_lp_bytes(blob, &mut pos)?;
                     vs.push(String::from_utf8_lossy(b).to_string());
@@ -759,14 +772,20 @@ fn decode_feff_rows(blob: &[u8]) -> Result<Vec<(String, DecodedVal)>, String> {
                 DecodedVal::Strs(vs)
             }
             1 => {
-                let mut vs = Vec::with_capacity(n);
+                if n > rem / 8 {
+                    return Err("FEFF f64 array count exceeds payload size".into());
+                }
+                let mut vs = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     vs.push(read_f64_le(blob, &mut pos)?);
                 }
                 DecodedVal::F64s(vs)
             }
             _ => {
-                let mut vs = Vec::with_capacity(n);
+                if n > rem / 4 {
+                    return Err("FEFF flag array count exceeds payload size".into());
+                }
+                let mut vs = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     vs.push(read_u32_le(blob, &mut pos)?);
                 }
@@ -809,12 +828,15 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         return Err(format!("Unsupported NOFS version: {version} (expected 10)"));
     }
 
-    // Walk header pages to index all named plaintext members
+    // Walk header pages to index all named plaintext members (with cycle detection)
     let mut members: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    let mut page_off = 16usize;
-    let mut visited_pages = 0usize;
-    while page_off != 0 && page_off + NOFS_PAGE_SIZE <= data.len() && visited_pages < 1024 {
-        visited_pages += 1;
+    let mut seen_pages: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut page_off_u64 = 16u64;
+    while page_off_u64 != 0 && seen_pages.len() < 1024 && seen_pages.insert(page_off_u64) {
+        let Ok(page_off) = usize::try_from(page_off_u64) else { break; };
+        if page_off.checked_add(NOFS_PAGE_SIZE).map_or(true, |end| end > data.len()) {
+            break;
+        }
         let p_type = u16::from_le_bytes([data[page_off + 4], data[page_off + 5]]);
         if p_type != NOFS_TYPE_FILE_HEADER_HEAD && p_type != NOFS_TYPE_FILE_HEADER_NODE {
             break;
@@ -829,8 +851,9 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
             ]);
             let mut off_buf = [0u8; 8];
             off_buf.copy_from_slice(&data[e_off + 4..e_off + 12]);
-            let blk_off = u64::from_le_bytes(off_buf) as usize;
-            if blk_off == 0 || blk_off + 10 > data.len() {
+            let blk_off_u64 = u64::from_le_bytes(off_buf);
+            let Ok(blk_off) = usize::try_from(blk_off_u64) else { continue; };
+            if blk_off == 0 || blk_off.checked_add(10).map_or(true, |end| end > data.len()) {
                 continue;
             }
             let b_type = u16::from_le_bytes([data[blk_off + 4], data[blk_off + 5]]);
@@ -839,8 +862,10 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
                 if let Ok(raw_name) = read_lp_bytes(data, &mut bp) {
                     if let Ok(dlen) = read_u32_le(data, &mut bp) {
                         let dlen = dlen as usize;
-                        if bp + dlen <= data.len() {
-                            members.insert(raw_name.to_vec(), data[bp..bp + dlen].to_vec());
+                        if let Some(end) = bp.checked_add(dlen) {
+                            if end <= data.len() {
+                                members.insert(raw_name.to_vec(), data[bp..end].to_vec());
+                            }
                         }
                     }
                 }
@@ -848,7 +873,7 @@ pub fn inspect_nofs_bytes(data: &[u8]) -> Result<NofsReport, String> {
         }
         let mut next_buf = [0u8; 8];
         next_buf.copy_from_slice(&data[page_off + 0xFF4..page_off + 0xFFC]);
-        page_off = u64::from_le_bytes(next_buf) as usize;
+        page_off_u64 = u64::from_le_bytes(next_buf);
     }
 
     let cfg_blob = members

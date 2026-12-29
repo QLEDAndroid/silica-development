@@ -67,7 +67,7 @@ pub fn estimate_f0_swiftf0(
     // Returns 0.0 on unvoiced/low-confidence frames so dsp.rs cleanly gates v_mask before filling fallback F0!
     let mut out_f0 = vec![0.0f32; n_frames];
     for fi in 0..n_frames {
-        if !v_mask[fi] {
+        if !v_mask.get(fi).copied().unwrap_or(false) {
             continue;
         }
         let t_sec = fi as f64 * HOP_SEC;

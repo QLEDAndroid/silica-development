@@ -1,4 +1,3 @@
-use crate::nofs::build_unitsynth_encoder_stream;
 use crate::nofs::{
     build_group_catalogue, build_pt_model0_stream, build_res_generator_stream, build_root_config_x91,
     build_scratch_ude, encode_substitution_rules, NofsWriter,
@@ -52,7 +51,8 @@ pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>, String> {
             .filter_map(Result::ok)
             .collect(),
         hound::SampleFormat::Int => {
-            let max_v = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
+            let shift = (spec.bits_per_sample.saturating_sub(1)).min(62);
+            let max_v = ((1i64 << shift) as f32).max(1.0);
             reader
                 .samples::<i32>()
                 .filter_map(Result::ok)
@@ -3178,9 +3178,9 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
     let mut writer = NofsWriter::new();
     let use_enc_only = !cfg.store_llsm;
     if cfg.store_llsm {
-        log("Encoding High-Definition LLSM vocal layer (full harmonic + 256-bin noise detail).".into());
+        log("Encoding High-Definition LLSM vocal layer (full harmonic + 256-bin noise detail)...".into());
     } else {
-        log("Encoding compact LCOD-only voicebank.".into());
+        log("Encoding Standard LCOD72 voicebank (use_enc_only=1)...".into());
     }
     let x91 = build_root_config_x91(
         &work_proj.language,
@@ -3254,7 +3254,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             learned_pt_count += 1;
             b.clone()
         } else {
-            build_pt_model0_stream(Some(group_f0s[g_idx]), F_NYQ)
+            build_pt_model0_stream(None, F_NYQ)
         };
         writer.add_plaintext(format!("pt_model_{g_idx}").as_bytes(), pt_blob, true);
     }
@@ -3291,7 +3291,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             let (f0_blob, ap_sum) = train_and_build_f0model_g3(&f0_tracks, &work_proj.language, &work_proj.phoneset);
             writer.add_plaintext(b"f0model-g3", f0_blob, false);
             log(format!(
-                "[Auto-Pitch] Trained Standard Gen-3 f0model-g3 (_fjvav0): {} syllables analyzed, MIDI {:.0}..{:.0}, vib ~{:.1} cents ({:.1} KB).",
+                "[Auto-Pitch] Trained Gen-3 f0model-g3: {} syllables analyzed, MIDI {:.0}..{:.0}, vib ~{:.1} cents ({:.1} KB).",
                 ap_sum.real_exemplars,
                 ap_sum.midi_min,
                 ap_sum.midi_max,
@@ -3300,16 +3300,7 @@ pub fn run_native_build(project: VoiceProject, cfg: BuildConfig, tx: Sender<Buil
             ));
         }
     }
-    if !use_enc_only {
-        let dir_blob = build_unitsynth_encoder_stream(inv.len());
-        writer.add_plaintext(b"dir_enc_fwd", dir_blob.clone(), true);
-        writer.add_plaintext(b"dir_enc_bwd", dir_blob, true);
-        let embd_zero = vec![0u8; 32 * 4];
-        for g_idx in 0..group_names.len() {
-            writer.add_plaintext(format!("embd_{g_idx}_0").as_bytes(), embd_zero.clone(), true);
-            writer.add_plaintext(format!("embd_{g_idx}_1").as_bytes(), embd_zero.clone(), true);
-        }
-    }
+    // Donor-free LLSM builds use unitsynth = ["", ""] (direct LLSM concatenation without dummy neural weights).
 
     let mut total_units = 0usize;
     let mut total_frames = 0usize;

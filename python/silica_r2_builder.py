@@ -2136,9 +2136,9 @@ def build_r2_std_from_project(
     target_rms_dbfs: float = -17.5,
     max_samples: Optional[int] = None,
     voice_colors: Optional[Sequence[str]] = None,
-    store_llsm: bool = True,
+    store_llsm: bool = False,
     workers: Optional[int] = None,
-    use_learned_gmmpt: bool = True,
+    use_learned_gmmpt: bool = False,
     auto_pitch: str = "gen1",
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Union[int, str, float, List[str]]]:
@@ -2913,7 +2913,7 @@ def build_r2_std_from_project(
         _log(f"[R2] Trained {len(_learned_gmmpt)}/{len(pitch_names)} Pitch-Transform GMM model(s) (opt-in).")
     for g_idx, p_name in enumerate(pitch_names):
         g_f0_hz = _pitch_to_hz(p_name)
-        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=g_f0_hz, nyquist_hz=F_NYQ)
+        pt_blob = _learned_gmmpt.get(g_idx) or r2conv.build_pt_model0_stream(hop_size=HOP_SIZE, native_f0_hz=None, nyquist_hz=F_NYQ)
         writer.add_plaintext(f"pt_model_{g_idx}", pt_blob)
 
     # ALWAYS keep neutral zero-output residual generator (`psdres.weights`):
@@ -3013,12 +3013,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bld.add_argument("--target-dbfs", type=float, default=-17.5, help="Target harmonic RMS loudness in dB (default: -17.5)")
     p_bld.add_argument("--max-samples", type=int, default=None, help="Optional cap on WAV files per group (for quick PoC tests)")
     p_bld.add_argument("--voice-colors", default=None, help="Comma-separated voice color group names or prefixes (e.g. 'SG_C4,W_D4' or 'SG,W,C'); non-N_ prefixed groups are auto-detected")
-    p_bld.add_argument("--store-llsm", action="store_true", default=True, help="High-Definition voice quality (Full LLSM; enabled by default)")
+    p_bld.add_argument("--store-llsm", action="store_true", default=False, help="High-Definition voice quality (Full LLSM; opt-in)")
     p_bld.add_argument("--no-llsm", dest="store_llsm", action="store_false", help="Disable Full LLSM and build compact mode instead")
     p_bld.add_argument("--export-sfpk", action="store_true", help="Also pack output .nofs into a Flat Manager .sfpk installer")
     p_bld.add_argument("--assets-dir", default=None, help="Optional folder with profile.png/background.png/license.txt for --export-sfpk")
     p_bld.add_argument("--workers", type=int, default=None, help="Worker threads for parallel WAV analysis (default: auto up to 8)")
-    p_bld.add_argument("--learned-gmmpt", action="store_true", default=True, help="Train multi-pitch tone adaptation models (enabled by default)")
+    p_bld.add_argument("--learned-gmmpt", action="store_true", default=False, help="Train multi-pitch tone adaptation models (opt-in)")
     p_bld.add_argument("--no-learned-gmmpt", dest="learned_gmmpt", action="store_false", help="Use single-pitch fallback tone model instead")
     p_bld.add_argument("--auto-pitch", choices=["off", "gen1", "gen3"], default="gen1", help="Auto-Pitch model to embed: off, gen1 (default), or gen3")
 

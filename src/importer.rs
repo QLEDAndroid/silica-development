@@ -1,7 +1,7 @@
 use rustfft::{num_complex::Complex, FftPlanner};
 use crate::dsp::{CoderTables, HOP_SAMPLES, SAMPLE_RATE};
 use crate::nofs::{lcg_xor_bytes, NOFS_MAGIC, NOFS_PAGE_SIZE, NOFS_TYPE_PLAINTEXT, NOFS_TYPE_TABLE_HEADER};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,11 +30,13 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
     }
 
     let mut entry_offsets: Vec<u64> = Vec::new();
+    let mut seen_hdr_pages: HashSet<u64> = HashSet::new();
     let mut hdr_off: u64 = 16;
-    let mut guard = 0usize;
-    while hdr_off != 0 && (hdr_off as usize) + NOFS_PAGE_SIZE <= raw.len() && guard < 1024 {
-        guard += 1;
-        let p = hdr_off as usize;
+    while hdr_off != 0 && seen_hdr_pages.len() < 1024 && seen_hdr_pages.insert(hdr_off) {
+        let Ok(p) = usize::try_from(hdr_off) else { break; };
+        if p.checked_add(NOFS_PAGE_SIZE).map_or(true, |end| end > raw.len()) {
+            break;
+        }
         for j in 0..339 {
             let slot = p + 6 + j * 12;
             let eoff = u64::from_le_bytes(raw[slot + 4..slot + 12].try_into().unwrap());
@@ -72,7 +74,7 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
                     },
                 );
             }
-        } else if etype == NOFS_TYPE_TABLE_HEADER && dstart + 8 <= raw.len() {
+        } else if etype == NOFS_TYPE_TABLE_HEADER && dstart.checked_add(8).map_or(false, |end| end <= raw.len()) {
             let mut tpage = u64::from_le_bytes(raw[dstart..dstart + 8].try_into().unwrap());
             let col_desc = if dsz > 8 && dstart.checked_add(dsz).map_or(false, |end| end <= raw.len()) {
                 raw[dstart + 8..dstart + dsz].to_vec()
@@ -80,10 +82,12 @@ fn parse_nofs_entries(raw: &[u8]) -> Result<HashMap<Vec<u8>, ParsedNofsEntry>, S
                 Vec::new()
             };
             let mut items = Vec::new();
-            let mut tguard = 0usize;
-            while tpage != 0 && (tpage as usize) + NOFS_PAGE_SIZE <= raw.len() && tguard < 4096 {
-                tguard += 1;
-                let tp = tpage as usize;
+            let mut seen_tpages: HashSet<u64> = HashSet::new();
+            while tpage != 0 && seen_tpages.len() < 4096 && seen_tpages.insert(tpage) {
+                let Ok(tp) = usize::try_from(tpage) else { break; };
+                if tp.checked_add(NOFS_PAGE_SIZE).map_or(true, |end| end > raw.len()) {
+                    break;
+                }
                 for j in 0..509 {
                     let ioff = u64::from_le_bytes(raw[tp + 6 + j * 8..tp + 14 + j * 8].try_into().unwrap());
                     if ioff != 0 {
@@ -118,13 +122,13 @@ fn decode_feff_strings(blob: &[u8]) -> HashMap<String, Vec<String>> {
     let nrows = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
     let mut off = 8usize;
     for _ in 0..nrows {
-        if off + 10 > blob.len() {
+        if off.saturating_add(10) > blob.len() {
             break;
         }
         let tag = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
         let klen = u16::from_le_bytes(blob[off + 8..off + 10].try_into().unwrap()) as usize;
         off += 10;
-        if off + klen + 4 > blob.len() {
+        if off.saturating_add(klen).saturating_add(4) > blob.len() {
             break;
         }
         let key = String::from_utf8_lossy(&lcg_xor_bytes(&blob[off..off + klen])).to_string();
@@ -169,13 +173,13 @@ fn decode_feff_f64(blob: &[u8]) -> HashMap<String, Vec<f64>> {
     let nrows = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
     let mut off = 8usize;
     for _ in 0..nrows {
-        if off + 10 > blob.len() {
+        if off.saturating_add(10) > blob.len() {
             break;
         }
         let tag = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
         let klen = u16::from_le_bytes(blob[off + 8..off + 10].try_into().unwrap()) as usize;
         off += 10;
-        if off + klen + 4 > blob.len() {
+        if off.saturating_add(klen).saturating_add(4) > blob.len() {
             break;
         }
         let key = String::from_utf8_lossy(&lcg_xor_bytes(&blob[off..off + klen])).to_string();
@@ -215,11 +219,13 @@ fn decode_feff_f64(blob: &[u8]) -> HashMap<String, Vec<f64>> {
 
 fn extract_nofs_hop_and_sr(x91_data: &[u8]) -> (usize, usize) {
     let f64s = decode_feff_f64(x91_data);
-    if let Some(thop) = f64s.get("ac_thop") {
-        if thop.len() >= 2 && thop[0].is_finite() && thop[1].is_finite() {
-            let hop = (thop[0].round() as usize).clamp(64, 2048);
-            let sr = (thop[1].round() as usize).clamp(16000, 96000);
-            return (hop, sr);
+    for key in ["voc_thop", "ac_thop"] {
+        if let Some(thop) = f64s.get(key) {
+            if thop.len() >= 2 && thop[0].is_finite() && thop[1].is_finite() {
+                let hop = (thop[0].round() as usize).clamp(64, 2048);
+                let sr = (thop[1].round() as usize).clamp(16000, 96000);
+                return (hop, sr);
+            }
         }
     }
     (HOP_SAMPLES, SAMPLE_RATE)
@@ -276,9 +282,10 @@ fn discover_nofs_groups(
         }
     }
     if let Some(gmap) = cfg.get("group_mapdir") {
-        // group_mapdir rows are flattened [label, dir, label, dir, ...]
-        for chunk in gmap.chunks(2) {
-            if chunk.len() == 2 {
+        // Official R2 STD group_mapdir rows are 3-tuples [label, dir, source_subdir]
+        let stride = if gmap.len() % 3 == 0 { 3 } else { 2 };
+        for chunk in gmap.chunks(stride) {
+            if chunk.len() >= 2 {
                 push_unique(&mut out, &chunk[1]);
             }
         }
@@ -341,8 +348,9 @@ fn collect_group_unit_names(
         cat_k.push(0x93);
         if let Some(e) = entries.get(&cat_k) {
             if let Some(list) = decode_feff_strings(&e.data).remove("entries") {
-                if !list.is_empty() {
-                    return list;
+                let cleaned: Vec<String> = list.into_iter().filter(|s| !s.trim().is_empty()).collect();
+                if !cleaned.is_empty() {
+                    return cleaned;
                 }
             }
         }
@@ -423,13 +431,13 @@ fn decode_txt_segments(blob: &[u8]) -> Vec<(f64, String)> {
     let cnt = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
     let mut off = 8usize;
     for _ in 0..cnt {
-        if off + 11 > blob.len() {
+        if off.saturating_add(11) > blob.len() {
             break;
         }
         let ep = f64::from_le_bytes(blob[off..off + 8].try_into().unwrap());
         let slen = u16::from_le_bytes(blob[off + 9..off + 11].try_into().unwrap()) as usize;
         off += 11;
-        if off + slen > blob.len() {
+        if off.saturating_add(slen) > blob.len() {
             break;
         }
         let ph = String::from_utf8_lossy(&blob[off..off + slen]).to_string();
@@ -488,6 +496,38 @@ fn decode_predictor8_64(row: &[u8], low: f32, high: f32) -> Option<[f32; 64]> {
         out[i] = if v.is_finite() { v } else { -10.0 };
     }
     Some(out)
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+fn sanitize_fs_component(raw: &str, fallback: &str) -> String {
+    let mut cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_') {
+        return fallback.to_string();
+    }
+    if is_windows_reserved_name(&cleaned) {
+        cleaned.insert(0, '_');
+    }
+    cleaned
 }
 
 fn sanitize_reclist_stem(segs: &[(f64, String)], idx: usize) -> String {
@@ -557,9 +597,45 @@ fn interp_bap5(bap5: &[f32; 5], hz: f32) -> f32 {
     bap5[4].clamp(0.0, 1.0)
 }
 
-fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTables, hop_samples: usize, sample_rate: usize, out_wav: &Path) -> Result<(), String> {
-    let n_frames = item_offsets.len();
-    let total_samples = n_frames * hop_samples;
+fn parse_lcod_rd_range(col_desc: &[u8]) -> (f32, f32) {
+    if col_desc.len() < 2 {
+        return (0.0, 5.0);
+    }
+    let ncols = u16::from_le_bytes(col_desc[0..2].try_into().unwrap()) as usize;
+    let mut off = 2usize;
+    for c in 0..ncols.min(8) {
+        if off + 2 > col_desc.len() { break; }
+        let b0 = col_desc[off];
+        let b1 = col_desc[off + 1];
+        off += 2;
+        if (b0 & 1) != 0 {
+            if off + 4 > col_desc.len() { break; }
+            off += 4;
+        }
+        if (b1 & 0x10) != 0 {
+            if off + 8 > col_desc.len() { break; }
+            let lo = f32::from_le_bytes(col_desc[off..off + 4].try_into().unwrap());
+            let hi = f32::from_le_bytes(col_desc[off + 4..off + 8].try_into().unwrap());
+            off += 8;
+            if c == 2 && lo.is_finite() && hi.is_finite() && hi > lo {
+                return (lo, hi);
+            }
+        }
+    }
+    (0.0, 5.0)
+}
+
+const MAX_RESYNTH_FRAMES: usize = 120_000; // ~10 minutes per take at 5 ms hop
+
+fn resynthesize_lcod_to_wav(raw: &[u8], col_desc: &[u8], item_offsets: &[u64], tables: &CoderTables, hop_samples: usize, sample_rate: usize, out_wav: &Path) -> Result<(), String> {
+    let (rd_min, rd_max) = parse_lcod_rd_range(col_desc);
+    let n_frames = item_offsets.len().min(MAX_RESYNTH_FRAMES);
+    if n_frames == 0 {
+        return Err("Empty LCOD table".into());
+    }
+    let total_samples = n_frames
+        .checked_mul(hop_samples)
+        .ok_or_else(|| "LCOD frame count overflow".to_string())?;
     let f_nyq = sample_rate as f32 * 0.5;
     let mut pcm = vec![0.0f32; total_samples];
 
@@ -593,28 +669,32 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
     let voiced_noise_scale = (0.24 / (NOISE_FFT as f32).sqrt()) * ola_gain;
     let unvoiced_noise_scale = (0.58 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
-    for (fi, &ioff) in item_offsets.iter().enumerate() {
-        let p = ioff as usize;
-        if p + 10 > raw.len() {
-            continue;
-        }
-        let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
-        if blk < 30 || p + blk > raw.len() {
-            continue;
-        }
-        let row = &raw[p + 6..p + blk - 4];
-        if row.len() < 20 {
-            continue;
-        }
-        let voiced = row[0] > 0;
-        let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap()).clamp(60.0, 1400.0);
-        let rd = u16::from_le_bytes([row[5], row[6]]) as f32 * (5.0 / 65535.0);
-        let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
-        let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
-        let Some(sp64) = decode_predictor8_64(row, cmin, cmax) else {
-            continue;
-        };
-        let bap5 = decode_bap5_tail(row);
+    for (fi, &ioff) in item_offsets.iter().take(n_frames).enumerate() {
+        let parsed = (|| -> Option<(bool, f32, f32, [f32; 64], [f32; 5])> {
+            let p = usize::try_from(ioff).ok()?;
+            if p.checked_add(10)? > raw.len() {
+                return None;
+            }
+            let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+            if blk < 30 || p.checked_add(blk)? > raw.len() {
+                return None;
+            }
+            let tail = u32::from_le_bytes(raw[p + blk - 4..p + blk].try_into().unwrap()) as usize;
+            let row_end = if tail == blk { p + blk - 4 } else { p + blk };
+            let row = &raw[p + 6..row_end];
+            if row.len() < 20 {
+                return None;
+            }
+            let voiced = row[0] > 0;
+            let f0 = f32::from_le_bytes(row[1..5].try_into().unwrap()).clamp(60.0, 1400.0);
+            let rd = (rd_min + (u16::from_le_bytes([row[5], row[6]]) as f32 / 65535.0) * (rd_max - rd_min)).clamp(0.05, 2.95);
+            let cmin = f32::from_le_bytes(row[7..11].try_into().unwrap());
+            let cmax = f32::from_le_bytes(row[11..15].try_into().unwrap());
+            let sp64 = decode_predictor8_64(row, cmin, cmax)?;
+            let bap5 = decode_bap5_tail(row);
+            Some((voiced, f0, rd, sp64, bap5))
+        })();
+        let (voiced, f0, rd, sp64, bap5) = parsed.unwrap_or((false, prev_f0, 1.0, [-14.0; 64], [0.99; 5]));
 
         // Reconstruct 1025-bin log-amplitude spectrum & exact causal minimum-phase vocal tract response
         let mut log_mag1025 = [-14.0f32; 1025];
@@ -727,7 +807,7 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
                     let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
                     if amp > 1e-7 {
                         let mp = if cur_voiced {
-                            prev_minphase[h] + (cur_minphase[h] - prev_minphase[h]) * alpha
+                            prev_minphase[h] + (((cur_minphase[h] - prev_minphase[h] + std::f32::consts::PI).rem_euclid(TAU)) - std::f32::consts::PI) * alpha
                         } else {
                             prev_minphase[h]
                         };
@@ -787,7 +867,22 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
     }
 
     let peak = pcm.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-    let gain = if peak > 1e-4 { (0.82 / peak).min(4.0) } else { 1.0 };
+    let gate = peak * 0.02;
+    let (mut sq_sum, mut act_cnt) = (0.0f64, 0usize);
+    for &v in &pcm {
+        if v.abs() > gate {
+            sq_sum += (v as f64) * (v as f64);
+            act_cnt += 1;
+        }
+    }
+    let act_rms = if act_cnt > 0 { (sq_sum / act_cnt as f64).sqrt() as f32 } else { peak * 0.25 };
+    let peak_gain = if peak > 1e-4 { (0.82 / peak).min(4.0) } else { 1.0 };
+    let rms_gain = if act_rms > 1e-5 { (0.16 / act_rms).min(4.0) } else { peak_gain };
+    let gain = if peak > 1e-4 && peak / act_rms.max(1e-5) > 7.5 {
+        rms_gain.min(peak_gain * 2.5)
+    } else {
+        peak_gain
+    };
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: sample_rate as u32,
@@ -796,7 +891,11 @@ fn resynthesize_lcod_to_wav(raw: &[u8], item_offsets: &[u64], tables: &CoderTabl
     };
     let mut w = hound::WavWriter::create(out_wav, spec).map_err(|e| format!("WAV write error: {e}"))?;
     for v in pcm {
-        let q = (v * gain * 32767.0).clamp(-32767.0, 32767.0) as i16;
+        let mut s = v * gain;
+        if s.abs() > 0.85 {
+            s = s.signum() * (0.85 + 0.13 * ((s.abs() - 0.85) / 0.13).tanh());
+        }
+        let q = (s * 32767.0).clamp(-32767.0, 32767.0) as i16;
         w.write_sample(q).map_err(|e| e.to_string())?;
     }
     w.finalize().map_err(|e| e.to_string())?;
@@ -828,19 +927,29 @@ fn parse_llsm_col_ranges(col_desc: &[u8]) -> LlsmColRanges {
         ph_max: std::f32::consts::PI,
         n_psd: 256,
     };
-    if col_desc.len() < 4 {
+    if col_desc.len() < 2 {
         return r;
     }
-    let ncols = u32::from_le_bytes(col_desc[0..4].try_into().unwrap()) as usize;
-    let mut off = 4usize;
+    let ncols = u16::from_le_bytes(col_desc[0..2].try_into().unwrap()) as usize;
+    let mut off = 2usize;
     for c in 0..ncols.min(16) {
         if off + 2 > col_desc.len() {
             break;
         }
-        let flag = col_desc[off];
-        let dtype = col_desc[off + 1];
+        let b0 = col_desc[off];
+        let b1 = col_desc[off + 1];
         off += 2;
-        if ((flag == 0x20 || flag == 0x22) && dtype == 0x11) || (flag == 0x30 && dtype == 0x12) {
+        if (b0 & 1) != 0 {
+            if off + 4 > col_desc.len() {
+                break;
+            }
+            let dim = u32::from_le_bytes(col_desc[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if c == 6 && (16..=2048).contains(&dim) {
+                r.n_psd = dim;
+            }
+        }
+        if (b1 & 0x10) != 0 {
             if off + 8 > col_desc.len() {
                 break;
             }
@@ -855,15 +964,6 @@ fn parse_llsm_col_ranges(col_desc: &[u8]) -> LlsmColRanges {
                     5 => { r.ph_min = lo; r.ph_max = hi; }
                     _ => {}
                 }
-            }
-        } else if flag == 0x33 {
-            if off + 4 > col_desc.len() {
-                break;
-            }
-            let flen = u32::from_le_bytes(col_desc[off..off + 4].try_into().unwrap()) as usize;
-            off += 4;
-            if c == 6 && (16..=2048).contains(&flen) {
-                r.n_psd = flen;
             }
         }
     }
@@ -944,12 +1044,14 @@ fn resynthesize_llsm_to_wav(
     sample_rate: usize,
     out_wav: &Path,
 ) -> Result<(), String> {
-    let n_frames = item_offsets.len();
+    let n_frames = item_offsets.len().min(MAX_RESYNTH_FRAMES);
     if n_frames == 0 {
         return Err("Empty LLSM table".into());
     }
     let ranges = parse_llsm_col_ranges(col_desc);
-    let total_samples = n_frames * hop_samples;
+    let total_samples = n_frames
+        .checked_mul(hop_samples)
+        .ok_or_else(|| "LLSM frame count overflow".to_string())?;
     let f_nyq = sample_rate as f32 * 0.5;
     let mut pcm = vec![0.0f32; total_samples];
 
@@ -982,110 +1084,176 @@ fn resynthesize_llsm_to_wav(
     let voiced_noise_scale = (0.46 / (NOISE_FFT as f32).sqrt()) * ola_gain;
     let unvoiced_noise_scale = (0.76 / (NOISE_FFT as f32).sqrt()) * ola_gain;
 
-    for (fi, &ioff) in item_offsets.iter().enumerate() {
-        let p = ioff as usize;
-        if p + 10 > raw.len() {
-            continue;
-        }
-        let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
-        if blk < 16 || p + blk > raw.len() {
-            continue;
-        }
-        let row = &raw[p + 6..p + blk - 4];
-        if row.len() < 12 {
-            continue;
-        }
-
-        let mut pos = 0usize;
-        // Col 0: optional vtl_step (u8 present + u16)
-        if pos >= row.len() { continue; }
-        let has_vtl = row[pos] != 0;
-        pos += 1;
-        let mut vtl_step = 0.0f32;
-        if has_vtl {
-            if pos + 2 > row.len() { continue; }
-            let u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
-            vtl_step = ranges.vtl_min + u * (ranges.vtl_max - ranges.vtl_min);
-            pos += 2;
-        }
-
-        // Col 1: optional vtMagnitude[3*nhar] in dB (u8 present + i32 len + f32 vmin + f32 vmax + ar2)
-        if pos >= row.len() { continue; }
-        let has_vt = row[pos] != 0;
-        pos += 1;
-        let vt_db: Vec<f32> = if has_vt {
-            if pos + 12 > row.len() { continue; }
-            let vt_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
-            let vmin = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
-            let vmax = f32::from_le_bytes(row[pos + 8..pos + 12].try_into().unwrap());
-            pos += 12;
-            if vt_len <= 0 || vt_len > 2048 || !vmin.is_finite() || !vmax.is_finite() {
-                continue;
+    for (fi, &ioff) in item_offsets.iter().take(n_frames).enumerate() {
+        let parsed_frame = (|| -> Option<(f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32)> {
+            let p = usize::try_from(ioff).ok()?;
+            if p.checked_add(10)? > raw.len() {
+                return None;
             }
-            let Some((v, np)) = decode_predictor8_vec(row, pos, vt_len as usize, vmin, vmax) else {
-                continue;
-            };
-            pos = np;
-            v
-        } else {
-            Vec::new()
-        };
-
-        // Col 2: optional unused scalar (u8 present + u16)
-        if pos >= row.len() { continue; }
-        let has_c2 = row[pos] != 0;
-        pos += 1;
-        if has_c2 {
-            if pos + 2 > row.len() { continue; }
-            pos += 2;
-        }
-
-        // Col 3 (f0) & Col 4 (rd)
-        if pos + 4 > row.len() { continue; }
-        let f0_u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
-        let f0 = ranges.f0_min + f0_u * (ranges.f0_max - ranges.f0_min);
-        let rd_u = u16::from_le_bytes([row[pos + 2], row[pos + 3]]) as f32 / 65535.0;
-        let rd = (ranges.rd_min + rd_u * (ranges.rd_max - ranges.rd_min)).clamp(0.05, 2.95);
-        pos += 4;
-
-        // Col 5: optional vsPhase[nhar] (u8 present + i32 len + u8[nhar])
-        if pos >= row.len() { continue; }
-        let has_ph = row[pos] != 0;
-        pos += 1;
-        let mut vs_phase: Vec<f32> = Vec::new();
-        if has_ph {
-            if pos + 4 > row.len() { continue; }
-            let ph_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
-            pos += 4;
-            if ph_len < 0 || ph_len > 1024 || pos + (ph_len as usize) > row.len() {
-                continue;
+            let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+            if blk < 16 || p.checked_add(blk)? > raw.len() {
+                return None;
             }
-            let ph_n = ph_len as usize;
-            vs_phase.reserve(ph_n);
-            let span = ranges.ph_max - ranges.ph_min;
-            for i in 0..ph_n {
-                vs_phase.push(ranges.ph_min + (row[pos + i] as f32 / 255.0) * span);
+            let tail = u32::from_le_bytes(raw[p + blk - 4..p + blk].try_into().unwrap()) as usize;
+            let row_end = if tail == blk { p + blk - 4 } else { p + blk };
+            let row = &raw[p + 6..row_end];
+            if row.len() < 12 {
+                return None;
             }
-            pos += ph_n;
-        }
 
-        // Col 6: always-present noise_psd[n_psd] in dB (f32 pmin + f32 pmax + ar2)
-        let noise_psd_db: Vec<f32> = if pos + 8 <= row.len() {
-            let pmin = f32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
-            let pmax = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
-            pos += 8;
-            if pmin.is_finite() && pmax.is_finite() {
-                decode_predictor8_vec(row, pos, ranges.n_psd, pmin, pmax)
-                    .map(|(v, _)| v)
-                    .unwrap_or_default()
+            let mut pos = 0usize;
+            // Col 0: optional vtl_step (u8 present + u16)
+            if pos >= row.len() { return None; }
+            let has_vtl = row[pos] != 0;
+            pos += 1;
+            let mut vtl_step = 0.0f32;
+            if has_vtl {
+                if pos + 2 > row.len() { return None; }
+                let u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
+                vtl_step = ranges.vtl_min + u * (ranges.vtl_max - ranges.vtl_min);
+                pos += 2;
+            }
+
+            // Col 1: optional vtMagnitude[3*nhar] in dB (u8 present + i32 len + f32 vmin + f32 vmax + ar2)
+            if pos >= row.len() { return None; }
+            let has_vt = row[pos] != 0;
+            pos += 1;
+            let vt_db: Vec<f32> = if has_vt {
+                if pos + 12 > row.len() { return None; }
+                let vt_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+                let vmin = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
+                let vmax = f32::from_le_bytes(row[pos + 8..pos + 12].try_into().unwrap());
+                pos += 12;
+                if vt_len <= 0 || vt_len > 2048 || !vmin.is_finite() || !vmax.is_finite() {
+                    return None;
+                }
+                let (v, np) = decode_predictor8_vec(row, pos, vt_len as usize, vmin, vmax)?;
+                pos = np;
+                v
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+            };
 
-        decoded_frames += 1;
+            // Col 2: optional unused scalar (u8 present + u16)
+            if pos >= row.len() { return None; }
+            let has_c2 = row[pos] != 0;
+            pos += 1;
+            if has_c2 {
+                if pos + 2 > row.len() { return None; }
+                pos += 2;
+            }
+
+            // Col 3 (f0) & Col 4 (rd)
+            if pos + 4 > row.len() { return None; }
+            let f0_u = u16::from_le_bytes([row[pos], row[pos + 1]]) as f32 / 65535.0;
+            let f0 = ranges.f0_min + f0_u * (ranges.f0_max - ranges.f0_min);
+            let rd_u = u16::from_le_bytes([row[pos + 2], row[pos + 3]]) as f32 / 65535.0;
+            let rd = (ranges.rd_min + rd_u * (ranges.rd_max - ranges.rd_min)).clamp(0.05, 2.95);
+            pos += 4;
+
+            // Col 5: optional vsPhase[nhar] (u8 present + i32 len + u8[nhar])
+            if pos >= row.len() { return None; }
+            let has_ph = row[pos] != 0;
+            pos += 1;
+            let mut vs_phase: Vec<f32> = Vec::new();
+            if has_ph {
+                if pos + 4 > row.len() { return None; }
+                let ph_len = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if ph_len < 0 || ph_len > 1024 || pos + (ph_len as usize) > row.len() {
+                    return None;
+                }
+                let ph_n = ph_len as usize;
+                vs_phase.reserve(ph_n);
+                let span = ranges.ph_max - ranges.ph_min;
+                for i in 0..ph_n {
+                    vs_phase.push(ranges.ph_min + (row[pos + i] as f32 / 255.0) * span);
+                }
+                pos += ph_n;
+            }
+
+            // Col 6: always-present noise_psd[n_psd] in dB (f32 pmin + f32 pmax + ar2)
+            let mut noise_psd_db: Vec<f32> = Vec::new();
+            let mut trs_pcm: Vec<f32> = Vec::new();
+            let mut trs_sr: f32 = 48000.0;
+            if pos + 8 <= row.len() {
+                let pmin = f32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+                let pmax = f32::from_le_bytes(row[pos + 4..pos + 8].try_into().unwrap());
+                pos += 8;
+                if pmin.is_finite() && pmax.is_finite() {
+                    if let Some((v, np)) = decode_predictor8_vec(row, pos, ranges.n_psd, pmin, pmax) {
+                        noise_psd_db = v;
+                        pos = np;
+                        // Col 7: always-present noiseDc[4] (f32 dc_min + f32 dc_max + u8[4] = 12 bytes)
+                        if pos + 12 <= row.len() {
+                            pos += 12;
+                            // Col 8: optional 4-band modulated noise blob (u8 present + i32 len + bytes)
+                            if pos < row.len() {
+                                let has_c8 = row[pos] != 0;
+                                pos += 1;
+                                let mut c8_ok = true;
+                                if has_c8 {
+                                    if pos + 4 <= row.len() {
+                                        let len8 = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+                                        pos += 4;
+                                        if len8 >= 0 && pos.checked_add(len8 as usize).map_or(false, |end| end <= row.len()) {
+                                            pos += len8 as usize;
+                                        } else {
+                                            c8_ok = false;
+                                        }
+                                    } else {
+                                        c8_ok = false;
+                                    }
+                                }
+                                // Col 9: optional transition (`trs`) recorded studio plosive waveform
+                                if c8_ok && pos < row.len() {
+                                    let has_c9 = row[pos] != 0;
+                                    pos += 1;
+                                    if has_c9 && pos + 4 <= row.len() {
+                                        let len9 = i32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+                                        pos += 4;
+                                        if len9 >= 16 && pos.checked_add(len9 as usize).map_or(false, |end| end <= row.len()) {
+                                            let b9 = &row[pos..pos + (len9 as usize)];
+                                            let t_cnt = i32::from_le_bytes(b9[0..4].try_into().unwrap());
+                                            let sr_t = f32::from_le_bytes(b9[4..8].try_into().unwrap());
+                                            let t_scale = f32::from_le_bytes(b9[12..16].try_into().unwrap());
+                                            if t_cnt > 0
+                                                && t_cnt <= 8192
+                                                && sr_t.is_finite()
+                                                && (16000.0..=96000.0).contains(&sr_t)
+                                                && t_scale.is_finite()
+                                                && t_scale > 0.0
+                                                && t_scale < 10.0
+                                                && 16 + (t_cnt as usize) * 2 <= b9.len()
+                                            {
+                                                trs_sr = sr_t;
+                                                let tc = t_cnt as usize;
+                                                trs_pcm.reserve(tc);
+                                                let sc = t_scale / 32768.0;
+                                                for k in 0..tc {
+                                                    let s16 = i16::from_le_bytes([b9[16 + k * 2], b9[17 + k * 2]]);
+                                                    trs_pcm.push(s16 as f32 * sc);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Some((vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr))
+        })();
+
+        let (vtl_step, f0, rd, vt_db, vs_phase, noise_psd_db, trs_pcm, trs_sr) = match parsed_frame {
+            Some(vals) => {
+                decoded_frames += 1;
+                vals
+            }
+            None => (0.0, 0.0, 1.0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 48000.0),
+        };
         let s0 = fi * hop_samples;
         let s1 = (s0 + hop_samples).min(total_samples);
         let hop_len = (s1 - s0).max(1) as f32;
@@ -1183,7 +1351,8 @@ fn resynthesize_llsm_to_wav(
                     let amp = prev_amps[h] + (cur_amps[h] - prev_amps[h]) * alpha;
                     if amp > 1e-7 {
                         let ph_h = if cur_voiced {
-                            prev_phase[h] + (cur_phase[h] - prev_phase[h]) * alpha
+                            let dp = ((cur_phase[h] - prev_phase[h] + std::f32::consts::PI).rem_euclid(TAU)) - std::f32::consts::PI;
+                            prev_phase[h] + dp * alpha
                         } else {
                             prev_phase[h]
                         };
@@ -1240,6 +1409,36 @@ fn resynthesize_llsm_to_wav(
                 }
             }
         }
+
+        // Col 9 (`trs`): overlap-add recorded studio plosive/transient waveform centered on the frame
+        if trs_pcm.len() >= 4 {
+            let ratio = trs_sr / sample_rate as f32;
+            let out_len = ((trs_pcm.len() as f32) / ratio).round().clamp(4.0, 8192.0) as usize;
+            let center = s0 + hop_samples / 2;
+            let half_out = (out_len / 2) as isize;
+            let fade = (out_len / 8).clamp(4, 24);
+            let last_src = (trs_pcm.len() - 1) as f32;
+            for i in 0..out_len {
+                let dst = center as isize + i as isize - half_out;
+                if dst < 0 || (dst as usize) >= total_samples {
+                    continue;
+                }
+                let src_f = (i as f32 * ratio).clamp(0.0, last_src);
+                let i0 = src_f as usize;
+                let i1 = (i0 + 1).min(trs_pcm.len() - 1);
+                let frac = src_f - i0 as f32;
+                let mut v = trs_pcm[i0] + (trs_pcm[i1] - trs_pcm[i0]) * frac;
+                if i < fade {
+                    let w = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / fade as f32).cos();
+                    v *= w;
+                } else if i + fade >= out_len {
+                    let rem = (out_len - 1 - i) as f32;
+                    let w = 0.5 - 0.5 * (std::f32::consts::PI * rem / fade as f32).cos();
+                    v *= w;
+                }
+                pcm[dst as usize] += v;
+            }
+        }
     }
 
     if decoded_frames == 0 {
@@ -1249,7 +1448,22 @@ fn resynthesize_llsm_to_wav(
     if peak < 1e-6 {
         return Err("Silent LLSM output".into());
     }
-    let gain = (0.82 / peak).min(4.0);
+    let gate = peak * 0.02;
+    let (mut sq_sum, mut act_cnt) = (0.0f64, 0usize);
+    for &v in &pcm {
+        if v.abs() > gate {
+            sq_sum += (v as f64) * (v as f64);
+            act_cnt += 1;
+        }
+    }
+    let act_rms = if act_cnt > 0 { (sq_sum / act_cnt as f64).sqrt() as f32 } else { peak * 0.25 };
+    let peak_gain = (0.82 / peak).min(4.0);
+    let rms_gain = (0.16 / act_rms.max(1e-5)).min(4.0);
+    let gain = if peak / act_rms.max(1e-5) > 7.5 {
+        rms_gain.min(peak_gain * 2.5)
+    } else {
+        peak_gain
+    };
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: sample_rate as u32,
@@ -1258,7 +1472,11 @@ fn resynthesize_llsm_to_wav(
     };
     let mut w = hound::WavWriter::create(out_wav, spec).map_err(|e| format!("WAV write error: {e}"))?;
     for v in pcm {
-        let q = (v * gain * 32767.0).clamp(-32767.0, 32767.0) as i16;
+        let mut s = v * gain;
+        if s.abs() > 0.85 {
+            s = s.signum() * (0.85 + 0.13 * ((s.abs() - 0.85) / 0.13).tanh());
+        }
+        let q = (s * 32767.0).clamp(-32767.0, 32767.0) as i16;
         w.write_sample(q).map_err(|e| e.to_string())?;
     }
     w.finalize().map_err(|e| e.to_string())?;
@@ -1296,37 +1514,60 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                 nofs_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported_Voice".into())
             });
         let (hop_samples, sample_rate) = extract_nofs_hop_and_sr(&x91.data);
-        let groups: Vec<String> = discover_nofs_groups(&cfg, &entries);
+        let raw_groups: Vec<String> = discover_nofs_groups(&cfg, &entries);
+        let non_empty_groups: Vec<String> = raw_groups
+            .iter()
+            .filter(|g| !collect_group_unit_names(g, &entries).is_empty())
+            .cloned()
+            .collect();
+        let groups: Vec<String> = if non_empty_groups.is_empty() { raw_groups } else { non_empty_groups };
 
         if let Err(e) = std::fs::create_dir_all(&out_dir) {
             let _ = tx.send(ImportEvent::Finished(Err(format!("Failed to create output folder: {e}"))));
             return;
         }
-        // Build alias map from group_mapdir [label, dir, ...] so voice color labels are preserved
+        // Build alias map from group_mapdir [label, dir, source_subdir] so voice color labels are preserved
         let mut dir_to_label: HashMap<String, String> = HashMap::new();
         if let Some(gmap) = cfg.get("group_mapdir") {
-            for chunk in gmap.chunks(2) {
-                if chunk.len() == 2 {
+            let stride = if gmap.len() % 3 == 0 { 3 } else { 2 };
+            for chunk in gmap.chunks(stride) {
+                if chunk.len() >= 2 {
                     let lbl = chunk[0].trim();
                     let dir = chunk[1].trim();
-                    if !lbl.is_empty() && !dir.is_empty() {
+                    if !lbl.is_empty() && !dir.is_empty() && lbl != "singing" {
                         dir_to_label.entry(dir.to_string()).or_insert_with(|| lbl.to_string());
                     }
                 }
             }
         }
-        let sub_libs: Vec<serde_json::Value> = groups
+        let mut used_dir_names: HashSet<String> = HashSet::new();
+        let group_dir_pairs: Vec<(String, String)> = groups
             .iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(idx, g)| {
+                let base = sanitize_fs_component(g, &format!("group_{idx}"));
+                let mut safe = base.clone();
+                let mut suffix = 2usize;
+                while !used_dir_names.insert(safe.to_ascii_lowercase()) {
+                    safe = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                (g.clone(), safe)
+            })
+            .collect();
+
+        let sub_libs: Vec<serde_json::Value> = group_dir_pairs
+            .iter()
+            .map(|(g, safe_g)| {
                 let lbl = dir_to_label.get(g).cloned();
                 let is_vc = !is_pure_pitch_group_name(g)
                     || lbl.as_deref().map(|l| !is_pure_pitch_group_name(l)).unwrap_or(false);
                 let mut obj = serde_json::json!({
-                    "name": g,
+                    "name": safe_g,
                     "is_vocal_mode": is_vc,
                 });
                 if let Some(al) = lbl {
-                    if al != *g {
+                    if al != *safe_g {
                         obj["alias"] = serde_json::Value::String(al);
                     }
                 }
@@ -1339,7 +1580,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             "version": "100",
             "language": lang,
             "phoneset": phoneset,
-            "default_group": groups.first().cloned().unwrap_or_else(|| "C4".into()),
+            "default_group": group_dir_pairs.first().map(|(_, s)| s.clone()).unwrap_or_else(|| "C4".into()),
             "sub_libraries": sub_libs,
         });
         let _ = std::fs::write(
@@ -1350,11 +1591,10 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
-        let sldb_name = if safe_sldb.trim_matches('_').is_empty() {
-            "Imported_Voice".to_string()
-        } else {
-            safe_sldb
-        };
+        let sldb_name = sanitize_fs_component(
+            if safe_sldb.trim_matches('_').is_empty() { "Imported_Voice" } else { &safe_sldb },
+            "Imported_Voice",
+        );
         let _ = std::fs::write(
             out_dir.join(format!("{sldb_name}.sldb")),
             serde_json::to_string_pretty(&meta).unwrap_or_default(),
@@ -1364,8 +1604,8 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
         let mut total_extracted = 0usize;
         let mut llsm_extracted = 0usize;
 
-        for (gi, grp) in groups.iter().enumerate() {
-            let g_dir = out_dir.join(grp);
+        for (gi, (grp, safe_grp)) in group_dir_pairs.iter().enumerate() {
+            let g_dir = out_dir.join(safe_grp);
             let _ = std::fs::create_dir_all(&g_dir);
             let unit_names: Vec<String> = collect_group_unit_names(grp, &entries);
             let _ = tx.send(ImportEvent::Log(format!(
@@ -1387,7 +1627,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
                     resynthesize_llsm_to_wav(&raw, &e_llsm.col_desc, &e_llsm.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok()
                 });
                 let ok_wav = used_llsm
-                    || resynthesize_lcod_to_wav(&raw, &e_lcod.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok();
+                    || resynthesize_lcod_to_wav(&raw, &e_lcod.col_desc, &e_lcod.table_item_offsets, &tables, hop_samples, sample_rate, &wav_p).is_ok();
                 if ok_wav {
                     let mut lab_lines = Vec::with_capacity(segs.len());
                     let mut t0 = 0.0f64;
@@ -1410,7 +1650,7 @@ pub fn run_nofs_import_async(nofs_path: PathBuf, out_dir: PathBuf, tx: Sender<Im
             }
         }
         let _ = tx.send(ImportEvent::Log(format!(
-            "Imported {total_extracted} editable take(s) ({llsm_extracted} High-Definition) across {} group(s) -> {}",
+            "Imported {total_extracted} editable take(s) ({llsm_extracted} High-Definition LLSM) across {} group(s) -> {}",
             groups.len(),
             out_dir.display()
         )));
@@ -1457,10 +1697,12 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
         let py_bin = if cfg!(target_os = "windows") { "python" } else { "python3" };
         let mut cmd = Command::new(py_bin);
         cmd.arg(&script_path)
-            .arg("--input")
+            .arg("convert")
+            .arg("--input-dir")
             .arg(s5l_path.parent().unwrap_or(&s5l_path))
             .arg("--output")
-            .arg(&temp_nofs);
+            .arg(&temp_nofs)
+            .arg("--store-llsm");
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -1469,9 +1711,18 @@ pub fn run_s5l_import_async(s5l_path: PathBuf, out_dir: PathBuf, tx: Sender<Impo
         let status = cmd.status();
         match status {
             Ok(st) if st.success() && temp_nofs.is_file() => {
-                // Now unpack the staged .nofs into editable WAV+LAB takes and remove temp .nofs
-                let _ = tx.send(ImportEvent::Log("Unpacking converted .s5l into editable WAV + LAB takes...".into()));
-                run_nofs_import_async(temp_nofs, out_dir, tx);
+                // Now unpack the staged High-Definition LLSM .nofs into editable WAV+LAB takes and remove temp .nofs
+                let _ = tx.send(ImportEvent::Log("Unpacking converted .s5l/.s5d (Full LLSM) into editable WAV + LAB takes...".into()));
+                let (inner_tx, inner_rx) = std::sync::mpsc::channel();
+                run_nofs_import_async(temp_nofs.clone(), out_dir, inner_tx);
+                while let Ok(ev) = inner_rx.recv() {
+                    let is_done = matches!(ev, ImportEvent::Finished(_));
+                    let _ = tx.send(ev);
+                    if is_done {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_file(&temp_nofs);
             }
             Ok(st) => {
                 let _ = tx.send(ImportEvent::Finished(Err(format!(".s5l importer exited with status {st}"))));
@@ -1548,15 +1799,17 @@ fn pitch_label_to_midi(label: &str) -> f32 {
 }
 
 fn decode_single_lcod_frame(raw: &[u8], ioff: u64) -> Option<(StudioNofsFrame, f32)> {
-    let p = ioff as usize;
-    if p + 10 > raw.len() {
+    let p = usize::try_from(ioff).ok()?;
+    if p.checked_add(10)? > raw.len() {
         return None;
     }
     let blk = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
-    if blk < 30 || p + blk > raw.len() {
+    if blk < 30 || p.checked_add(blk)? > raw.len() {
         return None;
     }
-    let row = &raw[p + 6..p + blk - 4];
+    let tail = u32::from_le_bytes(raw[p + blk - 4..p + blk].try_into().unwrap()) as usize;
+    let row_end = if tail == blk { p + blk - 4 } else { p + blk };
+    let row = &raw[p + 6..row_end];
     if row.len() < 20 {
         return None;
     }
@@ -1621,25 +1874,10 @@ pub fn load_nofs_studio_voice(nofs_path: &Path) -> Result<StudioNofsVoice, Strin
         let mut f0_sum = 0.0_f64;
         let mut f0_cnt = 0usize;
 
-        let mut cat_k = gname.as_bytes().to_vec();
-        cat_k.extend_from_slice(&[0x82, 0x93]);
-        let unit_names: Vec<String> = entries
-            .get(&cat_k)
-            .map(|e| decode_feff_strings(&e.data).remove("entries").unwrap_or_default())
-            .unwrap_or_default();
+        let unit_names: Vec<String> = collect_group_unit_names(&gname, &entries);
 
         for uname in &unit_names {
-            let mut k_txt = gname.as_bytes().to_vec();
-            k_txt.extend_from_slice(&[0x82, 0xA1, 0x82]);
-            k_txt.extend_from_slice(uname.as_bytes());
-            k_txt.extend_from_slice(&[0x81, b't', b'x', b't']);
-
-            let mut k_lcod = gname.as_bytes().to_vec();
-            k_lcod.extend_from_slice(&[0x82, 0xA3, 0x82]);
-            k_lcod.extend_from_slice(uname.as_bytes());
-            k_lcod.extend_from_slice(&[0x81, b'l', b'c', b'o', b'd']);
-
-            let (Some(e_txt), Some(e_lcod)) = (entries.get(&k_txt), entries.get(&k_lcod)) else {
+            let Some((e_txt, e_lcod)) = lookup_unit_txt_and_lcod(&gname, uname, &entries) else {
                 continue;
             };
             let segs = decode_txt_segments(&e_txt.data);

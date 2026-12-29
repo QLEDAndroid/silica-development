@@ -1001,8 +1001,7 @@ pub struct UndoTakeBackup {
 
 pub struct RecorderEngine {
     input_stream: Option<Stream>,
-    phone_bridge: Option<crate::phone_mic::PhoneUsbBridge>,
-    phone_sample_rate: Arc<AtomicU32>,
+    live_sample_rate: Arc<AtomicU32>,
     input_sample_rate: u32,
     pub active_input_device: String,
 
@@ -1044,8 +1043,7 @@ impl RecorderEngine {
         };
         Self {
             input_stream: None,
-            phone_bridge: None,
-            phone_sample_rate: Arc::new(AtomicU32::new(44100)),
+            live_sample_rate: Arc::new(AtomicU32::new(44100)),
             input_sample_rate: 44100,
             active_input_device: "System Default".to_string(),
             _out_stream: out_stream,
@@ -1089,14 +1087,6 @@ impl RecorderEngine {
                         names.push(n);
                     }
                 }
-            }
-        }
-        let usb_phones = crate::phone_mic::list_usb_android_devices();
-        if usb_phones.is_empty() {
-            names.push(format!("{}Auto-Detect Android", crate::phone_mic::PHONE_USB_PREFIX));
-        } else {
-            for dev in usb_phones {
-                names.push(dev.display_name());
             }
         }
         names
@@ -1177,7 +1167,7 @@ impl RecorderEngine {
             if let Ok(sink) = Sink::try_new(handle) {
                 let src = LiveMonitorSource::new(
                     self.monitor_ring.clone(),
-                    self.phone_sample_rate.clone(),
+                    self.live_sample_rate.clone(),
                     self.monitor_enabled.clone(),
                     self.monitor_gain.clone(),
                 );
@@ -1217,31 +1207,6 @@ impl RecorderEngine {
 
     pub fn open_input_device(&mut self, device_name: Option<&str>) -> Result<(), String> {
         self.close_input();
-        if let Some(target) = device_name {
-            if crate::phone_mic::is_phone_usb_label(target) {
-                let serial = crate::phone_mic::parse_serial_from_label(target);
-                self.phone_sample_rate.store(44100, Ordering::Relaxed);
-                let bridge = crate::phone_mic::PhoneUsbBridge::start(
-                    serial,
-                    self.capturing.clone(),
-                    self.captured_buf.clone(),
-                    self.meter_state.clone(),
-                    self.monitor_ring.clone(),
-                    self.monitor_enabled.clone(),
-                    self.phone_sample_rate.clone(),
-                    self.input_gain_bits.clone(),
-                )?;
-                self.input_sample_rate = bridge.sample_rate();
-                self.active_input_device = target.to_string();
-                self.phone_bridge = Some(bridge);
-                // Re-bind output stream cleanly (recovers Bluetooth TWS A2DP if prior mic triggered HFP)
-                let _ = self.refresh_output_device();
-                let en = self.monitor_enabled.load(Ordering::Relaxed);
-                let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8_f32);
-                self.set_voice_monitor(en, g);
-                return Ok(());
-            }
-        }
         let host = rodio::cpal::default_host();
         let device = match device_name {
             None => host
@@ -1405,7 +1370,7 @@ impl RecorderEngine {
 
         self.input_stream = Some(stream);
         self.input_sample_rate = sr;
-        self.phone_sample_rate.store(sr, Ordering::Relaxed);
+        self.live_sample_rate.store(sr, Ordering::Relaxed);
         self.active_input_device = label;
         if self.monitor_enabled.load(Ordering::Relaxed) {
             let g = self.monitor_gain.lock().map(|v| *v).unwrap_or(0.8_f32);
@@ -1417,17 +1382,10 @@ impl RecorderEngine {
     pub fn close_input(&mut self) {
         self.stop_all();
         self.input_stream = None;
-        self.phone_bridge = None;
     }
 
     pub fn is_input_open(&self) -> bool {
-        self.input_stream.is_some() || self.phone_bridge.is_some()
-    }
-
-    pub fn phone_usb_status(&self) -> Option<(bool, u16)> {
-        self.phone_bridge
-            .as_ref()
-            .map(|b| (b.is_connected(), b.port()))
+        self.input_stream.is_some()
     }
 
     pub fn meter_snapshot(&self) -> LiveMeterSnapshot {
@@ -1490,11 +1448,7 @@ impl RecorderEngine {
             return raw;
         }
 
-        let active_sr = if let Some(ref pb) = self.phone_bridge {
-            pb.sample_rate()
-        } else {
-            self.input_sample_rate
-        };
+        let active_sr = self.input_sample_rate;
 
         // Trim leading round-trip latency compensation
         let trim_samples =

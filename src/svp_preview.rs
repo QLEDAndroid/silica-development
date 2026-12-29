@@ -720,12 +720,22 @@ fn render_real_nofs_track(
     if notes.is_empty() {
         return Err("Selected track has no notes to render.".into());
     }
+    if voice.groups.is_empty() {
+        return Err("Loaded voicebank has no playable pitch groups.".into());
+    }
+    const MAX_PREVIEW_FRAMES: usize = 180_000; // ~15 minutes max preview render
     let sr = SAMPLE_RATE as u32;
     let hop_sec = HOP_SAMPLES as f64 / sr as f64;
     let start_sec = (notes[0].start_sec - 0.10).max(0.0);
     let end_sec = notes.iter().fold(start_sec + 1.0, |m, n| m.max(n.end_sec)) + 0.30;
-    let n_frames = (((end_sec - start_sec) / hop_sec).ceil() as usize).max(1);
-    let total_samples = n_frames * HOP_SAMPLES;
+    let raw_frames = ((end_sec - start_sec).max(0.05) / hop_sec).ceil();
+    if !raw_frames.is_finite() || raw_frames > MAX_PREVIEW_FRAMES as f64 {
+        return Err("Preview span exceeds 15-minute safety limit; trim or select a shorter bar range.".into());
+    }
+    let n_frames = (raw_frames as usize).clamp(1, MAX_PREVIEW_FRAMES);
+    let total_samples = n_frames
+        .checked_mul(HOP_SAMPLES)
+        .ok_or_else(|| "Preview buffer size overflow.".to_string())?;
     let mut pcm = vec![0.0_f32; total_samples];
 
     let tables = CoderTables::new(F_NYQ as f64);
@@ -1083,7 +1093,7 @@ fn render_real_nofs_track(
         }
     }
 
-    let out_wav = std::env::temp_dir().join("silica_studio_preview.wav");
+    let out_wav = std::env::temp_dir().join(format!("silica_studio_preview_{}.wav", std::process::id()));
     let _ = write_wav_f32_pcm16(&out_wav, &pcm, sr);
     let (rms_db, peak_db, clips) = compute_render_metrics(&pcm);
     let dur = pcm.len() as f64 / sr as f64;
@@ -1116,12 +1126,13 @@ fn render_hybrid_track(
         return Err("Selected track has no notes to render.".into());
     }
     let sr = SAMPLE_RATE as u32;
-    let out_wav = std::env::temp_dir().join("silica_studio_preview.wav");
+    let pid = std::process::id();
+    let out_wav = std::env::temp_dir().join(format!("silica_studio_preview_{pid}.wav"));
 
     // 1) If user configured an external RynthV / R2 CLI engine in config.json, use it first
     if let (Some(engine), Some(nofs_path)) = (read_configured_r2_engine(addon_dir.as_deref()), voice_nofs.as_ref()) {
         if nofs_path.is_file() {
-            let score_path = std::env::temp_dir().join("silica_studio_score.json");
+            let score_path = std::env::temp_dir().join(format!("silica_studio_score_{pid}.json"));
             let lang_str = loaded_voice
                 .as_ref()
                 .map(|v| v.language.clone())

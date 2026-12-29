@@ -70,11 +70,17 @@ def _read_nofs_metadata(nofs_path: Path) -> Dict[str, str]:
         if declared_size != file_actual_size:
             raise ValueError(f"NOFS file_size mismatch: header={declared_size}, actual={file_actual_size}")
 
-        # Walk FileHeader pages to collect entry offsets
+        # Walk FileHeader pages to collect entry offsets (with cycle detection)
         offsets = []
+        seen_pages = set()
         hdr_off = 0x10
         page_idx = 0
         while hdr_off != 0:
+            if hdr_off in seen_pages or page_idx >= 1024:
+                raise ValueError(f"Cycle or excessive header page count in NOFS archive: {nofs_path}")
+            if hdr_off + NOFS_PAGE_SIZE > file_actual_size:
+                break
+            seen_pages.add(hdr_off)
             f.seek(hdr_off)
             page = f.read(NOFS_PAGE_SIZE)
             if len(page) < NOFS_PAGE_SIZE:

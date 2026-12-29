@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use silica_studio::{addons, dsp, importer, nofs, project};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -1080,6 +1080,13 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, boo
                     content_len = v;
                 }
             }
+        }
+        const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+        if content_len == 0 || content_len > MAX_MCP_MESSAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid MCP Content-Length: {content_len}"),
+            ));
         }
         let mut buf = vec![0u8; content_len];
         reader.read_exact(&mut buf)?;

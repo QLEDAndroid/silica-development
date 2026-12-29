@@ -141,7 +141,7 @@ impl SilicaStudioApp {
             pitch_mode: PitchEstimatorMode::HarmonicRefined,
             analysis_threads: 0,
             show_pitch_curve: true,
-            store_llsm: true,
+            store_llsm: false,
             neural_align: true,
             auto_pitch_mode: crate::r2_models::AutoPitchMode::Gen1,
             import_rx: None,
@@ -171,7 +171,7 @@ impl SilicaStudioApp {
             addon_utau_scan_status: String::new(),
             addon_utau_scan_rx: None,
             addon_export_sfpk: true,
-            addon_store_llsm: true,
+            addon_store_llsm: false,
             addon_create_project: false,
             addon_running: false,
             addon_rx: None,
@@ -971,7 +971,7 @@ impl SilicaStudioApp {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.addon_export_sfpk, "Export .sfpk");
                     ui.checkbox(&mut self.addon_store_llsm, "High-Detail Mode")
-                        .on_hover_text("Store full 10-column LLSM tables (larger .nofs file; Standard mode is smaller and recommended for most banks)");
+                        .on_hover_text("Stores full harmonic and breath detail (larger file; Standard mode is smaller and recommended for most voicebanks)");
                     ui.checkbox(&mut self.addon_create_project, "Create Project")
                         .on_hover_text("Export an editable Silica Creator project folder (.wav + .lab) to manually adjust boundaries");
                 });
@@ -1464,20 +1464,30 @@ impl eframe::App for SilicaStudioApp {
                     }
                 }
                 RecorderAction::CreateProjectGroup { name, is_voice_color } => {
-                    if let Some(proj) = self.project.as_mut() {
-                        let gdir = proj.root_dir.join(&name);
-                        let _ = std::fs::create_dir_all(&gdir);
-                        if !proj.groups_order.contains(&name) {
-                            proj.groups_order.push(name.clone());
+                    match crate::project::validate_group_dirname(&name) {
+                        Ok(safe_name) => {
+                            if let Some(proj) = self.project.as_mut() {
+                                let wav_root = if proj.root_dir.join("wav").is_dir() {
+                                    proj.root_dir.join("wav")
+                                } else {
+                                    proj.root_dir.clone()
+                                };
+                                let gdir = wav_root.join(&safe_name);
+                                let _ = std::fs::create_dir_all(&gdir);
+                                if !proj.groups_order.contains(&safe_name) {
+                                    proj.groups_order.push(safe_name.clone());
+                                }
+                                proj.samples_by_group.entry(safe_name.clone()).or_default();
+                                if is_voice_color {
+                                    proj.vocal_mode_groups.insert(safe_name.clone());
+                                }
+                                let _ = crate::project::save_project_manifest(proj);
+                                self.selected_group = safe_name;
+                            }
+                            self.recorder_ui.refresh_recorded_map(self.project.as_ref());
                         }
-                        proj.samples_by_group.entry(name.clone()).or_default();
-                        if is_voice_color {
-                            proj.vocal_mode_groups.insert(name.clone());
-                        }
-                        let _ = crate::project::save_project_manifest(proj);
-                        self.selected_group = name;
+                        Err(e) => self.log(format!("Create group blocked: {e}")),
                     }
-                    self.recorder_ui.refresh_recorded_map(self.project.as_ref());
                 }
                 RecorderAction::OutputDeviceChanged(dev) => {
                     if let Err(e) = self.audio_player.select_device(dev.as_deref()) {
@@ -1895,8 +1905,8 @@ impl eframe::App for SilicaStudioApp {
                 ui.checkbox(&mut self.auto_sanitize, "Auto-clean labels");
                 ui.checkbox(&mut self.export_sfpk, "Also export installer package (.sfpk)");
                 ui.checkbox(&mut self.synth_missing_cl_br, "Auto-fill missing cl / br (only if unrecorded)");
-                ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)");
-                ui.checkbox(&mut self.store_llsm, "High-Definition Voice Quality (Full LLSM)");
+                ui.checkbox(&mut self.neural_align, "Neural Boundary Refiner (1D-CNN)").on_hover_text("Refines phoneme boundaries with the bundled 1D-CNN boundary refiner");
+                ui.checkbox(&mut self.store_llsm, "High-Detail Voice Mode (Larger File)").on_hover_text("Stores full harmonic and breath detail; leave unchecked for standard compact voicebanks");
                 ui.horizontal(|ui| {
                     ui.label("Auto-Pitch Tuning:");
                     let ap_label = match self.auto_pitch_mode {
@@ -2839,32 +2849,34 @@ impl eframe::App for SilicaStudioApp {
                     ui.checkbox(&mut self.new_group_is_vocal_mode, "Voice Color (Expression Group)");
                     ui.add_space(6.0);
                     if ui.button("Create Group").clicked() {
-                        let g = self.new_group_name.trim().to_string();
-                        if !g.is_empty() {
-                            if let Some(p) = self.project.as_mut() {
-                                if !p.groups_order.contains(&g) {
-                                    let wav_parent = if p.root_dir.join("wav").is_dir() {
-                                        p.root_dir.join("wav")
-                                    } else {
-                                        p.root_dir.clone()
-                                    };
-                                    let _ = std::fs::create_dir_all(wav_parent.join(&g));
-                                    p.groups_order.push(g.clone());
-                                    p.samples_by_group.insert(g.clone(), Vec::new());
-                                    if self.new_group_is_vocal_mode
-                                        || crate::project::is_group_vocal_mode(&g, &p.vocal_mode_groups)
-                                    {
-                                        p.vocal_mode_groups.insert(g.clone());
+                        match crate::project::validate_group_dirname(&self.new_group_name) {
+                            Ok(g) => {
+                                if let Some(p) = self.project.as_mut() {
+                                    if !p.groups_order.contains(&g) {
+                                        let wav_parent = if p.root_dir.join("wav").is_dir() {
+                                            p.root_dir.join("wav")
+                                        } else {
+                                            p.root_dir.clone()
+                                        };
+                                        let _ = std::fs::create_dir_all(wav_parent.join(&g));
+                                        p.groups_order.push(g.clone());
+                                        p.samples_by_group.insert(g.clone(), Vec::new());
+                                        if self.new_group_is_vocal_mode
+                                            || crate::project::is_group_vocal_mode(&g, &p.vocal_mode_groups)
+                                        {
+                                            p.vocal_mode_groups.insert(g.clone());
+                                        }
+                                        let _ = crate::project::save_project_manifest(p);
+                                        self.build_selected_groups.insert(g.clone());
+                                        self.selected_group = g;
+                                        self.selected_sample_idx = None;
+                                        self.loaded_audio = None;
                                     }
-                                    let _ = crate::project::save_project_manifest(p);
-                                    self.build_selected_groups.insert(g.clone());
-                                    self.selected_group = g;
-                                    self.selected_sample_idx = None;
-                                    self.loaded_audio = None;
                                 }
+                                self.new_group_is_vocal_mode = false;
+                                close_now = true;
                             }
-                            self.new_group_is_vocal_mode = false;
-                            close_now = true;
+                            Err(e) => self.log(format!("Create group blocked: {e}")),
                         }
                     }
                 });

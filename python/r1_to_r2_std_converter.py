@@ -3062,7 +3062,7 @@ class NOFSReader:
 
         use_enc_only = bool(i32_map["use_enc_only"][0])
         unitsynth_pair = str_map["unitsynth"]
-        if len(unitsynth_pair) != 2 or (len(str(unitsynth_pair[0])) == 0) != use_enc_only or (len(str(unitsynth_pair[1])) == 0) != use_enc_only:
+        if len(unitsynth_pair) != 2 or (use_enc_only and (len(str(unitsynth_pair[0])) != 0 or len(str(unitsynth_pair[1])) != 0)):
             raise ValueError(f"Invalid unitsynth pair {unitsynth_pair} for use_enc_only={use_enc_only}")
 
         fnyq_val = float(f64_map["voc_fnyq"][0])
@@ -3094,7 +3094,7 @@ class NOFSReader:
             if len(u_data) < 4096 or (len(u_data) % 4) != 0:
                 raise ValueError(f"Invalid UDE entry {u_name} size {len(u_data)}")
 
-        if not use_enc_only:
+        if not use_enc_only and bool(str(unitsynth_pair[0])) and bool(str(unitsynth_pair[1])):
             for dm in unitsynth_pair:
                 dm_key = str(dm).encode("utf-8")
                 if dm_key not in self.entries_by_name:

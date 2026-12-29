@@ -739,10 +739,13 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
-    let sldb_name = if safe_stem.trim_matches('_').is_empty() {
+    let trimmed_stem = safe_stem.trim_matches('_');
+    let sldb_name = if trimmed_stem.is_empty() {
         "project.sldb".to_string()
+    } else if is_windows_reserved_name(trimmed_stem) {
+        format!("_{trimmed_stem}.sldb")
     } else {
-        format!("{}.sldb", safe_stem.trim_matches('_'))
+        format!("{trimmed_stem}.sldb")
     };
     let meta = serde_json::json!({
         "format": "silica-sldb-v1",
@@ -789,6 +792,30 @@ pub fn create_new_project(dir: &Path, name: &str, language_label: &str) -> Resul
     })
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+pub fn validate_group_dirname(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() || t == "." || t == ".." || t.contains("..") {
+        return Err(format!("Invalid group name '{name}'."));
+    }
+    if t.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err(format!("Group name '{name}' contains disallowed path characters."));
+    }
+    if t.ends_with('.') || is_windows_reserved_name(t) {
+        return Err(format!("Group name '{name}' is reserved or invalid on Windows."));
+    }
+    Ok(t.to_string())
+}
+
 pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
     let mut target: Option<PathBuf> = None;
     if let Ok(entries) = fs::read_dir(&project.root_dir) {
@@ -809,7 +836,14 @@ pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect::<String>();
-        let stem = if safe.trim_matches('_').is_empty() { "SilicaVoice".to_string() } else { safe };
+        let trimmed = safe.trim_matches('_');
+        let stem = if trimmed.is_empty() {
+            "SilicaVoice".to_string()
+        } else if is_windows_reserved_name(trimmed) {
+            format!("_{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
         project.root_dir.join(format!("{stem}.sldb"))
     });
 
@@ -869,6 +903,7 @@ pub fn save_project_manifest(project: &VoiceProject) -> Result<(), String> {
             "phones": phones_json,
         },
         "sub_libraries": sub_libs,
+        "rules": project.rules,
     });
     fs::write(&out_path, serde_json::to_string_pretty(&meta).unwrap_or_default())
         .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))
@@ -879,11 +914,13 @@ pub fn rename_project_group(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), String> {
-    let old_t = old_name.trim();
-    let new_t = new_name.trim();
-    if old_t.is_empty() || new_t.is_empty() || old_t == new_t {
+    let old_t = validate_group_dirname(old_name)?;
+    let new_t = validate_group_dirname(new_name)?;
+    if old_t == new_t {
         return Ok(());
     }
+    let old_t = old_t.as_str();
+    let new_t = new_t.as_str();
     if project.groups_order.iter().any(|g| g == new_t) {
         return Err(format!("Group '{new_t}' already exists."));
     }
@@ -1016,7 +1053,13 @@ pub fn import_wavs_into_group(
     group: &str,
     wavs: &[PathBuf],
 ) -> Result<usize, String> {
-    let g_dir = proj.root_dir.join(group);
+    let safe_group = validate_group_dirname(group)?;
+    let wav_root = if proj.root_dir.join("wav").is_dir() {
+        proj.root_dir.join("wav")
+    } else {
+        proj.root_dir.clone()
+    };
+    let g_dir = wav_root.join(&safe_group);
     std::fs::create_dir_all(&g_dir).map_err(|e| format!("Failed to create group folder: {e}"))?;
     let list = proj.samples_by_group.entry(group.to_string()).or_default();
     let mut added = 0usize;

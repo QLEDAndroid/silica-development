@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -163,7 +163,7 @@ pub fn discover_addons() -> Vec<DiscoveredAddon> {
             }
             if let Ok(raw) = std::fs::read_to_string(&mf_path) {
                 if let Ok(manifest) = serde_json::from_str::<AddonManifest>(&raw) {
-                    if seen_ids.insert(manifest.id.clone()) {
+                    if is_safe_addon_entry(&manifest.entry) && seen_ids.insert(manifest.id.clone()) {
                         found.push(DiscoveredAddon { dir, manifest });
                     }
                 }
@@ -197,23 +197,50 @@ fn expand_arg_template(raw: &str, addon_dir: &Path, ctx: &AddonActionContext) ->
         .replace("{addon_dir}", &addon_dir.to_string_lossy())
 }
 
+fn is_safe_addon_entry(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
 pub fn build_addon_command(addon: &DiscoveredAddon) -> Command {
-    let mut entry_path = addon.dir.join(&addon.manifest.entry);
-    if addon.manifest.runner != "python" && !entry_path.is_file() {
+    let safe_entry = if is_safe_addon_entry(&addon.manifest.entry) {
+        addon.manifest.entry.trim()
+    } else {
+        ""
+    };
+    let mut entry_path = addon.dir.join(safe_entry);
+    if !safe_entry.is_empty() && addon.manifest.runner != "python" && !entry_path.is_file() {
         // Cross-platform binary resolution (.exe on Windows, or sibling next to Silica-Creator.exe)
-        let exe_name = if cfg!(target_os = "windows") && !addon.manifest.entry.ends_with(".exe") {
-            format!("{}.exe", addon.manifest.entry)
+        let exe_name = if cfg!(target_os = "windows") && !safe_entry.ends_with(".exe") {
+            format!("{safe_entry}.exe")
         } else {
-            addon.manifest.entry.clone()
+            safe_entry.to_string()
         };
         let cand_dir = addon.dir.join(&exe_name);
         if cand_dir.is_file() {
             entry_path = cand_dir;
-        } else if let Ok(cur) = std::env::current_exe() {
-            if let Some(parent) = cur.parent() {
-                let sibling = parent.join(&exe_name);
-                if sibling.is_file() {
-                    entry_path = sibling;
+        } else if Path::new(&exe_name).components().count() == 1 {
+            if let Ok(cur) = std::env::current_exe() {
+                if let Some(parent) = cur.parent() {
+                    let sibling = parent.join(&exe_name);
+                    if sibling.is_file() {
+                        entry_path = sibling;
+                    }
                 }
             }
         }

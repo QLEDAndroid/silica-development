@@ -797,10 +797,10 @@ def run_port(args: argparse.Namespace) -> int:
         return None
 
     def _render_bank_group(tmp: Path, bank_ddi: Path, b_phones: Set[str], group_name: str, midi: int, target_cents: Optional[int] = None) -> int:
-        g_dir = proj_dir / "wav" / group_name
+        safe_g = re.sub(r"[^A-Za-z0-9_-]+", "_", group_name).strip("._") or "Main"
+        g_dir = proj_dir / "wav" / safe_g
         g_dir.mkdir(parents=True, exist_ok=True)
         batches = [lines[i : i + args.batch_size] for i in range(0, len(lines), args.batch_size)]
-        safe_g = re.sub(r"[^A-Za-z0-9_-]+", "_", group_name)
         print(f"[VOCA2SYNTHV] Rendering {group_name} ({midi_to_note_name(midi)}, {len(lines)} lines in {len(batches)} batches)...", flush=True)
 
         def _job(bi: int, chunk: Sequence[Tuple[int, str]]) -> int:
