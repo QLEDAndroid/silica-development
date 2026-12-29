@@ -1404,20 +1404,9 @@ def build_llsm_table_from_features(
             # vt_lin = sqrt(s_harm * 2*pi) / (|G'(2*pi*h)| / |G'(2*pi)|)
             g_lf_deriv = np.maximum(g_lf * np.maximum(h_vals, np.float32(0.02)), np.float32(2.5e-4))
             vt_lin = np.empty(1025, dtype=np.float32)
-            vt_lin[1:] = np.float32(0.77) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
+            vt_lin[1:] = np.float32(0.29) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(32.0))
-            _ref_m = (faxis24 >= np.float32(500.0)) & (faxis24 < np.float32(2000.0))
-            _vt_ref_mid = float(np.mean(vt_db_1025[_ref_m])) if np.any(_ref_m) else -1.5
-            _vt_boost = np.zeros(1025, dtype=np.float32)
-            _m_lo = faxis24 < np.float32(500.0)
-            _vt_boost[_m_lo] = np.float32(15.5) * (np.float32(1.0) - np.float32(0.30) * (faxis24[_m_lo] / np.float32(500.0)))
-            _m_m2 = (faxis24 >= np.float32(1500.0)) & (faxis24 < np.float32(4500.0))
-            _vt_boost[_m_m2] = np.float32(7.0) * np.sin(np.float32(math.pi) * (faxis24[_m_m2] - np.float32(1500.0)) / np.float32(3000.0))
-            vt_db_1025 = np.clip(vt_db_1025 + _vt_boost, np.float32(-90.0), np.float32(32.0))
-            _m_hi = faxis24 >= np.float32(8000.0)
-            _hf_floor = np.float32(max(-12.0, min(8.0, _vt_ref_mid - 1.0)))
-            vt_db_1025[_m_hi] = np.maximum(vt_db_1025[_m_hi], _hf_floor)
 
             vt_freqs = np.arange(1, 3 * nhar + 1, dtype=np.float32) * np.float32(f0_t / 3.0)
             vt_mag = np.interp(vt_freqs, faxis24, vt_db_1025).astype(np.float32).tolist()
@@ -1437,18 +1426,11 @@ def build_llsm_table_from_features(
             vs_phs = []
 
         noise_db_1025 = np.clip(np.float32(10.0) * np.log10(np.maximum(spec_noise, np.float32(1e-12))), np.float32(-120.0), np.float32(20.0))
-        if is_v:
-            _n_24 = (faxis24 >= np.float32(2000.0)) & (faxis24 < np.float32(4000.0))
+        if (not is_v) and float(noise_db_1025.max()) > -92.0:
             _n_48 = (faxis24 >= np.float32(4000.0)) & (faxis24 < np.float32(8000.0))
             _n_8p = faxis24 >= np.float32(8000.0)
-            noise_db_1025[_n_24] = np.minimum(np.float32(-28.0), noise_db_1025[_n_24] + np.float32(13.0))
-            noise_db_1025[_n_48] = np.minimum(np.float32(-32.0), noise_db_1025[_n_48] + np.float32(8.0))
-            noise_db_1025[_n_8p] = np.maximum(np.float32(-58.0), noise_db_1025[_n_8p])
-        elif float(noise_db_1025.max()) > -92.0:
-            _n_48 = (faxis24 >= np.float32(4000.0)) & (faxis24 < np.float32(8000.0))
-            _n_8p = faxis24 >= np.float32(8000.0)
-            noise_db_1025[_n_48] = np.clip(noise_db_1025[_n_48] + np.float32(5.0), np.float32(-66.0), np.float32(-28.0))
-            noise_db_1025[_n_8p] = np.clip(noise_db_1025[_n_8p] + np.float32(8.0), np.float32(-64.0), np.float32(-34.0))
+            noise_db_1025[_n_48] = np.clip(noise_db_1025[_n_48] + np.float32(5.0), np.float32(-66.0), np.float32(-32.0))
+            noise_db_1025[_n_8p] = np.clip(noise_db_1025[_n_8p] + np.float32(8.0), np.float32(-64.0), np.float32(-32.0))
         noise_psd_arr = np.interp(psd256_idx, idx_1025, noise_db_1025).astype(np.float32)
         noise_psd_256 = noise_psd_arr.tolist()
         is_sil = (not is_v) and (float(noise_db_1025.max()) < -92.0)

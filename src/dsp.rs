@@ -889,51 +889,11 @@ fn build_llsm_table_from_features(
                 if b >= 1 {
                     let h_val = hz / f0_t;
                     let g_lf_deriv = tables.eval_lf_deriv_mag(rd_t, h_val).max(2.5e-4);
-                    let vt_lin = 0.77 * (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
+                    let vt_lin = 0.29 * (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
                     vt_db_1025[b] = (20.0 * vt_lin.max(1e-12).log10()).clamp(-90.0, 32.0);
                 }
             }
             vt_db_1025[0] = vt_db_1025[1];
-            // Band-balance & HF-floor calibration toward official R2 STD (Yamine Renri)
-            let mut ref_sum = 0.0f32;
-            let mut ref_cnt = 0usize;
-            for b in 1..1025 {
-                let hz = fnyq * (b as f32 / 1024.0);
-                if (500.0..2000.0).contains(&hz) {
-                    ref_sum += vt_db_1025[b];
-                    ref_cnt += 1;
-                }
-            }
-            let vt_ref_mid = if ref_cnt > 0 { ref_sum / ref_cnt as f32 } else { -1.5 };
-            for b in 0..1025 {
-                let hz = fnyq * (b as f32 / 1024.0);
-                let boost = if hz < 500.0 {
-                    15.5 * (1.0 - 0.30 * (hz / 500.0))
-                } else if hz < 1500.0 {
-                    0.0
-                } else if hz < 4500.0 {
-                    let u = (hz - 1500.0) / 3000.0;
-                    7.0 * (std::f32::consts::PI * u).sin()
-                } else {
-                    0.0
-                };
-                vt_db_1025[b] = (vt_db_1025[b] + boost).clamp(-90.0, 32.0);
-                if hz >= 8000.0 {
-                    let hf_floor = (vt_ref_mid - 1.0).clamp(-12.0, 8.0);
-                    if vt_db_1025[b] < hf_floor {
-                        vt_db_1025[b] = hf_floor;
-                    }
-                }
-                // Restore voiced noise_psd presence in 2-8 kHz & prevent >-98 dB 8-22 kHz crater
-                if hz >= 2000.0 && hz < 4000.0 {
-                    noise_db_1025[b] = (noise_db_1025[b] + 13.0).min(-28.0);
-                } else if hz >= 4000.0 && hz < 8000.0 {
-                    noise_db_1025[b] = (noise_db_1025[b] + 8.0).min(-32.0);
-                } else if hz >= 8000.0 {
-                    noise_db_1025[b] = noise_db_1025[b].max(-58.0);
-                }
-                if noise_db_1025[b] > max_noise_db { max_noise_db = noise_db_1025[b]; }
-            }
 
             let vt_len = 3 * nhar;
             let mut vt_mag = Vec::with_capacity(vt_len);
@@ -971,9 +931,9 @@ fn build_llsm_table_from_features(
                 let mut ndb = (10.0 * psd_frame[b].max(1e-12).log10()).clamp(-120.0, 20.0);
                 if ndb > -92.0 {
                     if hz >= 4000.0 && hz < 8000.0 {
-                        ndb = (ndb + 5.0).max(-66.0).min(-28.0);
+                        ndb = (ndb + 5.0).max(-66.0).min(-32.0);
                     } else if hz >= 8000.0 {
-                        ndb = (ndb + 8.0).max(-64.0).min(-34.0);
+                        ndb = (ndb + 8.0).max(-64.0).min(-32.0);
                     }
                 }
                 noise_db_1025[b] = ndb;
