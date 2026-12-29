@@ -1606,8 +1606,8 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
         for k in 0..len {
             let i = s0 + k;
             if tr.voiced[i] && tr.f0_hz[i] > 55.0 && tr.f0_hz[i] < 1400.0 {
-                // Tight expressive residual bounds (+/- 0.035 oct = +/- 42 cents) to prevent consonant F0-tracker plunges
-                let d = ((hz_to_midi(tr.f0_hz[i]) - med_midi) / 12.0).clamp(-0.035, 0.035);
+                // Tight expressive residual bounds (+/- 0.018 oct = +/- 21.6 cents) to prevent consonant F0-tracker plunges
+                let d = ((hz_to_midi(tr.f0_hz[i]) - med_midi) / 12.0).clamp(-0.018, 0.018);
                 dev[k] = d;
                 voicing[k] = 1.0;
                 last_v = d;
@@ -1645,11 +1645,11 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
             }
         }
         let v_mean = if v_cnt > 0.0 { v_sum / v_cnt } else { 0.0 };
-        // Reject glitchy/octave-error takes whose interior RMS exceeds 0.030 oct (~36 cents)
+        // Reject glitchy/octave-error takes whose interior RMS exceeds 0.012 oct (~14.4 cents)
         let mut sq_sum = 0.0f32;
         let mut dev_zm: Vec<f32> = Vec::with_capacity(len);
         for k in 0..len {
-            let mut v = (sm[k] - v_mean).clamp(-0.035, 0.035);
+            let mut v = (sm[k] - v_mean).clamp(-0.018, 0.018);
             // Smooth 5-frame cosine edge taper to 0.0 at syllable boundaries so transitions never plunge
             let edge_n = 5usize.min(len / 3).max(1);
             if k < edge_n {
@@ -1664,7 +1664,7 @@ fn extract_syllables_from_track(tr: &UnitF0Track) -> Vec<F0Syllable> {
             }
             dev_zm.push(v);
         }
-        if v_cnt > 0.0 && (sq_sum / v_cnt).sqrt() > 0.030 {
+        if v_cnt > 0.0 && (sq_sum / v_cnt).sqrt() > 0.012 {
             continue;
         }
 
@@ -1709,8 +1709,8 @@ fn synth_singer_adapted_exemplar(
         delta_midi.signum()
     };
     let jump_scale = (delta_midi.abs() / 12.0).min(1.0);
-    let overshoot = (0.003 + 0.006 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
-    let prep = 0.002 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
+    let overshoot = (0.0005 + 0.0015 * jump_scale) * (0.85 + 0.30 * rng.next_f64() as f32);
+    let prep = 0.0008 * jump_scale * (0.8 + 0.4 * rng.next_f64() as f32);
     let vib_phase = (rng.next_f64() * 2.0 * PI) as f32;
     let vib_f = vib_hz * (0.95 + 0.10 * rng.next_f64() as f32);
 
@@ -1730,26 +1730,20 @@ fn synth_singer_adapted_exemplar(
             let u = (dt_anchor + 0.07) / 0.07; // 0..1
             dev -= dir * prep * (u * u);
         }
-        // 3) Gently damped post-boundary overshoot & settle
+        // 3) Gently damped post-boundary overshoot & settle (clamped against wide downward-leap undershoot)
         if dt_anchor >= 0.0 && dt_anchor < 0.18 {
             let x = dt_anchor / 0.050;
             dev += dir * overshoot * x * (1.0 - x).exp();
         }
-        // 4) Delayed natural vibrato only on sustained second note (>= 0.40s)
+        if dev < -0.004 {
+            dev = -0.004;
+        }
+        // 4) Hold steady on sustained second note (>= 0.40s) with zero forced vibrato squiggle
         if t >= f1 {
             let t2 = (t - f1) as f32 * 0.005;
-            if dur2 >= 0.40 && t2 > 0.22 {
-                let env = ((t2 - 0.22) / 0.20).min(1.0);
-                let tail_env = if next_rest > 0.5 {
-                    ((dur2 - t2) / 0.10).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                dev += vib_amp * env * tail_env * (2.0 * PI as f32 * vib_f * t2 + vib_phase).sin();
-            }
             if next_rest > 0.5 && (dur2 - t2) < 0.08 {
                 let r = (0.08 - (dur2 - t2)) / 0.08;
-                dev -= (scoop_amp * 0.45) * r * r;
+                dev -= (scoop_amp * 0.35) * r * r;
             }
         }
         // Very subtle organic micro-variation
@@ -2549,11 +2543,11 @@ pub fn train_and_build_f0model_g3(
     write_g3_modl0_exact(&mut out, 64, 64, &id64, None);
 
     // _fpolv0 (post-net + Gaussian output head _gaolv0)
-    // Scale 0.12 before moda1 and 8.35 after moda1 so BOTH ReLU and tanh map [0, 1] -> [0, 1] within <0.08 st!
+    // Affine compensation for SynthV's ~0.52x / -0.087 moda1/WaveNet scaling so x4 in [0.15, 0.90] maps 1:1 to [midi_min, midi_max]
     let mut w_post1 = vec![0.0f32; 256 * 64];
     w_post1[0 * 64 + 0] = 0.12;
     let mut w_post2 = vec![0.0f32; 64 * 256];
-    w_post2[0 * 256 + 0] = 8.35;
+    w_post2[0 * 256 + 0] = 16.06;
     let mut w_gaol = vec![0.0f32; 2 * 64];
     w_gaol[0 * 64 + 0] = 1.0;
 
@@ -2563,7 +2557,7 @@ pub fn train_and_build_f0model_g3(
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda1\0\0\0", 0, &[]);
     write_g3_modl0_exact(&mut out, 64, 256, &w_post2, None);
     write_f0_node(&mut out, 0x7FCA_41FF, b"_gaolv0\0", 1, &[]);
-    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.0f32, log_std]));
+    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.167f32, log_std]));
 
     // 3) _cosev0
     write_f0_node(&mut out, 0x7FCA_41FF, b"_cosev0\0", 0, &[]);

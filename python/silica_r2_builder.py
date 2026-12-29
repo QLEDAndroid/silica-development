@@ -507,7 +507,7 @@ def analyze_wav_to_features(
             # Keep 7-frame (35ms) buffer around sil/phone boundaries when neural_align is active
             # so real speech onsets/offsets aren't nuked to -100 dB before boundary snapping!
             _is_sil_only = ph in _DEFAULT_SILENCE_PHONES
-            _guard_f = 7 if (neural_align and _is_sil_only) else 2
+            _guard_f = 3 if (neural_align and _is_sil_only) else 2
             sil_start = min(f1_i, f0_i + _guard_f) if (_is_sil_only and si > 0) else f0_i
             sil_end = max(sil_start, f1_i - _guard_f) if (_is_sil_only and si < n_segs - 1) else f1_i
             silence_mask[sil_start:sil_end] = True
@@ -673,8 +673,8 @@ def analyze_wav_to_features(
         # Peak-Locked Harmonic-Valley Aperiodicity (BAP5, 4096-pt zero-padded FFT):
         # Tracks each harmonic's local peak and samples the true inter-harmonic valley (+0.5*f0),
         # preventing low-F0 (A2/C3) mainlobe leakage & high-harmonic comb drift from inflating BAP5 to 0.50!
-        _spec_bap = np.fft.rfft(frames[v_idx] * win_hi[None, :], n=N_FFT * 2, axis=1)
-        _lp_bap = np.log(np.maximum((_spec_bap.real ** 2 + _spec_bap.imag ** 2) / win_hi_e, np.float32(1e-20))).astype(np.float32)
+        _spec_bap = np.fft.rfft(frames_mat[v_idx], n=N_FFT * 2, axis=1)
+        _lp_bap = np.log(np.maximum((_spec_bap.real ** 2 + _spec_bap.imag ** 2) / np.float32(_HANN_W2), np.float32(1e-20))).astype(np.float32)
         _df_bap = float(SAMPLE_RATE) / float(N_FFT * 2)
         _n_bap_bins = _lp_bap.shape[1]
         _bap_edges_hz = ((100.0, 4400.0), (4400.0, 8800.0), (8800.0, 13200.0), (13200.0, 17600.0), (17600.0, 22000.0))
@@ -734,22 +734,24 @@ def analyze_wav_to_features(
     # Phoneme-boundary-preserving 3-frame [0.15, 0.70, 0.15] temporal smoothing strictly within
     # interior frames of the same phoneme: eliminates single-frame STFT warble while keeping
     # consonant attacks and phoneme formant transitions razor-sharp (matching official R2 STD).
-    if n_frames >= 3:
+    if n_frames >= 5:
         _seg_id = np.full(n_frames, -1, dtype=np.int32)
         for _si, _ph in enumerate(phonemes):
             _fa = max(0, int(round(boundaries[_si] / HOP_SIZE)))
             _fb = min(n_frames, int(round(boundaries[_si + 1] / HOP_SIZE)))
             if _fb > _fa:
                 _seg_id[_fa:_fb] = _si
-        # 3-frame interior pass first (covers short consonants & near-boundary interior frames)
+        # 3-frame interior pass excluding +-2 boundary frames
         both_v = (
-            v_mask[:-2] & v_mask[1:-1] & v_mask[2:]
-            & (_seg_id[:-2] >= 0)
-            & (_seg_id[:-2] == _seg_id[1:-1])
-            & (_seg_id[1:-1] == _seg_id[2:])
+            v_mask[1:-3] & v_mask[2:-2] & v_mask[3:-1]
+            & (_seg_id[2:-2] >= 0)
+            & (_seg_id[:-4] == _seg_id[2:-2])
+            & (_seg_id[1:-3] == _seg_id[2:-2])
+            & (_seg_id[3:-1] == _seg_id[2:-2])
+            & (_seg_id[4:] == _seg_id[2:-2])
         )
         if np.any(both_v):
-            idx_s = np.flatnonzero(both_v) + 1
+            idx_s = np.flatnonzero(both_v) + 2
             sp_orig = spec64.copy()
             bp_orig = bap5.copy()
             rd_orig = rd.copy()
@@ -854,7 +856,7 @@ def analyze_wav_to_features(
             if np.any(unv_active):
                 # In libllsm2/coder.c, unvoiced noise lacks the voiced sqrt(4*f0/44100) attenuation,
                 # so shift unvoiced consonants by -1.10 Np (-9.5 dB) to match official official R2 STD (-5.48 Np).
-                u_delta = max(-2.5, min(2.0, delta_np * 0.70 - 0.35))
+                u_delta = max(-2.5, min(2.0, delta_np * 0.70 - 0.15))
                 spec64[unv_active] += np.float32(u_delta)
                 frame_gain_np[unv_active] += np.float32(u_delta)
             # Keep aspirate 'h'/'hy'/'hh' genuinely soft, airy breath (-0.95 Np extra below s/sh -> ~ -5.8 Np)
@@ -1040,7 +1042,7 @@ def analyze_wav_to_features(
             spec64 += _air_sm[:, None] * _air_ramp[None, :]
 
     # Smooth per-bin ceiling (+0.85 Np knee / +1.45 Np asymptote) prevents hot transient pops & high-belt harshness
-    _bin_knee = np.float32(-0.30)
+    _bin_knee = np.float32(-0.10)
     _bin_head = np.float32(0.35)
     over_b = spec64 > _bin_knee
     if np.any(over_b):
@@ -1297,6 +1299,7 @@ def build_llsm_table_from_features(
     bap5: np.ndarray,
     hop_size: float = HOP_SIZE,
     spec_psd_1025: Optional[np.ndarray] = None,
+    trs_map: Optional[Dict[int, Tuple[float, float, List[int]]]] = None,
 ) -> Tuple[bytes, List[bytes]]:
     """
     Converts calibrated per-frame features into a full 10-column R2 STD `.llsm` table
@@ -1385,7 +1388,7 @@ def build_llsm_table_from_features(
             # vt_lin = sqrt(s_harm * 2*pi) / (|G'(2*pi*h)| / |G'(2*pi)|)
             g_lf_deriv = np.maximum(g_lf * np.maximum(h_vals, np.float32(0.02)), np.float32(2.5e-4))
             vt_lin = np.empty(1025, dtype=np.float32)
-            vt_lin[1:] = np.float32(0.5) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
+            vt_lin[1:] = np.float32(0.77) * np.sqrt(np.maximum(spec_harm[1:], np.float32(1e-30)) * np.float32(2.0 * math.pi)) / g_lf_deriv
             vt_lin[0] = vt_lin[1]
             vt_db_1025 = np.clip(np.float32(20.0) * np.log10(np.maximum(vt_lin, np.float32(1e-12))), np.float32(-90.0), np.float32(32.0))
 
@@ -1421,6 +1424,7 @@ def build_llsm_table_from_features(
                 for m in ch256_masks
             ]
 
+        _trs_item = trs_map.get(t) if trs_map else None
         llsm_frames.append(
             r2conv.R1AnalyzedFrame(
                 f0=f0_t,
@@ -1433,6 +1437,12 @@ def build_llsm_table_from_features(
                 noise_scale=1.0,
                 noise_psd=noise_psd_256,
                 noise_dc=ndc,
+                has_transition=bool(_trs_item is not None),
+                trs_count=len(_trs_item[2]) if _trs_item is not None else 0,
+                trs_f0=_trs_item[0] if _trs_item is not None else 0.0,
+                trs_type=0,
+                trs_scale=_trs_item[1] if _trs_item is not None else 0.0,
+                trs_values=_trs_item[2] if _trs_item is not None else [],
             )
         )
 
@@ -2008,7 +2018,7 @@ def build_std_f0model_blob(
 
     ln_dur_min, ln_dur_max = -2.97593, 1.62780
     delta_min, delta_max = -16.0, 14.0
-    scoop_amp, vib_amp, vib_hz = 0.012, 0.010, 5.5
+    scoop_amp, vib_amp, vib_hz = 0.008, 0.0, 5.5
 
     def norm01(v: float, lo: float, hi: float) -> float:
         return 0.5 if abs(hi - lo) < 1e-6 else max(0.0, min(1.0, (v - lo) / (hi - lo)))
@@ -2033,13 +2043,11 @@ def build_std_f0model_blob(
                 u = k / max(1, n1)
                 dev = (-scoop_amp * math.exp(-u * 6.0)) if pr > 0.5 else 0.0
                 if u > 0.75:
-                    dev += max(-0.008, min(0.008, (dm / 12.0) * 0.02 * ((u - 0.75) / 0.25) ** 2))
+                    dev += max(-0.002, min(0.002, (dm / 12.0) * 0.002 * ((u - 0.75) / 0.25) ** 2))
             else:
                 u = (k - n1) / max(1, n2)
-                dev = max(-0.014, min(0.014, (dm / 12.0) * 0.015 * math.exp(-u * 7.0)))
-                if d2 > 0.30 and u > 0.25:
-                    env = min(1.0, (u - 0.25) / 0.25) * (max(0.0, (1.0 - u) / 0.15) if nr > 0.5 and u > 0.85 else 1.0)
-                    dev += vib_amp * env * math.sin(2.0 * math.pi * vib_hz * t_sec)
+                dev = max(-0.002, min(0.002, (dm / 12.0) * 0.002 * math.exp(-u * 7.0)))
+            dev = max(-0.004, dev)
             curve.append((max(-0.028, min(0.028, dev)), 1.0))
         exemplars.append((d1, d2, dm, pm, pr, nr, float(n1), curve))
 
@@ -2263,7 +2271,7 @@ def build_std_f0model_g3_blob(
 
     # _fpolv0 post-net + _gaolv0 Gaussian output
     w_post1 = np.zeros((256, 64), dtype="<f4"); w_post1[0, 0] = 0.12
-    w_post2 = np.zeros((64, 256), dtype="<f4"); w_post2[0, 0] = 8.35
+    w_post2 = np.zeros((64, 256), dtype="<f4"); w_post2[0, 0] = 16.06
     w_gaol = np.zeros((2, 64), dtype="<f4"); w_gaol[0, 0] = 1.0
     w_node(0x7FCA41FF, b"_fpolv0\x00", 2, struct.pack("<I", 64))
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 3)
@@ -2271,7 +2279,7 @@ def build_std_f0model_g3_blob(
     w_node(0x7FCA41FF, b"moda1\x00\x00\x00", 0)
     w_modl0_arr(w_post2, None)
     w_node(0x7FCA41FF, b"_gaolv0\x00", 1)
-    w_modl0_arr(w_gaol, [0.0, log_std])
+    w_modl0_arr(w_gaol, [0.167, log_std])
 
     # 3) _cosev0
     w_node(0x7FCA41FF, b"_cosev0\x00", 0)
@@ -2511,7 +2519,56 @@ def build_r2_std_from_project(
             txt_b = pack_txt_from_boundaries(smp_phs, smp_bnds)
             txtp_b = build_acoustic_txtp_from_wav(txt_b, x, SAMPLE_RATE)
             ld, li, td, ti = pack_lcod72_and_thumb_arrays(v, f0, rd, sp64, bp5)
-            llsm_pair = build_llsm_table_from_features(v, f0, rd, sp64, bp5, hop_size=HOP_SIZE, spec_psd_1025=cal_psd) if store_llsm else None
+            _trs_map: Optional[Dict[int, Tuple[float, float, List[int]]]] = None
+            if store_llsm:
+                _trs_map = {}
+                _plosive_set = {"p", "t", "k", "ch", "tr", "ts", "py", "ty", "ky", "kw", "q", "ph", "kh", "tsh", "ts\\", "ts\\h", "ts`", "ts`h", "p_t", "t_t", "k_t"}
+                for _si, _ph in enumerate(smp_phs):
+                    if _ph not in _plosive_set:
+                        continue
+                    _fa = max(0, int(round(smp_bnds[_si] / HOP_SIZE)))
+                    _fb = min(len(v), int(round(smp_bnds[_si + 1] / HOP_SIZE)))
+                    if _fb <= _fa:
+                        continue
+                    _best_fi = None
+                    _best_e = 1e-6
+                    for _fi in range(_fa, _fb):
+                        if v[_fi] > 0.5:
+                            continue
+                        _s0 = _fi * HOP_SAMPLES
+                        _s1 = min(len(x), _s0 + HOP_SAMPLES)
+                        if _s1 > _s0 + 4:
+                            _e = float(np.mean(x[_s0:_s1] ** 2))
+                            if _e > _best_e:
+                                _best_e = _e
+                                _best_fi = _fi
+                    if _best_fi is not None:
+                        _t_cnt = 529
+                        _half = _t_cnt // 2
+                        _e_thresh = max(1e-6, _best_e * 0.05)
+                        for _fi in range(_fa, _fb):
+                            if v[_fi] > 0.5:
+                                continue
+                            _s0 = _fi * HOP_SAMPLES
+                            _s1 = min(len(x), _s0 + HOP_SAMPLES)
+                            if _s1 <= _s0 + 4:
+                                continue
+                            _e = float(np.mean(x[_s0:_s1] ** 2))
+                            if _fi != _best_fi and _e < _e_thresh:
+                                continue
+                            _center = _fi * HOP_SAMPLES + HOP_SAMPLES // 2
+                            _sl = np.zeros(_t_cnt, dtype=np.float32)
+                            _a0 = max(0, _center - _half)
+                            _a1 = min(len(x), _center + (_t_cnt - _half))
+                            if _a1 > _a0:
+                                _dst0 = _a0 - (_center - _half)
+                                _sl[_dst0:_dst0 + (_a1 - _a0)] = x[_a0:_a1]
+                            _tpk = float(np.max(np.abs(_sl)))
+                            if _tpk > 1e-4:
+                                _toff = -float(_half) / float(SAMPLE_RATE)
+                                _q = np.clip(np.rint((_sl / _tpk) * 32767.0), -32767, 32767).astype(np.int16).tolist()
+                                _trs_map[_fi] = (_toff, _tpk, _q)
+            llsm_pair = build_llsm_table_from_features(v, f0, rd, sp64, bp5, hop_size=HOP_SIZE, spec_psd_1025=cal_psd, trs_map=_trs_map) if store_llsm else None
             return (u_i, len(v), med_f0_u, smp_phs, cand_clips, (str(u_i), txt_b, txtp_b, td, ti, ld, li, llsm_pair))
 
         if n_workers > 1 and len(samples) > 1:

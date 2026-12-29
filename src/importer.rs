@@ -1397,6 +1397,14 @@ fn resynthesize_llsm_to_wav(
                         let hz = norm_f * f_nyq;
                         let hp = ((hz - 300.0) / 700.0).clamp(0.0, 1.0);
                         m_noise *= hp;
+                    } else {
+                        // Gentle >7.5 kHz HF de-hiss shelf to tame sibilant spikes without dulling 2-7 kHz clarity
+                        let hz = norm_f * f_nyq;
+                        if hz > 7500.0 {
+                            let w = ((hz - 7500.0) / (f_nyq - 7500.0).max(1.0)).clamp(0.0, 1.0);
+                            m_noise *= 1.0 - 0.28 * w;
+                        }
+                        m_noise = m_noise.min(1.45);
                     }
                     let mag = m_noise * n_sc;
                     rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1482,8 +1490,8 @@ fn resynthesize_llsm_to_wav(
     let mut w = hound::WavWriter::create(out_wav, spec).map_err(|e| format!("WAV write error: {e}"))?;
     for v in pcm {
         let mut s = v * gain;
-        if s.abs() > 0.85 {
-            s = s.signum() * (0.85 + 0.13 * ((s.abs() - 0.85) / 0.13).tanh());
+        if s.abs() > 0.78 {
+            s = s.signum() * (0.78 + 0.14 * ((s.abs() - 0.78) / 0.14).tanh());
         }
         let q = (s * 32767.0).clamp(-32767.0, 32767.0) as i16;
         w.write_sample(q).map_err(|e| e.to_string())?;

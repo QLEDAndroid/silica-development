@@ -801,6 +801,7 @@ fn build_llsm_table_from_features(
     spec64: &[Vec<f32>],
     bap5: &[[f32; 5]],
     spec_psd_1025: Option<&[[f32; 1025]]>,
+    trs_blobs: Option<&[Option<Vec<u8>>]>,
     tables: &CoderTables,
     hop_sec: f32,
 ) -> (Vec<u8>, Vec<Vec<u8>>) {
@@ -888,7 +889,7 @@ fn build_llsm_table_from_features(
                 if b >= 1 {
                     let h_val = hz / f0_t;
                     let g_lf_deriv = tables.eval_lf_deriv_mag(rd_t, h_val).max(2.5e-4);
-                    let vt_lin = 0.5 * (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
+                    let vt_lin = 0.77 * (s_harm.max(1e-30) * std::f32::consts::TAU).sqrt() / g_lf_deriv;
                     vt_db_1025[b] = (20.0 * vt_lin.max(1e-12).log10()).clamp(-90.0, 32.0);
                 }
             }
@@ -978,7 +979,13 @@ fn build_llsm_table_from_features(
         item.push(1u8);
         item.extend_from_slice(&(blob8_empty.len() as i32).to_le_bytes());
         item.extend_from_slice(&blob8_empty);
-        item.push(0u8);
+        if let Some(Some(tblob)) = trs_blobs.and_then(|tb| tb.get(t)) {
+            item.push(1u8);
+            item.extend_from_slice(&(tblob.len() as i32).to_le_bytes());
+            item.extend_from_slice(tblob);
+        } else {
+            item.push(0u8);
+        }
 
         items.push(item);
     }
@@ -1022,7 +1029,7 @@ fn build_llsm_table_from_lcod(lcod_items: &[Vec<u8>], tables: &CoderTables, hop_
         }
         bap5.push(bp);
     }
-    build_llsm_table_from_features(&voiced, &f0, &rd, &spec64, &bap5, None, tables, hop_sec)
+    build_llsm_table_from_features(&voiced, &f0, &rd, &spec64, &bap5, None, None, tables, hop_sec)
 }
 
 fn make_synthetic_cl_br_unit(
@@ -1635,7 +1642,7 @@ fn analyze_and_pack_unit(
         if is_s {
             // Keep 7-frame (35ms) buffer around sil/phone boundaries when neural_align is active so
             // genuine speech onsets/offsets aren't nuked to -100 dB before boundary snapping!
-            let guard_f = if neural_align && is_sil_only { 7 } else { 2 };
+            let guard_f = if neural_align && is_sil_only { 3 } else { 2 };
             let sil_start = if is_sil_only && i > 0 {
                 (fa + guard_f).min(fb)
             } else {
@@ -1773,12 +1780,22 @@ fn analyze_and_pack_unit(
         y
     };
     let mut f0 = f0;
-    // Bridge 1-2 frame (<=10ms) isolated pitch dropouts inside voiced segments to eliminate mid-vowel crackles
+    // Bridge 1-2 frame (<=10ms) isolated pitch dropouts inside non-obstruent voiced segments
+    let mut is_vob_frame = vec![false; n_frames];
+    for (i, ph) in smp.phonemes.iter().enumerate() {
+        if is_vob_ph(ph.as_str()) {
+            let fa = ((smp.boundaries[i] / HOP_SEC).round() as usize).min(n_frames);
+            let fb = ((smp.boundaries[i + 1] / HOP_SEC).round() as usize).min(n_frames);
+            for fi in fa..fb {
+                is_vob_frame[fi] = true;
+            }
+        }
+    }
     for fi in 1..n_frames.saturating_sub(1) {
-        if v_mask[fi] && f0[fi] <= 65.0 {
+        if v_mask[fi] && !is_vob_frame[fi] && f0[fi] <= 65.0 {
             if f0[fi - 1] > 65.0 && f0[fi + 1] > 65.0 {
                 f0[fi] = 0.5 * (f0[fi - 1] + f0[fi + 1]);
-            } else if fi + 2 < n_frames && f0[fi - 1] > 65.0 && f0[fi + 1] <= 65.0 && f0[fi + 2] > 65.0 && v_mask[fi + 1] {
+            } else if fi + 2 < n_frames && f0[fi - 1] > 65.0 && f0[fi + 1] <= 65.0 && f0[fi + 2] > 65.0 && v_mask[fi + 1] && !is_vob_frame[fi + 1] {
                 f0[fi] = f0[fi - 1] * (2.0 / 3.0) + f0[fi + 2] * (1.0 / 3.0);
                 f0[fi + 1] = f0[fi - 1] * (1.0 / 3.0) + f0[fi + 2] * (2.0 / 3.0);
             }
@@ -1787,7 +1804,29 @@ fn analyze_and_pack_unit(
     let mut pos_f0: Vec<f32> = Vec::new();
     for fi in 0..n_frames {
         if v_mask[fi] && f0[fi] > 65.0 {
-            pos_f0.push(f0[fi]);
+            // For voiced obstruents (b/d/g/z/j/v), do not force v_mask=true on unvoiced high-freq burst frames
+            let mut keep_v = true;
+            if is_vob_frame[fi] {
+                let s0 = fi * HOP_SAMPLES;
+                let s1 = (s0 + HOP_SAMPLES).min(x.len());
+                if s1 > s0 + 8 {
+                    let mut e_tot = 0.0f32;
+                    let mut e_hf = 0.0f32;
+                    for k in (s0 + 1)..s1 {
+                        e_tot += x[k] * x[k];
+                        let d = x[k] - x[k - 1];
+                        e_hf += d * d;
+                    }
+                    if e_tot > 1e-10 && (e_hf / e_tot) > 1.25 {
+                        keep_v = false;
+                    }
+                }
+            }
+            if keep_v {
+                pos_f0.push(f0[fi]);
+            } else {
+                v_mask[fi] = false;
+            }
         } else {
             // CRITICAL (matching Python L538): never mark unvoiced/closure frames with f0==0 as voiced!
             v_mask[fi] = false;
@@ -1855,9 +1894,11 @@ fn analyze_and_pack_unit(
         } else {
             fb
         };
+        let bnd_ex = si > 0 && si + 1 <= smp.phonemes.len();
         for fi in fa..fb {
             if uc > 0 { u_class[fi] = uc; }
-            if is_vob || fi >= taper_start { stab_exclude[fi] = true; }
+            let near_bnd = bnd_ex && (fi < fa + 2 || fi + 2 >= fb);
+            if is_vob || fi >= taper_start || near_bnd { stab_exclude[fi] = true; }
         }
     }
     let df = SAMPLE_RATE as f64 / N_FFT as f64;
@@ -2088,13 +2129,15 @@ fn analyze_and_pack_unit(
             seg_id[fi] = si as i32;
         }
     }
-    if n_frames >= 3 {
+    if n_frames >= 5 {
         let orig_sp = spec64_all.clone();
         let orig_bp = bap5_all.clone();
         let orig_rd = rd_all.clone();
-        for fi in 1..(n_frames - 1) {
+        for fi in 2..(n_frames - 2) {
             if v_mask[fi - 1] && v_mask[fi] && v_mask[fi + 1]
-                && seg_id[fi] >= 0 && seg_id[fi - 1] == seg_id[fi] && seg_id[fi + 1] == seg_id[fi]
+                && seg_id[fi] >= 0
+                && seg_id[fi - 2] == seg_id[fi] && seg_id[fi - 1] == seg_id[fi]
+                && seg_id[fi + 1] == seg_id[fi] && seg_id[fi + 2] == seg_id[fi]
             {
                 for k in 0..64 {
                     spec64_all[fi][k] = 0.25 * orig_sp[fi - 1][k] + 0.50 * orig_sp[fi][k] + 0.25 * orig_sp[fi + 1][k];
@@ -2183,7 +2226,7 @@ fn analyze_and_pack_unit(
         let target_hdb = target_dbfs + reg_comp_db + cons_only_att;
         let target_hrms_np = (target_hdb / 8.6858896) as f32;
         let delta_np = ((target_hdb - med_hdb).clamp(-36.0, 36.0) / 8.6858896) as f32;
-        let u_delta = (delta_np * 0.70 - 0.35).clamp(-2.5, 2.0);
+        let u_delta = (delta_np * 0.70 - 0.15).clamp(-2.5, 2.0);
 
         for fi in 0..n_frames {
             if sil_mask[fi] {
@@ -2236,10 +2279,10 @@ fn analyze_and_pack_unit(
                     }
                     _ => {}
                 }
-                // Soft unvoiced knee (-3.40 Np, matching official Renri p90=-4.14 / max=-3.06 Np)
+                // Soft unvoiced knee (-3.05 Np, matching official Renri max=-3.06 Np)
                 let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-                if u_mean2 > -3.40 {
-                    let u_lim = -3.40 + 0.35 * ((u_mean2 + 3.40) / 0.35).tanh();
+                if u_mean2 > -3.05 {
+                    let u_lim = -3.05 + 0.35 * ((u_mean2 + 3.05) / 0.35).tanh();
                     let u_att = u_lim - u_mean2;
                     for v in &mut spec64_all[fi] { *v += u_att; }
                 }
@@ -2317,7 +2360,7 @@ fn analyze_and_pack_unit(
                 continue;
             }
             for v in &mut spec64_all[fi] {
-                *v -= 0.35;
+                *v -= 0.15;
             }
             if h_mask[fi] {
                 for (k, v) in spec64_all[fi].iter_mut().enumerate() {
@@ -2353,16 +2396,16 @@ fn analyze_and_pack_unit(
                 _ => {}
             }
             let u_mean2: f32 = spec64_all[fi].iter().sum::<f32>() / 64.0;
-            if u_mean2 > -3.40 {
-                let u_lim = -3.40 + 0.35 * ((u_mean2 + 3.40) / 0.35).tanh();
+            if u_mean2 > -3.05 {
+                let u_lim = -3.05 + 0.35 * ((u_mean2 + 3.05) / 0.35).tanh();
                 let u_att = u_lim - u_mean2;
                 for v in &mut spec64_all[fi] { *v += u_att; }
             }
         }
     }
 
-    // Smooth per-bin soft ceiling (-0.30 Np knee / 0.35 Np head) for heavy-parameter R2 headroom
-    let bin_knee = -0.30f32;
+    // Smooth per-bin soft ceiling (-0.10 Np knee / 0.35 Np head) for heavy-parameter R2 headroom
+    let bin_knee = -0.10f32;
     let bin_head = 0.35f32;
     for fi in 0..n_frames {
         if sil_mask[fi] {
@@ -2568,7 +2611,66 @@ fn analyze_and_pack_unit(
                 cal_psd_1025[fi][b] = (2.0 * lv).exp().max(1e-12);
             }
         }
-        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), tables, HOP_SEC as f32)
+        let mut trs_blobs: Vec<Option<Vec<u8>>> = vec![None; n_frames];
+        for si in 0..smp.phonemes.len() {
+            let fa = ((smp.boundaries[si] / HOP_SEC).round() as usize).min(n_frames);
+            let fb = ((smp.boundaries[si + 1] / HOP_SEC).round() as usize).min(n_frames);
+            if fb <= fa || u_class[fa] != 1 {
+                continue;
+            }
+            let mut best_fi = None;
+            let mut best_e = 1e-6f32;
+            for fi in fa..fb {
+                if v_mask[fi] || sil_mask[fi] { continue; }
+                let s0 = fi * HOP_SAMPLES;
+                let s1 = (s0 + HOP_SAMPLES).min(x.len());
+                if s1 > s0 + 4 {
+                    let e: f32 = x[s0..s1].iter().map(|&v| v * v).sum::<f32>() / (s1 - s0) as f32;
+                    if e > best_e {
+                        best_e = e;
+                        best_fi = Some(fi);
+                    }
+                }
+            }
+            if let Some(pk_fi) = best_fi {
+                let t_cnt = 529usize; // ~12 ms transient burst window at 44.1 kHz
+                let half = t_cnt / 2;
+                let e_thresh = (best_e * 0.05).max(1e-6);
+                for fi in fa..fb {
+                    if v_mask[fi] || sil_mask[fi] { continue; }
+                    let s0 = fi * HOP_SAMPLES;
+                    let s1 = (s0 + HOP_SAMPLES).min(x.len());
+                    if s1 <= s0 + 4 { continue; }
+                    let e: f32 = x[s0..s1].iter().map(|&v| v * v).sum::<f32>() / (s1 - s0) as f32;
+                    if fi != pk_fi && e < e_thresh { continue; }
+                    let center = fi * HOP_SAMPLES + HOP_SAMPLES / 2;
+                    let mut t_slice = vec![0.0f32; t_cnt];
+                    let mut t_peak = 0.0f32;
+                    for i in 0..t_cnt {
+                        let idx = center as isize + i as isize - half as isize;
+                        if idx >= 0 && (idx as usize) < x.len() {
+                            let v = x[idx as usize];
+                            t_slice[i] = v;
+                            t_peak = t_peak.max(v.abs());
+                        }
+                    }
+                    if t_peak > 1e-4 {
+                        let toff = -(half as f32) / SAMPLE_RATE as f32;
+                        let mut blob9 = Vec::with_capacity(16 + t_cnt * 2);
+                        blob9.extend_from_slice(&(t_cnt as i32).to_le_bytes());
+                        blob9.extend_from_slice(&(SAMPLE_RATE as f32).to_le_bytes());
+                        blob9.extend_from_slice(&toff.to_le_bytes());
+                        blob9.extend_from_slice(&t_peak.to_le_bytes());
+                        for &v in &t_slice {
+                            let q = ((v / t_peak) * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                            blob9.extend_from_slice(&q.to_le_bytes());
+                        }
+                        trs_blobs[fi] = Some(blob9);
+                    }
+                }
+            }
+        }
+        build_llsm_table_from_features(&v_mask, &f0, &rd_all, &spec64_all, &bap5_all, Some(&cal_psd_1025), Some(&trs_blobs), tables, HOP_SEC as f32)
     } else {
         (Vec::new(), Vec::new())
     };
