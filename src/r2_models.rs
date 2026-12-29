@@ -2543,11 +2543,12 @@ pub fn train_and_build_f0model_g3(
     write_g3_modl0_exact(&mut out, 64, 64, &id64, None);
 
     // _fpolv0 (post-net + Gaussian output head _gaolv0)
-    // Affine compensation for SynthV's ~0.52x / -0.087 moda1/WaveNet scaling so x4 in [0.15, 0.90] maps 1:1 to [midi_min, midi_max]
+    // Official Maki probe confirms moda1 is SiLU (slope ~0.506 near 0).
+    // With w_post1 = 0.05, w_post2 = 39.5, b_gaol = 0.0, SiLU(0.05*u)*39.5 maps [0, 1] -> [0, 1] within +/-0.05 st!
     let mut w_post1 = vec![0.0f32; 256 * 64];
-    w_post1[0 * 64 + 0] = 0.12;
+    w_post1[0 * 64 + 0] = 0.05;
     let mut w_post2 = vec![0.0f32; 64 * 256];
-    w_post2[0 * 256 + 0] = 16.06;
+    w_post2[0 * 256 + 0] = 39.5;
     let mut w_gaol = vec![0.0f32; 2 * 64];
     w_gaol[0 * 64 + 0] = 1.0;
 
@@ -2557,7 +2558,7 @@ pub fn train_and_build_f0model_g3(
     write_f0_node(&mut out, 0x7FCA_41FF, b"moda1\0\0\0", 0, &[]);
     write_g3_modl0_exact(&mut out, 64, 256, &w_post2, None);
     write_f0_node(&mut out, 0x7FCA_41FF, b"_gaolv0\0", 1, &[]);
-    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.167f32, log_std]));
+    write_g3_modl0_exact(&mut out, 2, 64, &w_gaol, Some(&[0.0f32, log_std]));
 
     // 3) _cosev0
     write_f0_node(&mut out, 0x7FCA_41FF, b"_cosev0\0", 0, &[]);

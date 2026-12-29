@@ -2263,9 +2263,9 @@ def build_std_f0model_g3_blob(
     w_modl0_arr(np.zeros((64, 1), dtype="<f4"), None)
     w_modl0_arr(np.eye(64, dtype="<f4"), None)
 
-    # _fpolv0 post-net + _gaolv0 Gaussian output
-    w_post1 = np.zeros((256, 64), dtype="<f4"); w_post1[0, 0] = 0.12
-    w_post2 = np.zeros((64, 256), dtype="<f4"); w_post2[0, 0] = 16.06
+    # _fpolv0 post-net + _gaolv0 Gaussian output (SiLU moda1 calibrated: 0.05 * 0.506 * 39.5 = 1.00)
+    w_post1 = np.zeros((256, 64), dtype="<f4"); w_post1[0, 0] = 0.05
+    w_post2 = np.zeros((64, 256), dtype="<f4"); w_post2[0, 0] = 39.5
     w_gaol = np.zeros((2, 64), dtype="<f4"); w_gaol[0, 0] = 1.0
     w_node(0x7FCA41FF, b"_fpolv0\x00", 2, struct.pack("<I", 64))
     w_node(0x7FCA41FF, b"modm0\x00\x00\x00", 3)
@@ -2273,7 +2273,7 @@ def build_std_f0model_g3_blob(
     w_node(0x7FCA41FF, b"moda1\x00\x00\x00", 0)
     w_modl0_arr(w_post2, None)
     w_node(0x7FCA41FF, b"_gaolv0\x00", 1)
-    w_modl0_arr(w_gaol, [0.167, log_std])
+    w_modl0_arr(w_gaol, [0.0, log_std])
 
     # 3) _cosev0
     w_node(0x7FCA41FF, b"_cosev0\x00", 0)
